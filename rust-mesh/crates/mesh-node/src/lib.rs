@@ -22,6 +22,9 @@ const MESH_FILE: &str = "mesh.toml";
 const CERT_FILE: &str = "cert.toml";
 const IPAM_FILE: &str = "authority/ipam.toml";
 const REVOCATIONS_FILE: &str = "revocations.toml";
+const OIDC_FILE: &str = "authority/oidc.toml";
+
+pub use mesh_oidc::{DevicePrompt, OidcConfig};
 
 fn default_port() -> u16 {
     51820
@@ -81,6 +84,10 @@ struct IssuedNode {
     /// Politique de durée de vie appliquée à l'émission, reprise à chaque renouvellement.
     #[serde(default)]
     ttl_secs: Option<u64>,
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
+    owner_sub: Option<String>,
 }
 
 impl IssuedNode {
@@ -96,6 +103,8 @@ impl IssuedNode {
             issued_at: c.issued_at,
             expires_at: c.expires_at,
             ttl_secs,
+            owner: c.owner.clone(),
+            owner_sub: c.owner_sub.clone(),
         }
     }
 }
@@ -285,6 +294,8 @@ pub fn init_mesh(dir: &Path, o: &InitOptions) -> Result<MemberCert> {
         serial,
         issued_at: now,
         expires_at: None,
+        owner: None,
+        owner_sub: None,
     };
     let signed = sign_member(&identity, &cert)?;
     ipam.nodes.insert(cfg.node_id.to_string(), IssuedNode::from_cert(&cert, None));
@@ -327,6 +338,8 @@ pub struct AdmitOptions {
     pub ttl_days: Option<u64>,
     /// Durée de vie en secondes (prioritaire sur `ttl_days`) ; sinon `node.toml: cert_ttl_secs`.
     pub ttl_secs: Option<u64>,
+    /// Propriétaire humain (OIDC) inscrit dans le certificat : (owner, sub).
+    pub owner: Option<(String, String)>,
 }
 
 /// Admet un nœud : doit tourner sur l'autorité du mesh.
@@ -411,6 +424,8 @@ fn admit_body(authority_dir: &Path, body: &JoinRequestBody, o: &AdmitOptions) ->
         serial,
         issued_at: now,
         expires_at: ttl.map(|t| now.saturating_add(t)),
+        owner: o.owner.as_ref().map(|(n, _)| n.clone()),
+        owner_sub: o.owner.as_ref().map(|(_, s)| s.clone()),
     };
     let signed = sign_member(&identity, &cert)?;
     ipam.nodes.insert(cert.node_id.to_string(), IssuedNode::from_cert(&cert, ttl));
@@ -507,6 +522,8 @@ pub struct InviteOptions {
     pub seeds: Vec<String>,
     /// Durée de vie des certificats émis via cette invitation (secondes).
     pub cert_ttl_secs: Option<u64>,
+    /// Exiger l'authentification OIDC : `None` = oui si le mesh a une configuration OIDC.
+    pub require_oidc: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -550,6 +567,12 @@ pub fn create_invite(authority_dir: &Path, o: &InviteOptions) -> Result<String> 
     }
     let cfg: NodeConfig = read_toml(&authority_dir.join(NODE_FILE))?;
     let now = mesh_core::now_secs();
+    let oidc = load_oidc(authority_dir)?;
+    let requires_oidc = match (o.require_oidc, &oidc) {
+        (Some(true), None) => bail!("OIDC non configuré sur ce mesh : `mesh oidc set --issuer … --client-id …` d'abord"),
+        (Some(r), _) => r,
+        (None, o) => o.is_some(),
+    };
     let body = InviteBody {
         version: 1,
         mesh,
@@ -562,9 +585,49 @@ pub fn create_invite(authority_dir: &Path, o: &InviteOptions) -> Result<String> 
         created_at: now,
         expires_at: now.saturating_add(o.ttl_secs),
         cert_ttl_secs: o.cert_ttl_secs.filter(|t| *t > 0),
+        requires_oidc,
+        oidc_issuer: oidc.as_ref().filter(|_| requires_oidc).map(|c| c.issuer.clone()),
+        oidc_client_id: oidc.as_ref().filter(|_| requires_oidc).map(|c| c.client_id.clone()),
     };
     let invite = mesh_crypto::sign_invite(&identity, &body)?;
     Ok(mesh_core::encode_token(INVITE_PREFIX, &invite)?)
+}
+
+// ---------------------------------------------------------------------------
+// Configuration OIDC du mesh (Contrats v4)
+// ---------------------------------------------------------------------------
+
+/// Configuration OIDC de l'autorité (`authority/oidc.toml`), si elle existe.
+pub fn load_oidc(authority_dir: &Path) -> Result<Option<OidcConfig>> {
+    let p = authority_dir.join(OIDC_FILE);
+    if !p.exists() {
+        return Ok(None);
+    }
+    Ok(Some(read_toml(&p)?))
+}
+
+/// Définit la configuration OIDC (autorité uniquement) ; lance le préchargement du JWKS.
+pub fn set_oidc(authority_dir: &Path, cfg: &OidcConfig) -> Result<()> {
+    authority_identity(authority_dir)?;
+    if cfg.issuer.trim().is_empty() || cfg.client_id.trim().is_empty() {
+        bail!("issuer et client_id sont obligatoires");
+    }
+    mesh_oidc::check_url(&cfg.issuer)?;
+    let mut c = cfg.clone();
+    c.issuer = c.issuer.trim_end_matches('/').to_string();
+    write_toml(&authority_dir.join(OIDC_FILE), &c)?;
+    mesh_oidc::JwksCache::global().refresh_in_background(&c.issuer);
+    Ok(())
+}
+
+/// Supprime la configuration OIDC (les nouvelles invitations n'exigeront plus OIDC).
+pub fn clear_oidc(authority_dir: &Path) -> Result<()> {
+    authority_identity(authority_dir)?;
+    match std::fs::remove_file(authority_dir.join(OIDC_FILE)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Admission côté autorité des demandes en ligne.
@@ -574,6 +637,10 @@ pub struct NodeAdmission {
 
 impl NodeAdmission {
     pub fn new(dir: PathBuf) -> Self {
+        // Précharge le JWKS (en arrière-plan : n'ajoute aucune latence au démarrage du moteur).
+        if let Ok(Some(c)) = load_oidc(&dir) {
+            mesh_oidc::JwksCache::global().refresh_in_background(&c.issuer);
+        }
         Self { dir }
     }
 
@@ -605,7 +672,23 @@ impl NodeAdmission {
         if !already && entry.nodes.len() as u32 >= inv.max_uses {
             bail!("invitation épuisée");
         }
+        // Contrats v4 : authentification humaine OIDC exigée par l'invitation.
+        let owner = if inv.requires_oidc {
+            let cfg = load_oidc(&self.dir)?.ok_or_else(|| anyhow!("OIDC exigé par l'invitation mais non configuré sur l'autorité"))?;
+            if inv.oidc_issuer.as_deref() != Some(cfg.issuer.as_str()) {
+                bail!("l'émetteur OIDC de l'invitation ne correspond plus à la configuration de l'autorité");
+            }
+            let Some(tok) = join.id_token.as_deref() else {
+                bail!("authentification OIDC requise : ID token absent");
+            };
+            let id = mesh_oidc::verify_id_token(tok, &cfg, mesh_oidc::JwksCache::global(), now)
+                .map_err(|e| anyhow!("{e}"))?;
+            Some((id.owner, id.sub))
+        } else {
+            None
+        };
         let opts = AdmitOptions {
+            owner,
             ip: None,
             routes: inv.routes.clone(),
             roles: inv.roles.clone(),
@@ -665,6 +748,26 @@ pub fn add_seeds(dir: &Path, seeds: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Rappels de l'adhésion en ligne (device flow OIDC).
+#[derive(Clone)]
+pub struct JoinHooks {
+    /// Appelé une fois, quand l'humain doit s'authentifier (URL + code).
+    pub on_prompt: Arc<dyn Fn(&DevicePrompt) + Send + Sync>,
+    /// Passe à `true` pour abandonner l'attente de l'authentification.
+    pub cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Default for JoinHooks {
+    fn default() -> Self {
+        Self {
+            on_prompt: Arc::new(|p| {
+                eprintln!("Authentification requise : ouvrez {} (code : {})", p.best_url(), p.user_code);
+            }),
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+}
+
 /// Comme `join_with_invite`, avec des seeds supplémentaires à contacter (et à conserver).
 pub async fn join_with_invite_ex(
     dir: &Path,
@@ -672,6 +775,19 @@ pub async fn join_with_invite_ex(
     node_name: &str,
     listen_port: u16,
     extra_seeds: &[String],
+) -> Result<MemberCert> {
+    join_with_invite_hooks(dir, invite_token, node_name, listen_port, extra_seeds, JoinHooks::default()).await
+}
+
+/// Adhésion en ligne complète. Si l'invitation exige OIDC : device flow (le prompt est remis à
+/// `hooks.on_prompt`), puis l'ID token accompagne la demande d'adhésion.
+pub async fn join_with_invite_hooks(
+    dir: &Path,
+    invite_token: &str,
+    node_name: &str,
+    listen_port: u16,
+    extra_seeds: &[String],
+    hooks: JoinHooks,
 ) -> Result<MemberCert> {
     let invite: Invite = mesh_core::decode_token(INVITE_PREFIX, invite_token)
         .map_err(|e| anyhow!("invitation illisible : {e}"))?;
@@ -681,6 +797,26 @@ pub async fn join_with_invite_ex(
     if let Ok(cur) = read_toml::<MeshParams>(&dir.join(MESH_FILE)) {
         bail!("ce nœud appartient déjà au mesh « {} » (utilisez `mesh leave` d'abord)", cur.name);
     }
+    // Authentification humaine d'abord (bloquante côté utilisateur), avant de toucher à l'état local.
+    let id_token = if inv.requires_oidc {
+        let (Some(issuer), Some(client_id)) = (inv.oidc_issuer.clone(), inv.oidc_client_id.clone()) else {
+            bail!("invitation OIDC incomplète (issuer / client_id absents)");
+        };
+        let h = hooks.clone();
+        let tok = tokio::task::spawn_blocking(move || {
+            mesh_oidc::device_login(
+                &issuer,
+                &client_id,
+                &mut |p| (h.on_prompt)(p),
+                &|| h.cancel.load(std::sync::atomic::Ordering::Relaxed),
+            )
+        })
+        .await
+        .map_err(|e| anyhow!("authentification : {e}"))??;
+        Some(tok)
+    } else {
+        None
+    };
     let (identity, wg) = ensure_keys(dir)?;
     let cfg = ensure_node_config(dir, node_name, listen_port)?;
     let body = JoinRequestBody {
@@ -692,7 +828,7 @@ pub async fn join_with_invite_ex(
         created_at: mesh_core::now_secs(),
     };
     let request = mesh_crypto::sign_join_request(&identity, &body)?;
-    let online = mesh_proto::OnlineJoin { request, invite };
+    let online = mesh_proto::OnlineJoin { request, invite, id_token };
 
     let mut addrs = Vec::new();
     for s in inv.seeds.iter().chain(extra_seeds) {
@@ -710,7 +846,7 @@ pub async fn join_with_invite_ex(
     let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
     let mut buf = vec![0u8; 65536];
     let mut last_err = String::from("pas de réponse de l'autorité");
-    for _attempt in 0..3 {
+    for _attempt in 0..4 {
         let pkt = mesh_proto::encode_join_request(&identity, cfg.node_id, mesh_core::now_millis(), &online)
             .map_err(|e| anyhow!("{e}"))?;
         for a in &addrs {
@@ -728,6 +864,12 @@ pub async fn join_with_invite_ex(
                 continue; // signature invalide : on ignore (usurpation)
             };
             if let Some(e) = res.error {
+                if e.starts_with(mesh_oidc::TRANSIENT_PREFIX) {
+                    // L'autorité charge les clés de l'émetteur OIDC : on réessaie dans un instant.
+                    last_err = e;
+                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                    break;
+                }
                 bail!("invitation refusée par l'autorité : {e}");
             }
             let Some(bundle) = res.bundle else { continue };
@@ -931,6 +1073,7 @@ pub struct NodeRecord {
     pub serial: u64,
     pub expires_at: Option<u64>,
     pub revoked: bool,
+    pub owner: Option<String>,
 }
 
 /// Certificats émis par l'autorité (`mesh nodes`).
@@ -950,6 +1093,7 @@ pub fn list_nodes(dir: &Path) -> Result<Vec<NodeRecord>> {
                 serial: r.serial,
                 expires_at: r.expires_at,
                 revoked: crl.is_revoked(&node_id),
+                owner: r.owner.clone(),
             })
         })
         .collect();
@@ -997,6 +1141,8 @@ pub fn renew_cert(dir: &Path, presented: &MemberCert) -> Result<SignedCert> {
         serial,
         issued_at: now,
         expires_at: rec.ttl_secs.filter(|t| *t > 0).map(|t| now.saturating_add(t)),
+        owner: rec.owner.clone(),
+        owner_sub: rec.owner_sub.clone(),
     };
     let signed = sign_member(&identity, &cert)?;
     ipam.nodes.insert(key, IssuedNode::from_cert(&cert, rec.ttl_secs));
@@ -1114,7 +1260,7 @@ mod tests {
         let request: JoinRequest = mesh_core::decode_token(JOIN_REQUEST_PREFIX, &req).unwrap();
         let body = mesh_crypto::verify_join_request(&request).unwrap();
         let invite: Invite = mesh_core::decode_token(INVITE_PREFIX, invite).unwrap();
-        (body, mesh_proto::OnlineJoin { request, invite })
+        (body, mesh_proto::OnlineJoin { request, invite, id_token: None })
     }
 
     #[test]
@@ -1123,7 +1269,7 @@ mod tests {
         let (a, other, b, c) = (tmp(), tmp(), tmp(), tmp());
         init(&a, "m");
         init(&other, "m");
-        let o = InviteOptions { ttl_secs: 60, max_uses: 1, roles: vec!["x".into()], routes: vec![], seeds: vec!["1.2.3.4:5".into()], cert_ttl_secs: None };
+        let o = InviteOptions { ttl_secs: 60, max_uses: 1, roles: vec!["x".into()], routes: vec![], seeds: vec!["1.2.3.4:5".into()], cert_ttl_secs: None, require_oidc: None };
         let inv = create_invite(&a, &o).unwrap();
         assert!(inv.starts_with("rminv1."));
         let adm = NodeAdmission::new(a.clone());
@@ -1149,6 +1295,72 @@ mod tests {
         assert!(adm.admit_online(&body_c, &j_exp).is_err());
         // non-autorité ne peut pas créer d'invitation
         assert!(create_invite(&b, &o).is_err());
+    }
+
+    #[test]
+    fn oidc_admission_rules() {
+        use base64::Engine as _;
+        use mesh_dataplane::Admission;
+        use ring::rand::SystemRandom;
+        use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING as ALG, EcdsaKeyPair, KeyPair};
+        let enc = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+        let rng = SystemRandom::new();
+        let pk = EcdsaKeyPair::generate_pkcs8(&ALG, &rng).unwrap();
+        let kp = EcdsaKeyPair::from_pkcs8(&ALG, pk.as_ref(), &rng).unwrap();
+        let issuer = "http://127.0.0.1:9/realms/t";
+        mesh_oidc::JwksCache::global()
+            .set_keys(issuer, vec![mesh_oidc::Jwk::Ec { kid: Some("k".into()), point: kp.public_key().as_ref().to_vec() }]);
+        let token = |user: &str, groups: &[&str], exp_delta: i64, aud: &str| {
+            let now = mesh_core::now_secs() as i64;
+            let h = enc(br#"{"alg":"ES256","kid":"k"}"#);
+            let c = serde_json::json!({"iss":issuer,"aud":aud,"azp":aud,"sub":format!("sub-{user}"),"exp":now+exp_delta,"iat":now,
+                "preferred_username":user,"groups":groups});
+            let p = enc(c.to_string().as_bytes());
+            let sig = kp.sign(&rng, format!("{h}.{p}").as_bytes()).unwrap();
+            format!("{h}.{p}.{}", enc(sig.as_ref()))
+        };
+
+        let a = tmp();
+        init(&a, "m");
+        // sans OIDC configuré : invitation normale, pas d'exigence
+        let o = InviteOptions { ttl_secs: 60, max_uses: 10, roles: vec![], routes: vec![], seeds: vec!["1.2.3.4:5".into()], cert_ttl_secs: None, require_oidc: None };
+        assert!(create_invite(&a, &InviteOptions { require_oidc: Some(true), ..o.clone() }).is_err());
+        let plain = create_invite(&a, &o).unwrap();
+        assert!(!mesh_core::decode_token::<Invite>(INVITE_PREFIX, &plain).unwrap().decode_unverified().unwrap().requires_oidc);
+
+        set_oidc(&a, &OidcConfig { issuer: issuer.into(), client_id: "rust-mesh".into(), allowed_groups: vec!["mesh-users".into()], allowed_emails: vec![] }).unwrap();
+        let inv = create_invite(&a, &o).unwrap();
+        let ib = mesh_core::decode_token::<Invite>(INVITE_PREFIX, &inv).unwrap().decode_unverified().unwrap();
+        assert!(ib.requires_oidc);
+        assert_eq!(ib.oidc_client_id.as_deref(), Some("rust-mesh"));
+        let adm = NodeAdmission::new(a.clone());
+        let try_join = |name: &str, tok: Option<String>| {
+            let d = tmp();
+            let (body, mut j) = online(&d, &inv, name);
+            j.id_token = tok;
+            adm.admit_online(&body, &j)
+        };
+        assert!(try_join("n0", None).unwrap_err().contains("ID token absent"));
+        assert!(try_join("n1", Some(token("bob", &[], 300, "rust-mesh"))).unwrap_err().contains("non autorisé"));
+        assert!(try_join("n2", Some(token("alice", &["/mesh-users"], -3600, "rust-mesh"))).unwrap_err().contains("expiré"));
+        assert!(try_join("n3", Some(token("alice", &["/mesh-users"], 300, "autre"))).unwrap_err().contains("aud"));
+        let t = token("alice", &["/mesh-users"], 300, "rust-mesh");
+        let forged = format!("{}x", t);
+        assert!(try_join("n4", Some(forged)).is_err());
+        let bundle = try_join("n5", Some(t)).unwrap();
+        let c = bundle.cert.decode_unverified().unwrap();
+        assert_eq!(c.owner.as_deref(), Some("alice"));
+        assert_eq!(c.owner_sub.as_deref(), Some("sub-alice"));
+        let nodes = list_nodes(&a).unwrap();
+        assert!(nodes.iter().any(|n| n.owner.as_deref() == Some("alice")));
+        // le renouvellement conserve le propriétaire
+        let renewed = renew_cert(&a, &c).unwrap().decode_unverified().unwrap();
+        assert_eq!(renewed.owner.as_deref(), Some("alice"));
+        // invitation sans OIDC explicite sur un mesh configuré
+        let open = create_invite(&a, &InviteOptions { require_oidc: Some(false), ..o.clone() }).unwrap();
+        assert!(!mesh_core::decode_token::<Invite>(INVITE_PREFIX, &open).unwrap().decode_unverified().unwrap().requires_oidc);
+        clear_oidc(&a).unwrap();
+        assert!(load_oidc(&a).unwrap().is_none());
     }
 
     fn enroll(a: &Path, b: &Path, name: &str, ttl_secs: Option<u64>) -> MemberCert {

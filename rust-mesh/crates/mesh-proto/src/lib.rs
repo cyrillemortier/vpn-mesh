@@ -92,6 +92,9 @@ pub struct RenewResult {
 pub struct OnlineJoin {
     pub request: JoinRequest,
     pub invite: Invite,
+    /// Contrats v4 : ID token OIDC du humain (requis si l'invitation `requires_oidc`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_token: Option<String>,
 }
 
 /// Réponse de l'autorité : bundle d'admission ou message d'erreur.
@@ -443,6 +446,8 @@ mod tests {
             serial: 1,
             issued_at: 0,
             expires_at: None,
+            owner: None,
+            owner_sub: None,
         };
         let signed = mesh_crypto::sign_cert(&authority, &cert).unwrap();
         (authority, mesh, node, signed, node_id)
@@ -507,8 +512,11 @@ mod tests {
             created_at: 0,
             expires_at: u64::MAX,
             cert_ttl_secs: None,
+            requires_oidc: false,
+            oidc_issuer: None,
+            oidc_client_id: None,
         };
-        OnlineJoin { request, invite: mesh_crypto::sign_invite(auth, &ib).unwrap() }
+        OnlineJoin { request, invite: mesh_crypto::sign_invite(auth, &ib).unwrap(), id_token: None }
     }
 
     #[test]

@@ -261,6 +261,8 @@ mod tests {
             serial: 1,
             issued_at: 0,
             expires_at,
+            owner: None,
+            owner_sub: None,
         }
     }
 
@@ -381,6 +383,9 @@ mod tests {
             created_at: 0,
             expires_at,
             cert_ttl_secs: None,
+            requires_oidc: false,
+            oidc_issuer: None,
+            oidc_client_id: None,
         }
     }
 

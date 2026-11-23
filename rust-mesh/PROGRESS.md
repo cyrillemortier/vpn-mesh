@@ -46,6 +46,14 @@ Référence : `../mesh-rust-note-cadrage.md`. Contrats d'API : `docs/CONTRACTS.m
 - Renouvellement automatique (< 1/3 de vie restante) par `RenewRequest`/`RenewResponse` ; défaut conservé : sans expiration (30 jours recommandé).
 - Tests : 39 tests unitaires ; `scripts/e2e-revoke.sh` (révocation + renouvellement), `scripts/e2e-invite.sh` OK ; bench 3,65 Gbit/s (pas de régression).
 
+## Authentification humaine OIDC / Keycloak (2026-11-24, Contrats v4)
+
+- Nouveau crate `mesh-oidc` : device flow RFC 8628 (joiner) + vérification d'ID token RS256/ES256 par JWKS (autorité, cache en mémoire, rafraîchi en arrière-plan), politique groupes/e-mails. Dépendances : `ureq 3` (rustls/ring) + `ring` ; binaire `mesh` release : 5,5 Mo (3,0 Mo avant ; ~+2,5 Mo dus à ureq/rustls/webpki-roots).
+- Config autorité : `authority/oidc.toml` via `mesh oidc set|show|clear` ; les invitations portent `requires_oidc`/`oidc_issuer`/`oidc_client_id` (exigées par défaut si OIDC configuré, `--oidc`/`--no-oidc`). `OnlineJoin.id_token`, `MemberCert.owner`/`owner_sub` (conservés au renouvellement), `mesh nodes` (PROPRIÉTAIRE), `mesh show`.
+- Démon : adhésion en tâche de fond (état `joining`, `pending_auth`), `mesh join` affiche URL + code puis attend ; `mesh status` répond pendant l'attente.
+- Keycloak de test : `docker/keycloak/` (26.8.2, realm `rust-mesh`, alice/bob). E2E : `bash scripts/e2e-oidc.sh` OK (alice admise owner=alice, bob refusé, tunnel vivant Keycloak coupé) ; `e2e-invite.sh` et `e2e-revoke.sh` OK ; bench 3,9 Gbit/s (pas de régression). Détails et limites : `docs/CONTRACTS.md` Contrats v4.
+- Reste : UI Android pour le prompt OIDC, Keycloak réel du homelab (HTTPS), liaison jeton/device, Cloudflare bootstrap (reporté).
+
 ## Limites connues
 
 - `parse_handshake_anon` fait un DH avant la vérification mac1 du rate limiter : risque CPU en cas de flood d'initiations.
@@ -73,6 +81,6 @@ Point de départ : 0,62 Gbit/s, 1 cœur saturé (WireGuard kernel : 2,81 Gbit/s)
 1. Cross-check Windows (`rustup target add x86_64-pc-windows-gnu` + `sudo dnf install mingw64-gcc`) et Android (NDK).
 2. Test réel sur 2 machines Linux du LAN, puis 4G vers homelab avec un pair public servant de rendez-vous.
 3. Contrôler le coût du flood de handshakes (mac1 avant DH).
-4. Phase 2 : Bootstrap API + Keycloak OIDC + Cloudflare Tunnel, JoinTicket multi-seeds.
+4. Phase 2 : Bootstrap API + Cloudflare Tunnel, JoinTicket multi-seeds (Keycloak OIDC : fait côté enrôlement, voir Contrats v4).
 5. Phase 3 : voters/Raft (openraft), révocation répliquée, rotation de la clé d'autorité.
 6. Phase 4 : NAT traversal avancé (punch coordonné, keepalive adaptatif, diagnostics).

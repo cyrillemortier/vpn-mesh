@@ -1001,7 +1001,7 @@ mod tests {
                 roles: vec![],
                 serial: 1,
                 issued_at,
-                expires_at,
+                expires_at, owner: None, owner_sub: None,
             };
             let signed = mesh_crypto::sign_cert(&authority, &cert).unwrap();
             let addr: SocketAddr = format!("192.0.2.{n}:{port}").parse().unwrap();
@@ -1189,7 +1189,7 @@ mod tests {
         let cert = MemberCert {
             version: 1, mesh_id: mesh.mesh_id, node_id: nid, name: "x".into(), identity_key: id.public(),
             wg_key: wg.public(), mesh_ip: Ipv4Addr::new(10, 73, 0, 9), routes: vec![], roles: vec![],
-            serial: 1, issued_at: 0, expires_at: None,
+            serial: 1, issued_at: 0, expires_at: None, owner: None, owner_sub: None,
         };
         let cfg = EngineConfig {
             mesh: mesh.clone(), node_id: nid, identity: Arc::new(id), wg,

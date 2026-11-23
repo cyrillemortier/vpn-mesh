@@ -420,3 +420,80 @@ vie, et un nœud perdu cesse d'être accepté à l'expiration même si la liste 
 - Un certificat expiré ne se renouvelle pas (nœud éteint plus longtemps que sa durée de vie : re-`join`).
 - Les rôles/routes ne sont pas modifiables par renouvellement (identiques à l'émission initiale).
 - Tests : `scripts/e2e-revoke.sh` (`unshare -rn bash scripts/e2e-revoke.sh`, ~70 s : révocation de C + renouvellement de B avec certificat de 60 s).
+
+---
+
+# Contrats v4 — authentification humaine OIDC (Keycloak) à l'enrôlement
+
+Principe (note de cadrage §4.2) : Keycloak authentifie l'**humain** une seule fois, à l'enrôlement. Ensuite seuls l'identité du
+device (Ed25519) et le certificat signé portent la confiance. Aucun appel OIDC dans le plan de données : Keycloak arrêté
+n'affecte ni les tunnels en cours, ni les renouvellements de certificat ; seules les **nouvelles** adhésions OIDC échouent.
+
+## Crate `mesh-oidc` (nouveau)
+Dépendances : `ureq 3` (`default-features = false`, `rustls` = ring + webpki-roots, pas d'openssl/native-tls) et `ring` (déjà présent via boringtun) ;
+pas de `jsonwebtoken` : JWT RS256/ES256 vérifiés directement avec `ring` (~150 lignes).
+```rust
+OidcConfig { issuer, client_id, allowed_groups: Vec<String>, allowed_emails: Vec<String> }   // authority/oidc.toml
+DevicePrompt { verification_uri, verification_uri_complete: Option<String>, user_code, expires_in }
+device_login(issuer, client_id, on_prompt: &mut dyn FnMut(&DevicePrompt), cancel: &dyn Fn()->bool) -> Result<String /*id_token*/>  // bloquant
+verify_id_token(token, &OidcConfig, &JwksCache, now) -> Result<Identity{sub, owner, email, groups}, VerifyError{Transient|Invalid}>
+JwksCache::{global(), refresh_in_background(issuer), refresh_blocking(issuer), set_keys(..)}
+```
+- Découverte `/.well-known/openid-configuration` (l'`issuer` du document doit égaler celui configuré). HTTPS obligatoire, sauf boucle locale
+  (`127.0.0.x`, `localhost`) ou `MESH_OIDC_ALLOW_HTTP=1`.
+- Device flow RFC 8628 : `device_authorization_endpoint` (scope `openid profile email`), polling du `token_endpoint` (`authorization_pending`,
+  `slow_down` +5 s, `access_denied`, `expired_token`) -> `id_token`.
+- Vérification : algorithmes `RS256` / `ES256` seulement (`none`, HS* refusés) ; clé choisie par `kid` dans le JWKS ; `iss` == issuer ;
+  `aud` contient `client_id` et `azp` (si présent) == `client_id` ; `exp` (tolérance 60 s), `iat`/`nbf` pas dans le futur (+60 s) ; `sub` présent.
+  Pas de nonce (inutile en device flow).
+- Politique : si `allowed_groups` ou `allowed_emails` non vides, l'utilisateur doit avoir un groupe du claim `groups` (barre initiale ignorée)
+  ou un e-mail de la liste ; sinon tout utilisateur authentifié du realm est accepté.
+- JWKS : cache mémoire, **jamais** chargé dans le chemin du moteur. Kid inconnu -> rafraîchissement en arrière-plan (au plus une tentative
+  / 10 s) et erreur transitoire préfixée `[réessayer] ` ; le joiner réessaie après 1,5 s (4 tentatives de 5 s). Préchargé au démarrage
+  de l'autorité et à `oidc set`.
+
+## Formats (compatibles : champs `serde(default)`, omis si vides)
+- `MemberCert` : `owner: Option<String>` (`preferred_username`, sinon e-mail, sinon `sub`), `owner_sub: Option<String>`. Conservés au renouvellement (IPAM).
+- `InviteBody` : `requires_oidc: bool`, `oidc_issuer`, `oidc_client_id` (signés par l'autorité : le joiner s'y fie).
+- `OnlineJoin` : `id_token: Option<String>`.
+- Autorité (`NodeAdmission::admit`) : si l'invitation exige OIDC -> `oidc.toml` doit exister avec le même `issuer`, `id_token` obligatoire et valide,
+  sinon `JoinResult.error` (« authentification OIDC requise », « utilisateur « bob » non autorisé … », « ID token expiré », …).
+  L'exigence est portée par l'invitation signée ; une invitation sans OIDC reste utilisable (`mesh invite --no-oidc`).
+
+## mesh-node
+```rust
+load_oidc(authority_dir) -> Result<Option<OidcConfig>>;  set_oidc(dir, &OidcConfig);  clear_oidc(dir)      // authority/oidc.toml
+InviteOptions { …, require_oidc: Option<bool> }   // None = oui si OIDC configuré ; Some(true) sans config = erreur
+AdmitOptions  { …, owner: Option<(String /*owner*/, String /*sub*/)> }
+NodeRecord    { …, owner: Option<String> }
+JoinHooks { on_prompt: Arc<dyn Fn(&DevicePrompt)+Send+Sync>, cancel: Arc<AtomicBool> }        // Default : affiche sur stderr
+join_with_invite_hooks(dir, token, name, port, extra_seeds, hooks)   // join_with_invite[_ex] inchangés (hooks par défaut)
+```
+
+## IPC / démon / CLI
+```rust
+Request::Join { invite, name }          // inchangé ; si OIDC : la réponse arrive dès que le code est connu
+Response.prompt: Option<AuthPrompt { verification_uri, verification_uri_complete, user_code, expires_in }>  // adhésion continue en arrière-plan
+DaemonStatus { state: …|"joining", pending_auth: Option<AuthPrompt> }  // "joining" = adhésion en cours ; erreur finale : state "needs-join" + error
+Request::InviteCreate { …, #[serde(default)] require_oidc: Option<bool> }
+Request::OidcSet { issuer, client_id, groups, emails } | OidcShow | OidcClear      // autorité ; Response.oidc: Option<OidcInfo>
+NodeInfo.owner: Option<String>
+```
+- Le démon exécute l'adhésion dans une tâche (`JoinTask`) : `Status` et `Join` ne tiennent plus le verrou de commandes, donc `mesh status` répond
+  pendant l'attente de l'humain (« en attente d'authentification » + URL + code). `MESH_INVITE` suit le même chemin (prompt journalisé en WARN).
+  `Leave` pendant l'attente annule le polling. Sans OIDC : comportement one-shot identique (la réponse de `Join` arrive après démarrage du mesh).
+- CLI : `mesh oidc set --issuer URL --client-id ID [--group G]... [--email E]...`, `mesh oidc show|clear`, `mesh invite [--oidc|--no-oidc]`,
+  `mesh join <invitation>` (affiche URL + code puis attend), `mesh nodes` (colonne PROPRIÉTAIRE), `mesh show` (Propriétaire).
+
+## Keycloak de test et e2e
+`docker/keycloak/` (compose `quay.io/keycloak/keycloak:26.8.2`, `start-dev`, 127.0.0.1:8080, realm `rust-mesh`, client public `rust-mesh`
+avec device grant, mapper `groups`, utilisateurs `alice` (groupe `mesh-users`) et `bob`). Test : `bash scripts/e2e-oidc.sh` (sans sudo).
+
+## Limites (v4)
+- Le jeton voyage dans le datagramme UDP `JoinRequest` (CBOR, non chiffré au-delà de l'enveloppe signée) : ~1–2 Ko, peut être fragmenté par IP ; un ID token
+  volé (durée de vie courte, 5 min par défaut sous Keycloak) + une invitation valide permettent d'enrôler un autre appareil au nom de l'humain.
+- Pas de liaison jeton <-> clé du device (pas de nonce / DPoP) ; pas de ré-authentification au renouvellement (le certificat garde son `owner`).
+- Une révocation côté Keycloak (utilisateur désactivé) n'invalide pas les certificats déjà émis : utiliser `mesh revoke` (filtrer `mesh nodes` par propriétaire).
+- JWKS uniquement en mémoire : autorité redémarrée pendant une panne Keycloak = pas de nouvelle adhésion OIDC jusqu'au retour de Keycloak.
+- Android : `nativeJoinInvite` reste synchrone ; une invitation OIDC y affichera le prompt sur stderr seulement (UI d'authentification à faire).
+- Clients privés / secret, PKCE, CA privée pour l'émetteur (webpki-roots uniquement) : non gérés.

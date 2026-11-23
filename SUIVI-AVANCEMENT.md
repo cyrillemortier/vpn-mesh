@@ -12,9 +12,9 @@ Légende : ✅ fait et testé · 🟢 fait, pas encore testé en conditions rée
 
 | Phase | Intitulé | Avancement | État | Commentaire |
 |:---:|---|---|:---:|---|
-| 0 | Spikes techniques | `████░░░░░░` 45 % | 🟡 | WireGuard depuis Rust, TUN et nftables sont validés. Le NAT 4G/CGNAT n'a pas encore été testé, alors que c'est le risque n°1. |
+| 0 | Spikes techniques | `█████░░░░░` 55 % | 🟡 | WireGuard depuis Rust, TUN et nftables sont validés. Le NAT 4G/CGNAT n'a pas encore été testé, alors que c'est le risque n°1. |
 | 1 | Mesh minimal Linux | `██████████` 100 % | ✅ | 2 puis 3 nœuds, ping via le tunnel et découverte par rendez-vous, validés en namespaces réseau. |
-| 2 | Bootstrap / admission | `█████░░░░░` 50 % | 🟡 | Invitation en ligne et démon « à la Tailscale » validés en e2e. Keycloak, Cloudflare et le QR code ne sont pas faits. |
+| 2 | Bootstrap / admission | `███████░░░` 70 % | 🟡 | Invitation en ligne, démon « à la Tailscale » et **Keycloak OIDC** (device flow) validés en e2e. Cloudflare et le QR code ne sont pas faits. |
 | 3 | Résilience distribuée | `███░░░░░░░` 30 % | 🟡 | Révocation et renouvellement des certificats faits, testés en e2e. Pas encore de Raft : l'autorité reste le fondateur. |
 | 4 | NAT traversal | `██░░░░░░░░` 20 % | 🟡 | Mécanismes de base en place (≈ STUN via les pairs, hints). Pas de punch coordonné. |
 | 5 | Routage avancé | `██░░░░░░░░` 25 % | 🟡 | Le subnet router Linux est fait. Exit node, DNS et IPv6 restent à faire. |
@@ -28,7 +28,7 @@ xychart-beta
     title "Avancement par phase (%)"
     x-axis ["P0 Spikes", "P1 Mesh", "P2 Admission", "P3 Résilience", "P4 NAT", "P5 Routage", "P6 Clients", "P7 Durcis.", "CI/CD"]
     y-axis "%" 0 --> 100
-    bar [45, 100, 50, 30, 20, 25, 55, 15, 30]
+    bar [55, 100, 70, 30, 20, 25, 55, 15, 30]
 ```
 
 ---
@@ -44,7 +44,7 @@ xychart-beta
 | 3 | Hole punching entre deux NAT réels | ⬜ | **Prioritaire.** Validé seulement en LAN simulé. |
 | 4 | 4G/5G ↔ fibre homelab | ⬜ | **Prioritaire.** |
 | 5 | Control plane QUIC | ➖ | Remplacé par des messages UDP signés, multiplexés sur le socket WireGuard. |
-| 6 | OIDC Keycloak | ⬜ | |
+| 6 | OIDC Keycloak | ✅ | Keycloak 26 de test, alice admise et bob refusé. Le tunnel continue de fonctionner quand Keycloak est coupé. |
 | 7 | JoinTicket signé | ✅ | Invitation `rminv1.` signée par l'autorité, à usages limités, testée en e2e. |
 | 8 | Passage Wi-Fi → 5G | ⬜ | Le roaming d'endpoint existe, mais n'a pas été testé sur un vrai changement de réseau. |
 | 9 | Routage `0.0.0.0/0` via un pair | ⬜ | |
@@ -72,7 +72,7 @@ xychart-beta
 | Invitation en ligne (`mesh join rminv1…`) | ✅ | Expiration, usages limités (une invitation épuisée est refusée), rate limit. Testé en e2e. |
 | JoinTicket multi-seeds | ✅ | Seeds inclus dans l'invitation, plus `MESH_SEEDS`. |
 | Démon persistant + `mesh up` / `mesh down` | ✅ | Socket IPC (groupe `rust-mesh`), état mémorisé au redémarrage. Testé en e2e. |
-| Keycloak OIDC | ⬜ | |
+| Keycloak OIDC | ✅ | Device flow comme `tailscale login`, JWT vérifié (JWKS), politique par groupe. Le propriétaire est inscrit dans le certificat. Testé en e2e sur un Keycloak de test (Docker). |
 | Bootstrap API + Cloudflare Tunnel | ⬜ | Condition du critère « aucun port ouvert ». |
 | QR code | ⬜ | Le partage de l'invitation par lien et intent Android est prévu. |
 | Admission `pending` / quarantaine | ⬜ | |
@@ -157,6 +157,10 @@ Mesure de départ (i7-1265U) : rust-mesh **0,62 Gbit/s**, WireGuard kernel **2,8
 | F1.a | Compression **au niveau applicatif** (zstd) | La compression est faite dans le service de transfert, **pas dans le tunnel**. Grand contexte, seuls les fichiers compressibles sont compressés, pas de fuite de type VORACLE. | F1 |
 | F1.b | Reprise sur coupure, déduplication par blocs | Fichiers découpés en blocs hachés. Seuls les blocs manquants sont renvoyés. | F1 |
 
+| S1 | Lier le jeton OIDC à la demande (anti-rejeu : `iat` récent + `jti` à usage unique, ou DPoP) | Un jeton volé + une invitation valide permettent aujourd'hui d'enrôler un autre appareil | Keycloak ✅ |
+| S2 | UI Android pour le device flow OIDC (afficher l'URL et le code, ouvrir le navigateur) | `nativeJoinInvite` ne fait encore qu'écrire le code sur stderr | Keycloak ✅ |
+| S3 | Brancher le vrai Keycloak du homelab (CA privée, HTTPS) | Seul le Keycloak de test est validé | — |
+
 Décision : **le tunnel ne compresse pas** (comme WireGuard, Tailscale et NetBird). C'est inutile sur un trafic déjà chiffré ou compressé, risqué (attaques CRIME, BREACH, VORACLE) et coûteux en CPU. La compression viendra avec F1, côté application.
 
 ---
@@ -168,7 +172,7 @@ Décision : **le tunnel ne compresse pas** (comme WireGuard, Tailscale et NetBir
 | 1 | Trois machines Linux forment un mesh | ✅ en namespaces, ⬜ sur de vraies machines |
 | 2 | Aucun port publié sur le homelab | ⬜ |
 | 3 | Un nouveau device distant atteint le bootstrap via Cloudflare | ⬜ |
-| 4 | Il s'authentifie via Keycloak | ⬜ |
+| 4 | Il s'authentifie via Keycloak | ✅ e2e (Keycloak de test) |
 | 5 | Il obtient une identité de membre | ✅ |
 | 6 | Cloudflare sort du chemin une fois WireGuard établi | ➖ |
 | 7 | Un changement de leader n'interrompt pas le trafic P2P | ⬜ |
@@ -179,7 +183,7 @@ Décision : **le tunnel ne compresse pas** (comme WireGuard, Tailscale et NetBir
 | 12 | La révocation coupe effectivement le membre | ✅ testé en e2e |
 | 13 | Une perte de Cloudflare n'interrompt pas le mesh formé | ✅ par construction |
 
-**Score : 5 critères atteints sur 13, 2 en cours.**
+**Score : 6 critères atteints sur 13, 2 en cours.**
 
 ---
 

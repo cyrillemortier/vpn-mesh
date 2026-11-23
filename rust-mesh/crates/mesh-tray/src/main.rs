@@ -93,6 +93,7 @@ mod win {
             "stopped" => (Color::Grey, "Déconnecté".to_string()),
             "starting" => (Color::Orange, "Connexion en cours…".to_string()),
             "needs-join" => (Color::Orange, "Aucun réseau — rejoindre une invitation".to_string()),
+            "joining" => (Color::Orange, "Adhésion en cours (authentification ?) — voir `mesh status`".to_string()),
             "error" => (Color::Red, format!("Erreur : {err}")),
             other => (Color::Grey, other.to_string()),
         };

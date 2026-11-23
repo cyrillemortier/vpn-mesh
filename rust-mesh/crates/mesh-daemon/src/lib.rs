@@ -6,9 +6,9 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use ipnet::Ipv4Net;
 use mesh_dataplane::{Engine, Status};
-use mesh_ipc::{DaemonStatus, Request, Response};
+use mesh_ipc::{AuthPrompt, DaemonStatus, Request, Response};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, Notify, watch};
 use tracing::{error, info, warn};
 
 const DAEMON_FILE: &str = "daemon.toml";
@@ -87,6 +87,18 @@ struct Inner {
     st: St,
     engine: Option<RunningEngine>,
     generation: u64,
+    /// Adhésion en ligne en cours (éventuellement en attente d'authentification OIDC).
+    joining: Option<Arc<JoinTask>>,
+    /// Dernière erreur d'adhésion (affichée tant qu'aucun mesh n'est rejoint).
+    join_error: Option<String>,
+}
+
+/// Adhésion en ligne exécutée en arrière-plan : le device flow OIDC peut durer plusieurs minutes.
+struct JoinTask {
+    pending: std::sync::Mutex<Option<AuthPrompt>>,
+    prompt_notify: Notify,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    done: watch::Sender<Option<std::result::Result<(), String>>>,
 }
 
 struct Daemon {
@@ -137,8 +149,12 @@ impl Daemon {
         let is_authority = loaded.as_ref().is_some_and(|n| n.mesh.authority_key == n.identity.public());
         // Révocation persistée (revocations.toml) : état « revoked » même démon arrêté.
         let persisted_revoked = loaded.as_ref().and_then(|n| n.revoked.as_ref()).map(revoked_message);
-        let (state, err) = if !has_mesh(&self.dir) {
-            ("needs-join", None)
+        let joining = inner.joining.clone();
+        let pending_auth = joining.as_ref().and_then(|j| j.pending.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        let (state, err) = if joining.is_some() {
+            ("joining", None)
+        } else if !has_mesh(&self.dir) {
+            ("needs-join", inner.join_error.clone())
         } else {
             match &inner.st {
                 St::Revoked(m) => ("revoked", Some(m.clone())),
@@ -152,7 +168,7 @@ impl Daemon {
             (St::Running, Some(e)) => Some(e.status.borrow().clone()),
             _ => None,
         };
-        DaemonStatus { state: state.into(), error: err, is_authority, mesh }
+        DaemonStatus { state: state.into(), pending_auth, error: err, is_authority, mesh }
     }
 
     /// Prépare TUN/UDP/routes puis lance le moteur. L'appelant tient `cmd`.
@@ -260,15 +276,93 @@ impl Daemon {
         }
     }
 
-    async fn join(self: &Arc<Self>, invite: &str, name: Option<String>) -> Result<()> {
+    /// Démarre l'adhésion en ligne en arrière-plan. L'appelant tient `cmd`.
+    async fn begin_join(self: &Arc<Self>, invite: String, name: Option<String>) -> Result<Arc<JoinTask>> {
         if self.is_running().await {
             bail!("le nœud est actif : `mesh down` puis `mesh leave` avant de rejoindre un autre mesh");
         }
+        if has_mesh(&self.dir) {
+            bail!("ce nœud appartient déjà à un mesh : `mesh leave` d'abord");
+        }
+        let (done, _) = watch::channel(None);
+        let task = Arc::new(JoinTask {
+            pending: std::sync::Mutex::new(None),
+            prompt_notify: Notify::new(),
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            done,
+        });
+        {
+            let mut inner = self.inner.lock().await;
+            if inner.joining.is_some() {
+                bail!("une adhésion est déjà en cours (`mesh status`)");
+            }
+            inner.joining = Some(task.clone());
+            inner.join_error = None;
+        }
+        let me = self.clone();
+        let t = task.clone();
+        tokio::spawn(async move { me.run_join(t, invite, name).await });
+        Ok(task)
+    }
+
+    async fn run_join(self: Arc<Self>, task: Arc<JoinTask>, invite: String, name: Option<String>) {
         let name = name.or_else(|| self.env.node_name.clone()).unwrap_or_else(hostname);
         let port = self.env.listen_port.unwrap_or(DEFAULT_PORT);
-        let cert = mesh_node::join_with_invite_ex(&self.dir, invite, &name, port, &self.env.extra_seeds).await?;
-        info!("mesh rejoint : {} -> {}", cert.name, cert.mesh_ip);
-        Ok(())
+        let t = task.clone();
+        let hooks = mesh_node::JoinHooks {
+            on_prompt: Arc::new(move |p| {
+                warn!("authentification requise : ouvrez {} (code {})", p.best_url(), p.user_code);
+                *t.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(AuthPrompt {
+                    verification_uri: p.verification_uri.clone(),
+                    verification_uri_complete: p.verification_uri_complete.clone(),
+                    user_code: p.user_code.clone(),
+                    expires_in: p.expires_in,
+                });
+                t.prompt_notify.notify_one();
+            }),
+            cancel: task.cancel.clone(),
+        };
+        let res = mesh_node::join_with_invite_hooks(&self.dir, &invite, &name, port, &self.env.extra_seeds, hooks).await;
+        let out: std::result::Result<(), String> = match res {
+            Ok(cert) => {
+                info!("mesh rejoint : {} -> {}", cert.name, cert.mesh_ip);
+                let _g = self.cmd.lock().await;
+                write_want_up(&self.dir, true);
+                self.start().await.map_err(|e| format!("{e:#}"))
+            }
+            Err(e) => Err(format!("{e:#}")),
+        };
+        {
+            let mut inner = self.inner.lock().await;
+            inner.joining = None;
+            inner.join_error = out.as_ref().err().cloned();
+        }
+        if let Err(e) = &out {
+            error!(error = %e, "adhésion par invitation");
+        }
+        let _ = task.done.send(Some(out));
+    }
+
+    /// Attend la fin de l'adhésion ou l'apparition du prompt d'authentification.
+    async fn wait_join(&self, task: &Arc<JoinTask>) -> Result<Response> {
+        let mut done = task.done.subscribe();
+        loop {
+            let finished = done.borrow().clone();
+            if let Some(res) = finished {
+                return match res {
+                    Ok(()) => Ok(Response { ok: true, status: Some(self.status().await), ..Default::default() }),
+                    Err(e) => Err(anyhow::anyhow!("{e}")),
+                };
+            }
+            let prompt = task.pending.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if prompt.is_some() {
+                return Ok(Response { ok: true, status: Some(self.status().await), prompt, ..Default::default() });
+            }
+            tokio::select! {
+                _ = task.prompt_notify.notified() => {}
+                _ = done.changed() => {}
+            }
+        }
     }
 
     async fn leave(&self) -> Result<()> {
@@ -292,7 +386,8 @@ impl Daemon {
     }
 
     async fn handle(self: Arc<Self>, req: Request) -> Response {
-        let _g = self.cmd.lock().await;
+        // Status et Join (qui attend l'humain) ne tiennent pas le verrou de commande.
+        let _g = if matches!(req, Request::Status | Request::Join { .. }) { None } else { Some(self.cmd.lock().await) };
         let r: Result<Response> = async {
             match req {
                 Request::Status => Ok(Response { ok: true, status: Some(self.status().await), ..Default::default() }),
@@ -307,24 +402,46 @@ impl Daemon {
                     Ok(Response::ok())
                 }
                 Request::Join { invite, name } => {
-                    if has_mesh(&self.dir) {
-                        bail!("ce nœud appartient déjà à un mesh : `mesh leave` d'abord");
-                    }
-                    self.join(&invite, name).await?;
-                    write_want_up(&self.dir, true);
-                    self.start().await?;
-                    Ok(Response { ok: true, status: Some(self.status().await), ..Default::default() })
+                    let task = {
+                        let _g = self.cmd.lock().await;
+                        self.begin_join(invite, name).await?
+                    };
+                    self.wait_join(&task).await
                 }
                 Request::Leave => {
+                    let joining = self.inner.lock().await.joining.clone();
+                    if let Some(j) = joining {
+                        j.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                     self.leave().await?;
                     Ok(Response::ok())
                 }
-                Request::InviteCreate { ttl_secs, max_uses, routes, roles, cert_ttl_secs } => {
+                Request::InviteCreate { ttl_secs, max_uses, routes, roles, cert_ttl_secs, require_oidc } => {
                     let token = mesh_node::create_invite(
                         &self.dir,
-                        &mesh_node::InviteOptions { ttl_secs, max_uses, roles, routes, seeds: vec![], cert_ttl_secs },
+                        &mesh_node::InviteOptions { ttl_secs, max_uses, roles, routes, seeds: vec![], cert_ttl_secs, require_oidc },
                     )?;
                     Ok(Response { ok: true, token: Some(token), ..Default::default() })
+                }
+                Request::OidcSet { issuer, client_id, groups, emails } => {
+                    mesh_node::set_oidc(
+                        &self.dir,
+                        &mesh_node::OidcConfig { issuer, client_id, allowed_groups: groups, allowed_emails: emails },
+                    )?;
+                    Ok(Response::ok())
+                }
+                Request::OidcShow => {
+                    let oidc = mesh_node::load_oidc(&self.dir)?.map(|c| mesh_ipc::OidcInfo {
+                        issuer: c.issuer,
+                        client_id: c.client_id,
+                        groups: c.allowed_groups,
+                        emails: c.allowed_emails,
+                    });
+                    Ok(Response { ok: true, oidc, ..Default::default() })
+                }
+                Request::OidcClear => {
+                    mesh_node::clear_oidc(&self.dir)?;
+                    Ok(Response::ok())
                 }
                 Request::Revoke { target, reason } => {
                     let reason = reason.unwrap_or_default();
@@ -346,6 +463,7 @@ impl Daemon {
                             serial: n.serial,
                             expires_at: n.expires_at,
                             revoked: n.revoked,
+                            owner: n.owner,
                         })
                         .collect();
                     Ok(Response { ok: true, nodes: Some(nodes), ..Default::default() })
@@ -370,7 +488,7 @@ pub async fn run(opts: DaemonOptions, mut shutdown: watch::Receiver<bool>) -> Re
     let d = Arc::new(Daemon {
         dir: dir.clone(),
         env: env.clone(),
-        inner: Mutex::new(Inner { st: St::Stopped, engine: None, generation: 0 }),
+        inner: Mutex::new(Inner { st: St::Stopped, engine: None, generation: 0, joining: None, join_error: None }),
         cmd: Mutex::new(()),
     });
 
@@ -410,12 +528,11 @@ pub async fn run(opts: DaemonOptions, mut shutdown: watch::Receiver<bool>) -> Re
                     Err(e) => d.inner.lock().await.st = St::Error(format!("init : {e:#}")),
                 }
             } else if let Some(inv) = &env.invite {
-                match d.join(inv, None).await {
-                    Ok(()) => want_up = env.auto_up != Some(false),
-                    Err(e) => {
-                        error!(error = %e, "adhésion par invitation");
-                        d.inner.lock().await.st = St::Error(format!("join : {e:#}"));
-                    }
+                // En arrière-plan : l'authentification humaine (OIDC) peut prendre du temps ;
+                // l'adhésion démarre le mesh elle-même une fois terminée.
+                if let Err(e) = d.begin_join(inv.clone(), None).await {
+                    error!(error = %e, "adhésion par invitation");
+                    d.inner.lock().await.st = St::Error(format!("join : {e:#}"));
                 }
             }
         }

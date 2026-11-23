@@ -6,6 +6,7 @@ members = [
     "crates/mesh-proto",
     "crates/mesh-dataplane",
     "crates/mesh-platform",
+    "crates/mesh-oidc",
     "crates/mesh-node",
     "crates/mesh-ipc",
     "crates/mesh-daemon",
@@ -27,6 +28,7 @@ mesh-crypto = { path = "crates/mesh-crypto" }
 mesh-proto = { path = "crates/mesh-proto" }
 mesh-dataplane = { path = "crates/mesh-dataplane" }
 mesh-platform = { path = "crates/mesh-platform" }
+mesh-oidc = { path = "crates/mesh-oidc" }
 mesh-node = { path = "crates/mesh-node" }
 mesh-ipc = { path = "crates/mesh-ipc" }
 mesh-daemon = { path = "crates/mesh-daemon" }

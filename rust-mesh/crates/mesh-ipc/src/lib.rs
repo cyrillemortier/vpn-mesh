@@ -30,7 +30,23 @@ pub enum Request {
         /// Durée de vie (secondes) des certificats émis via l'invitation ; absent : politique de l'autorité.
         #[serde(default)]
         cert_ttl_secs: Option<u64>,
+        /// Exiger OIDC : absent = oui si le mesh a une configuration OIDC (Contrats v4).
+        #[serde(default)]
+        require_oidc: Option<bool>,
     },
+    /// Autorité : définit la configuration OIDC du mesh.
+    OidcSet {
+        issuer: String,
+        client_id: String,
+        #[serde(default)]
+        groups: Vec<String>,
+        #[serde(default)]
+        emails: Vec<String>,
+    },
+    /// Autorité : affiche la configuration OIDC (réponse : `oidc`, absente si non configuré).
+    OidcShow,
+    /// Autorité : supprime la configuration OIDC.
+    OidcClear,
     /// Autorité : révoque un nœud (node_id complet/préfixe ou nom).
     Revoke { target: String, #[serde(default)] reason: Option<String> },
     /// Autorité : liste des certificats émis.
@@ -47,6 +63,30 @@ pub struct NodeInfo {
     #[serde(default)]
     pub expires_at: Option<u64>,
     pub revoked: bool,
+    /// Propriétaire humain authentifié par OIDC (Contrats v4).
+    #[serde(default)]
+    pub owner: Option<String>,
+}
+
+/// Ce que l'humain doit faire pour s'authentifier (device flow OIDC).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AuthPrompt {
+    pub verification_uri: String,
+    #[serde(default)]
+    pub verification_uri_complete: Option<String>,
+    pub user_code: String,
+    pub expires_in: u64,
+}
+
+/// Configuration OIDC du mesh (réponse de `OidcShow`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct OidcInfo {
+    pub issuer: String,
+    pub client_id: String,
+    #[serde(default)]
+    pub groups: Vec<String>,
+    #[serde(default)]
+    pub emails: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -60,6 +100,11 @@ pub struct Response {
     pub token: Option<String>,
     #[serde(default)]
     pub nodes: Option<Vec<NodeInfo>>,
+    /// `Join` : authentification humaine en attente (l'adhésion continue en arrière-plan).
+    #[serde(default)]
+    pub prompt: Option<AuthPrompt>,
+    #[serde(default)]
+    pub oidc: Option<OidcInfo>,
 }
 
 impl Response {
@@ -73,8 +118,12 @@ impl Response {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DaemonStatus {
-    /// "needs-join" | "stopped" | "starting" | "running" | "revoked" | "error"
+    /// "needs-join" | "joining" | "stopped" | "starting" | "running" | "revoked" | "error"
+    /// (`joining` : adhésion en cours, éventuellement en attente d'authentification — voir `pending_auth`).
     pub state: String,
+    /// Présent en état `joining` quand l'humain doit s'authentifier.
+    #[serde(default)]
+    pub pending_auth: Option<AuthPrompt>,
     #[serde(default)]
     pub error: Option<String>,
     pub is_authority: bool,
@@ -304,7 +353,7 @@ mod tests {
         srv.await.unwrap().unwrap();
         let e = call(&ep, &Request::Up).await.unwrap_err();
         assert!(e.to_string().contains("le démon ne tourne pas"));
-        let j = serde_json::to_string(&Request::InviteCreate { ttl_secs: 1, max_uses: 1, routes: vec![], roles: vec![], cert_ttl_secs: None }).unwrap();
+        let j = serde_json::to_string(&Request::InviteCreate { ttl_secs: 1, max_uses: 1, routes: vec![], roles: vec![], cert_ttl_secs: None, require_oidc: None }).unwrap();
         assert!(j.contains("\"cmd\":\"invite-create\""));
         // compatibilité : un ancien client n'envoie pas cert_ttl_secs / reason
         let old: Request = serde_json::from_str(r#"{"cmd":"invite-create","ttl_secs":1,"max_uses":1,"routes":[],"roles":[]}"#).unwrap();

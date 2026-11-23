@@ -324,6 +324,13 @@ pub struct MemberCert {
     pub serial: u64,
     pub issued_at: u64,
     pub expires_at: Option<u64>,
+    /// Propriétaire humain authentifié par OIDC à l'enrôlement (Contrats v4) :
+    /// `preferred_username`, sinon e-mail. Absent pour les nœuds admis sans OIDC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// Claim `sub` de l'ID token (identifiant stable de l'humain chez l'émetteur).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_sub: Option<String>,
 }
 
 impl MemberCert {
@@ -401,6 +408,13 @@ pub struct InviteBody {
     /// (absent : politique par défaut de l'autorité, sinon pas d'expiration).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert_ttl_secs: Option<u64>,
+    /// Contrats v4 : l'enrôlement exige un ID token OIDC valide.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub requires_oidc: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oidc_issuer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oidc_client_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

@@ -274,6 +274,8 @@ mod tests {
             serial,
             issued_at: 0,
             expires_at: None,
+            owner: None,
+            owner_sub: None,
         }
     }
 

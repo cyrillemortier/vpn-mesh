@@ -92,6 +92,17 @@ enum Cmd {
         /// (30d recommandé).
         #[arg(long)]
         cert_ttl: Option<String>,
+        /// Exiger l'authentification OIDC (défaut automatique : oui si le mesh a OIDC configuré)
+        #[arg(long, conflicts_with = "no_oidc")]
+        oidc: bool,
+        /// Invitation sans authentification OIDC (même si le mesh en a une)
+        #[arg(long)]
+        no_oidc: bool,
+    },
+    /// Configuration de l'authentification humaine OIDC / Keycloak (autorité, via le démon)
+    Oidc {
+        #[command(subcommand)]
+        cmd: OidcCmd,
     },
     /// Révoque un nœud (autorité uniquement, via le démon)
     Revoke {
@@ -114,6 +125,27 @@ enum Cmd {
     },
     /// Affiche l'identité, l'IP et le mesh
     Show,
+}
+
+#[derive(Subcommand)]
+enum OidcCmd {
+    /// Définit l'émetteur OIDC (ex. https://sso.example.org/realms/homelab) et le client public
+    Set {
+        #[arg(long)]
+        issuer: String,
+        #[arg(long)]
+        client_id: String,
+        /// Groupe (claim `groups`) autorisé à s'enrôler (répétable) ; sans --group ni --email : tout utilisateur du realm
+        #[arg(long = "group")]
+        groups: Vec<String>,
+        /// E-mail autorisé (répétable)
+        #[arg(long = "email")]
+        emails: Vec<String>,
+    },
+    /// Affiche la configuration OIDC
+    Show,
+    /// Supprime la configuration OIDC (les nouvelles invitations ne l'exigeront plus)
+    Clear,
 }
 
 fn main() {
@@ -163,7 +195,7 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Admit { token, ip, routes, seeds, ttl_days, ttl_secs } => {
-            let (cert, bundle) = mesh_node::admit(&dir, &token, &AdmitOptions { ip, routes, roles: vec![], seeds, ttl_days, ttl_secs })?;
+            let (cert, bundle) = mesh_node::admit(&dir, &token, &AdmitOptions { ip, routes, roles: vec![], seeds, ttl_days, ttl_secs, owner: None })?;
             eprintln!("Nœud admis : {} ({}) -> {} (série {})", cert.name, cert.node_id.short(), cert.mesh_ip, cert.serial);
             eprintln!("Transmettez ce token au nœud (`mesh join`) :");
             println!("{bundle}");
@@ -181,7 +213,24 @@ fn run(cli: Cli) -> Result<()> {
                 eprintln!("Mesh rejoint : {} -> {}", cert.name, cert.mesh_ip);
                 return Ok(());
             }
-            ipc(&ep, Request::Join { invite: invite.trim().to_string(), name })?;
+            let r = ipc(&ep, Request::Join { invite: invite.trim().to_string(), name })?;
+            if let Some(p) = r.prompt {
+                // Adhésion en attente de l'humain : le démon continue en arrière-plan.
+                eprintln!("Authentification requise. Ouvrez dans un navigateur :");
+                eprintln!("  {}", p.verification_uri_complete.as_deref().unwrap_or(&p.verification_uri));
+                eprintln!("Code de l'appareil : {}  (valable {} s)", p.user_code, p.expires_in);
+                eprintln!("En attente de l'authentification…");
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    let st = ipc(&ep, Request::Status)?.status.context("réponse sans statut")?;
+                    if st.state != "joining" {
+                        if let Some(e) = st.error.filter(|_| st.state == "needs-join" || st.state == "error") {
+                            bail!("{e}");
+                        }
+                        break;
+                    }
+                }
+            }
             eprintln!("Mesh rejoint et démarré.");
             Ok(())
         }
@@ -200,14 +249,40 @@ fn run(cli: Cli) -> Result<()> {
             eprintln!("Mesh arrêté.");
             Ok(())
         }
-        Cmd::Invite { ttl, uses, routes, roles, cert_ttl } => {
+        Cmd::Invite { ttl, uses, routes, roles, cert_ttl, oidc, no_oidc } => {
             let ttl_secs = parse_ttl(&ttl)?;
             let cert_ttl_secs = cert_ttl.as_deref().map(parse_ttl).transpose()?;
-            let r = ipc(&ep, Request::InviteCreate { ttl_secs, max_uses: uses, routes, roles, cert_ttl_secs })?;
+            let r = ipc(&ep, Request::InviteCreate { ttl_secs, max_uses: uses, routes, roles, cert_ttl_secs, require_oidc: if oidc { Some(true) } else if no_oidc { Some(false) } else { None } })?;
             eprintln!("Invitation valable {ttl}, {uses} utilisation(s). Sur l'autre nœud : `mesh join <invitation>`");
             println!("{}", r.token.unwrap_or_default());
             Ok(())
         }
+        Cmd::Oidc { cmd } => match cmd {
+            OidcCmd::Set { issuer, client_id, groups, emails } => {
+                ipc(&ep, Request::OidcSet { issuer, client_id, groups, emails })?;
+                eprintln!("OIDC configuré : les prochaines invitations exigeront l'authentification (--no-oidc pour l'éviter).");
+                Ok(())
+            }
+            OidcCmd::Show => {
+                match ipc(&ep, Request::OidcShow)?.oidc {
+                    None => println!("OIDC non configuré."),
+                    Some(o) => {
+                        println!("Émetteur  : {}", o.issuer);
+                        println!("Client ID : {}", o.client_id);
+                        println!("Groupes   : {}", if o.groups.is_empty() { "(tous)".into() } else { o.groups.join(", ") });
+                        if !o.emails.is_empty() {
+                            println!("E-mails   : {}", o.emails.join(", "));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            OidcCmd::Clear => {
+                ipc(&ep, Request::OidcClear)?;
+                eprintln!("Configuration OIDC supprimée.");
+                Ok(())
+            }
+        },
         Cmd::Revoke { target, reason } => {
             ipc(&ep, Request::Revoke { target: target.clone(), reason })?;
             eprintln!("Nœud « {target} » révoqué : la liste est diffusée aux pairs connectés.");
@@ -250,14 +325,14 @@ fn nodes(endpoint: &str, json: bool) -> Result<()> {
         return Ok(());
     }
     let now = mesh_core::now_secs();
-    println!("{:<16} {:<15} {:<34} {:>6} {:<22} ÉTAT", "NOM", "IP MESH", "NODE_ID", "SÉRIE", "EXPIRE");
+    println!("{:<16} {:<15} {:<34} {:>6} {:<14} {:<16} ÉTAT", "NOM", "IP MESH", "NODE_ID", "SÉRIE", "EXPIRE", "PROPRIÉTAIRE");
     for n in &list {
         let exp = match n.expires_at {
             None => "jamais".to_string(),
             Some(e) if e <= now => "expiré".to_string(),
             Some(e) => format!("dans {}", human_span(e - now)),
         };
-        println!("{:<16} {:<15} {:<34} {:>6} {:<22} {}", n.name, n.mesh_ip, n.node_id, n.serial, exp, if n.revoked { "RÉVOQUÉ" } else { "actif" });
+        println!("{:<16} {:<15} {:<34} {:>6} {:<14} {:<16} {}", n.name, n.mesh_ip, n.node_id, n.serial, exp, n.owner.as_deref().unwrap_or("-"), if n.revoked { "RÉVOQUÉ" } else { "actif" });
     }
     Ok(())
 }
@@ -285,6 +360,9 @@ fn show(dir: &std::path::Path) -> Result<()> {
     if !c.routes.is_empty() {
         let r: Vec<String> = c.routes.iter().map(|r| r.to_string()).collect();
         println!("Routes    : {}", r.join(", "));
+    }
+    if let Some(o) = &c.owner {
+        println!("Propriétaire : {o} (OIDC)");
     }
     println!("Série     : {}", c.serial);
     match c.expires_at {
@@ -334,6 +412,8 @@ fn status(endpoint: &str, json: bool) -> Result<()> {
     }
     let label = match ds.state.as_str() {
         "needs-join" => "aucun mesh : `mesh join <invitation>`",
+        "joining" if ds.pending_auth.is_some() => "en attente d'authentification",
+        "joining" => "adhésion en cours",
         "stopped" => "arrêté (`mesh up`)",
         "starting" => "démarrage",
         "running" => "actif",
@@ -343,6 +423,10 @@ fn status(endpoint: &str, json: bool) -> Result<()> {
     println!("Démon : {label}{}", if ds.is_authority { " [autorité]" } else { "" });
     if let Some(e) = &ds.error {
         println!("Erreur : {e}");
+    }
+    if let Some(p) = &ds.pending_auth {
+        println!("Ouvrez : {}", p.verification_uri_complete.as_deref().unwrap_or(&p.verification_uri));
+        println!("Code   : {}  (valable {} s)", p.user_code, p.expires_in);
     }
     let Some(st) = ds.mesh else { return Ok(()) };
     let now = mesh_core::now_secs();
