@@ -69,6 +69,38 @@ fn op_join(dir: &Path, token: &str) -> String {
     .to_string()
 }
 
+/// Rejoint un mesh via une invitation `rminv1.` (runtime tokio temporaire).
+/// Nécessite `mesh_node::join_with_invite` : activer la feature `join-invite`
+/// (désactivée par défaut tant que la fonction n'existe pas dans mesh-node).
+fn op_join_invite(dir: &Path, invite: &str, name: &str) -> String {
+    let _ = std::fs::create_dir_all(dir);
+    let res: anyhow::Result<(String, String)> = (|| {
+        #[cfg(feature = "join-invite")]
+        {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let cert = rt.block_on(mesh_node::join_with_invite(
+                dir,
+                invite.trim(),
+                name,
+                DEFAULT_PORT,
+            ))?;
+            Ok((cert.mesh_ip.to_string(), cert.name))
+        }
+        #[cfg(not(feature = "join-invite"))]
+        {
+            let _ = (dir, invite, name);
+            anyhow::bail!("non disponible (join_with_invite absent)")
+        }
+    })();
+    match res {
+        Ok((ip, mesh)) => serde_json::json!({ "ok": true, "meshIp": ip, "meshName": mesh }),
+        Err(e) => serde_json::json!({ "ok": false, "error": format!("{e:#}") }),
+    }
+    .to_string()
+}
+
 fn op_request(dir: &Path, name: &str) -> String {
     let _ = std::fs::create_dir_all(dir);
     match mesh_node::create_join_request(dir, name, DEFAULT_PORT) {
@@ -296,6 +328,23 @@ mod jni_glue {
             let dir = dir_of(env, &state_dir)?;
             let token = arg(env, &token)?;
             JString::from_str(env, op_join(&dir, &token))
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_rustmesh_vpn_MeshBridge_nativeJoinInvite<'l>(
+        mut env: EnvUnowned<'l>,
+        _c: JClass<'l>,
+        state_dir: JString<'l>,
+        invite: JString<'l>,
+        name: JString<'l>,
+    ) -> JString<'l> {
+        env.with_env(|env| -> JResult<_> {
+            let dir = dir_of(env, &state_dir)?;
+            let invite = arg(env, &invite)?;
+            let name = arg(env, &name)?;
+            JString::from_str(env, op_join_invite(&dir, &invite, &name))
         })
         .resolve::<ThrowRuntimeExAndDefault>()
     }

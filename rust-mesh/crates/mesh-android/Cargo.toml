@@ -18,3 +18,8 @@ tokio = { workspace = true }
 tun-rs = { workspace = true }
 tracing = { workspace = true }
 jni = { workspace = true }
+
+[features]
+# Activée par défaut : mesh_node::join_with_invite est disponible.
+default = ["join-invite"]
+join-invite = []

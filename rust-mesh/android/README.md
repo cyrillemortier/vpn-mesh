@@ -2,7 +2,7 @@
 
 Application Kotlin (vues classiques, sans Compose) + bibliothèque Rust `mesh-android`
 (JNI, `libmesh_android.so`) qui embarque le moteur WireGuard userspace.
-Le code n'a pas pu être compilé ni testé sur Android lors de sa rédaction.
+L'APK se compile, mais n'a pas été testé sur un appareil.
 
 ## Versions
 
@@ -12,27 +12,40 @@ Le code n'a pas pu être compilé ni testé sur Android lors de sa rédaction.
 
 ## Compilation
 
-1. Outils Rust :
-   ```
-   cargo install cargo-ndk
-   rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
-   ```
-   (le NDK doit être installé, `ANDROID_NDK_HOME` défini)
-2. Bibliothèque native, depuis la racine du workspace :
-   ```
-   cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build --release -p mesh-android
-   ```
-   Ajouter `-t armeabi-v7a -t x86_64` pour les autres ABI.
-3. Application : ouvrir `android/` dans Android Studio, ou `cd android && gradle assembleDebug`.
+Tout est fait dans Docker (image `docker/android-build.Dockerfile` : Rust, NDK r27, SDK 35, Gradle 8.10) :
 
-## Enrôlement
+```
+scripts/build-android.sh
+```
 
-1. Sur le téléphone : « Générer demande » -> token `rmjoin1.…` (copié, partage possible).
-2. Sur l'autorité : `mesh admit <token>` -> token `rmadmit1.…`.
-3. Coller ce token dans l'application, « Rejoindre ».
-4. « Connecter » (autorisation VPN système au premier lancement).
+Le script construit l'image (en cache), compile `libmesh_android.so` pour arm64-v8a, armeabi-v7a et
+x86_64 (`cargo ndk`), puis `gradle assembleDebug`. Résultat : `dist/android/rust-mesh-debug.apk`
+(signé avec la clé debug). Caches dans `.cache/android-build/`.
+
+Installation sur un téléphone (débogage USB activé) :
+
+```
+adb install -r dist/android/rust-mesh-debug.apk
+```
+
+Sans Docker : `cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build --release -p mesh-android`
+puis `cd android && gradle assembleDebug` (NDK et SDK requis).
+
+## Utilisation
+
+1. Sur une machine du mesh, créer une invitation (`rminv1.…`).
+2. Sur le téléphone, ouvrir l'application puis « Rejoindre un réseau » :
+   - coller l'invitation, ou
+   - la partager vers « Rust Mesh » (partage de texte Android), ou
+   - ouvrir un lien `rustmesh://join?invite=rminv1.…`.
+   Le nom de l'appareil est pré-rempli avec le modèle du téléphone.
+3. « Connecter » (autorisation VPN système au premier lancement). L'écran principal affiche l'état,
+   le nom du réseau, l'IP du mesh, le nombre de pairs et la liste des pairs (rafraîchie toutes les 2 s).
+4. « Déconnecter » dans l'application ou depuis la notification.
 
 Les données (clés, certificat) sont dans `filesDir/rust-mesh`.
+L'ancien flux manuel demande/admission (`nativeRequest`/`nativeJoin`) n'est plus dans l'interface
+mais reste disponible côté JNI.
 
 ## Limitations
 

@@ -98,7 +98,15 @@ class MeshVpnService : VpnService() {
         val open = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
         )
+        val stop = PendingIntent.getService(
+            this, 1,
+            Intent(this, MeshVpnService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE
+        )
         val n = Notification.Builder(this, CHANNEL)
+            .addAction(
+                Notification.Action.Builder(null, "Déconnecter", stop).build()
+            )
             .setContentTitle("Rust Mesh")
             .setContentText("VPN mesh actif")
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
