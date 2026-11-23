@@ -1,0 +1,62 @@
+# Suivi d'avancement — rust-mesh
+
+Référence : `../mesh-rust-note-cadrage.md`. Contrats d'API : `docs/CONTRACTS.md`.
+
+## Choix techniques (session du 2026-11-23)
+
+- **Data plane commun aux 4 OS** : WireGuard userspace `boringtun` 0.7 + TUN `tun-rs` 2.8
+  (Linux, Windows via wintun, macOS utun, Android via fd du VpnService).
+  Le backend WireGuard kernel Linux reste une optimisation ultérieure (ADR 1).
+- **Contrôle multiplexé sur le socket WireGuard** : paquets préfixés `0xFF 'R' 'M' 0x01`,
+  signés Ed25519, transportant le certificat de membre. Le même trou NAT sert au contrôle et au WireGuard.
+- **Autorité phase 1** : la clé d'identité du fondateur signe les certificats (MeshParams.authority_key).
+  Elle sera remplacée par l'état répliqué des voters en phase 3.
+- **Certificats** : on signe les octets CBOR exacts. Pas de canonicalisation, le vérificateur décode ce qu'il a vérifié.
+- **Routes de sous-réseau** : inscrites par l'autorité dans le certificat. C'est le certificat qui vaut approbation : un pair ne peut pas annoncer de route lui-même.
+- **Découverte** : seeds `hôte:port` + Hello périodiques avec `observed_addr` (équivalent STUN),
+  `local_endpoints` (LAN) et `hints` (endpoints des autres pairs, pour le hole punching via un pair rendez-vous).
+
+## État des crates
+
+| Crate | Rôle | État |
+|---|---|---|
+| mesh-core | types, certificats, tokens | écrit, tests unitaires |
+| mesh-crypto | Ed25519 / X25519, signature des certificats | écrit, tests unitaires |
+| mesh-proto | Hello signé, démultiplexage | écrit, tests unitaires |
+| mesh-dataplane | moteur boringtun + TUN + UDP | écrit, 9 tests dont 2 moteurs en mémoire |
+| mesh-platform | TUN, routes, nft, chemins par OS | écrit ; Linux testé, Windows et macOS non compilés |
+| mesh-node | état local, enrôlement | écrit, tests du flux complet |
+| mesh-agent | CLI `mesh` + packaging | écrit, testé en bout en bout sous Linux |
+| mesh-android | JNI + app Kotlin | Rust compilé sur l'hôte et testé ; NDK et Gradle jamais construits |
+
+`cargo test --workspace` : 24 tests OK. `cargo clippy --workspace --all-targets` : propre.
+
+## Validé sous Linux (2026-11-23, netns via `unshare -rn`, sans root)
+
+- 2 nœuds : `init` → `request` → `admit` → `join` → `up`, puis ping dans les deux sens via `mesh0` (~1 ms).
+- 3 nœuds : C n'a que B comme seed. Il découvre A grâce aux hints de B, puis se connecte **directement** à A.
+- Binaire release : 3,0 Mo. RSS au repos : 5,7 Mio.
+- Scripts : `scripts/netns-test.sh` et `scripts/netns-3nodes.sh` (`E2E_DIR=... unshare -rn scripts/netns-test.sh`, après enrôlement des state dirs A/B/C).
+
+## Limites connues
+
+- `parse_handshake_anon` fait un DH avant la vérification mac1 du rate limiter : risque CPU en cas de flood d'initiations.
+- Pas de suppression des pairs inactifs (seulement à l'expiration du cert). Pas de révocation.
+- Hello signé mais non chiffré : métadonnées visibles sur le réseau.
+- IPv6 ignoré. Pas de punch coordonné (les deux côtés envoient périodiquement, ce qui suffit pour un NAT « cone »).
+- Windows : pas encore de gestionnaire de service SCM. macOS et Windows : le subnet router n'est pas implémenté.
+- Android : les routes des sous-réseaux des pairs ne sont connues qu'à l'établissement du VPN.
+
+## Bloquants environnement
+
+- gcc est installé. La cross-compilation demande les toolchains des cibles, car `ring`, dépendance de boringtun, compile du C :
+  `mingw64-gcc` pour Windows, le NDK Android avec `cargo-ndk`, et un Mac ou osxcross pour macOS.
+
+## Prochaines étapes
+
+1. Cross-check Windows (`rustup target add x86_64-pc-windows-gnu` + `sudo dnf install mingw64-gcc`) et Android (NDK).
+2. Test réel sur 2 machines Linux du LAN, puis 4G vers homelab avec un pair public servant de rendez-vous.
+3. Contrôler le coût du flood de handshakes (mac1 avant DH).
+4. Phase 2 : Bootstrap API + Keycloak OIDC + Cloudflare Tunnel, JoinTicket multi-seeds.
+5. Phase 3 : voters/Raft (openraft), révocation.
+6. Phase 4 : NAT traversal avancé (punch coordonné, keepalive adaptatif, diagnostics).

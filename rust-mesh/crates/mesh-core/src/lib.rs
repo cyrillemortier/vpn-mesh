@@ -1,0 +1,421 @@
+//! Types partagés par tous les composants de rust-mesh.
+//!
+//! Ce crate ne contient aucune logique réseau ni cryptographique : uniquement
+//! les modèles de données (identifiants, paramètres du mesh, certificats de
+//! membre, demandes d'adhésion) et leur encodage (CBOR + base64url).
+
+use std::fmt;
+use std::net::Ipv4Addr;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use ipnet::Ipv4Net;
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+pub use ipnet;
+
+#[derive(Debug, thiserror::Error)]
+pub enum CoreError {
+    #[error("encodage CBOR : {0}")]
+    Encode(String),
+    #[error("décodage CBOR : {0}")]
+    Decode(String),
+    #[error("token invalide : {0}")]
+    Token(String),
+    #[error("générateur aléatoire indisponible : {0}")]
+    Random(String),
+}
+
+pub type Result<T> = std::result::Result<T, CoreError>;
+
+/// Contextes de signature (séparation de domaine) : une signature produite
+/// pour un usage ne peut jamais être rejouée pour un autre.
+pub mod sig_context {
+    pub const MEMBER_CERT: &[u8] = b"rust-mesh/member-cert/v1\0";
+    pub const JOIN_REQUEST: &[u8] = b"rust-mesh/join-request/v1\0";
+    pub const CONTROL: &[u8] = b"rust-mesh/control/v1\0";
+}
+
+// ---------------------------------------------------------------------------
+// Utilitaires
+// ---------------------------------------------------------------------------
+
+pub fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn random_bytes<const N: usize>() -> Result<[u8; N]> {
+    let mut buf = [0u8; N];
+    getrandom::fill(&mut buf).map_err(|e| CoreError::Random(e.to_string()))?;
+    Ok(buf)
+}
+
+pub fn to_cbor<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    ciborium::into_writer(value, &mut out).map_err(|e| CoreError::Encode(e.to_string()))?;
+    Ok(out)
+}
+
+pub fn from_cbor<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T> {
+    ciborium::from_reader(bytes).map_err(|e| CoreError::Decode(e.to_string()))
+}
+
+pub fn b64_encode(bytes: &[u8]) -> String {
+    STANDARD.encode(bytes)
+}
+
+pub fn b64_decode(s: &str) -> std::result::Result<Vec<u8>, String> {
+    STANDARD.decode(s.trim()).map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Octets sérialisés en base64 (lisibles dans TOML/JSON, compacts en CBOR)
+// ---------------------------------------------------------------------------
+
+macro_rules! fixed_bytes {
+    ($name:ident, $len:expr) => {
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        pub struct $name(pub [u8; $len]);
+
+        impl $name {
+            pub fn as_bytes(&self) -> &[u8; $len] {
+                &self.0
+            }
+            pub fn to_base64(&self) -> String {
+                b64_encode(&self.0)
+            }
+        }
+
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}({})", stringify!($name), self.to_base64())
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.to_base64())
+            }
+        }
+
+        impl Serialize for $name {
+            fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+                if s.is_human_readable() {
+                    s.serialize_str(&self.to_base64())
+                } else {
+                    s.serialize_bytes(&self.0)
+                }
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+                let bytes: Vec<u8> = if d.is_human_readable() {
+                    let s = String::deserialize(d)?;
+                    b64_decode(&s).map_err(D::Error::custom)?
+                } else {
+                    ByteBuf::deserialize(d)?.0
+                };
+                let arr: [u8; $len] = bytes.try_into().map_err(|v: Vec<u8>| {
+                    D::Error::custom(format!(
+                        "{} : {} octets attendus, {} reçus",
+                        stringify!($name),
+                        $len,
+                        v.len()
+                    ))
+                })?;
+                Ok($name(arr))
+            }
+        }
+    };
+}
+
+fixed_bytes!(Key32, 32);
+fixed_bytes!(Sig64, 64);
+
+/// Tampon d'octets de taille variable.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct ByteBuf(pub Vec<u8>);
+
+impl fmt::Debug for ByteBuf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ByteBuf({} octets)", self.0.len())
+    }
+}
+
+impl Serialize for ByteBuf {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        if s.is_human_readable() {
+            s.serialize_str(&b64_encode(&self.0))
+        } else {
+            s.serialize_bytes(&self.0)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ByteBuf {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = ByteBuf;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("des octets ou une chaîne base64")
+            }
+            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> std::result::Result<ByteBuf, E> {
+                Ok(ByteBuf(v.to_vec()))
+            }
+            fn visit_byte_buf<E: serde::de::Error>(
+                self,
+                v: Vec<u8>,
+            ) -> std::result::Result<ByteBuf, E> {
+                Ok(ByteBuf(v))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<ByteBuf, E> {
+                b64_decode(v).map(ByteBuf).map_err(E::custom)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<ByteBuf, A::Error> {
+                let mut out = Vec::new();
+                while let Some(b) = seq.next_element::<u8>()? {
+                    out.push(b);
+                }
+                Ok(ByteBuf(out))
+            }
+        }
+        if d.is_human_readable() {
+            d.deserialize_str(V)
+        } else {
+            d.deserialize_bytes(V)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Identifiants
+// ---------------------------------------------------------------------------
+
+macro_rules! id16 {
+    ($name:ident) => {
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        pub struct $name(pub [u8; 16]);
+
+        impl $name {
+            pub fn random() -> Result<Self> {
+                Ok(Self(random_bytes::<16>()?))
+            }
+            /// Forme courte (8 caractères hexadécimaux) pour l'affichage.
+            pub fn short(&self) -> String {
+                hex::encode(&self.0[..4])
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&hex::encode(self.0))
+            }
+        }
+
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}({})", stringify!($name), self.short())
+            }
+        }
+
+        impl std::str::FromStr for $name {
+            type Err = String;
+            fn from_str(s: &str) -> std::result::Result<Self, String> {
+                let v = hex::decode(s.trim()).map_err(|e| e.to_string())?;
+                let arr: [u8; 16] = v
+                    .try_into()
+                    .map_err(|_| format!("{} : 16 octets attendus", stringify!($name)))?;
+                Ok(Self(arr))
+            }
+        }
+
+        impl Serialize for $name {
+            fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+                if s.is_human_readable() {
+                    s.serialize_str(&self.to_string())
+                } else {
+                    s.serialize_bytes(&self.0)
+                }
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+                if d.is_human_readable() {
+                    let s = String::deserialize(d)?;
+                    s.parse().map_err(D::Error::custom)
+                } else {
+                    let b = ByteBuf::deserialize(d)?.0;
+                    let arr: [u8; 16] = b
+                        .try_into()
+                        .map_err(|_| D::Error::custom("identifiant : 16 octets attendus"))?;
+                    Ok(Self(arr))
+                }
+            }
+        }
+    };
+}
+
+id16!(NodeId);
+id16!(MeshId);
+
+// ---------------------------------------------------------------------------
+// Paramètres du mesh (Genesis)
+// ---------------------------------------------------------------------------
+
+/// Paramètres immuables du mesh, créés par `mesh init` (objet Genesis).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MeshParams {
+    pub version: u8,
+    pub mesh_id: MeshId,
+    pub name: String,
+    pub epoch: u64,
+    /// Plage d'adresses du mesh, ex. 10.73.0.0/16.
+    pub address_space: Ipv4Net,
+    /// Clé Ed25519 de l'autorité de registre. Phase 1 : clé du fondateur.
+    /// Phase 3 : remplacée par l'état répliqué des voters.
+    pub authority_key: Key32,
+    pub created_at: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Certificat de membre
+// ---------------------------------------------------------------------------
+
+/// Contenu d'un certificat de membre. Lie l'identité logique (NodeId + clé
+/// Ed25519) à la clé WireGuard courante, à l'adresse mesh et aux capacités
+/// approuvées par l'autorité.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MemberCert {
+    pub version: u8,
+    pub mesh_id: MeshId,
+    pub node_id: NodeId,
+    pub name: String,
+    pub identity_key: Key32,
+    pub wg_key: Key32,
+    pub mesh_ip: Ipv4Addr,
+    /// Sous-réseaux que ce nœud est autorisé à router (subnet router).
+    /// L'annonce est l'approbation : seule l'autorité peut les inscrire ici.
+    pub routes: Vec<Ipv4Net>,
+    pub roles: Vec<String>,
+    /// Numéro croissant : un certificat plus récent remplace le précédent.
+    pub serial: u64,
+    pub issued_at: u64,
+    pub expires_at: Option<u64>,
+}
+
+impl MemberCert {
+    pub fn is_expired(&self, now: u64) -> bool {
+        self.expires_at.is_some_and(|exp| now >= exp)
+    }
+}
+
+/// Certificat signé. On signe les octets CBOR exacts du corps : aucun besoin
+/// de canonicalisation, le vérificateur décode ce qu'il a vérifié.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SignedCert {
+    pub body: ByteBuf,
+    pub signature: Sig64,
+}
+
+impl SignedCert {
+    /// Décode le corps SANS vérifier la signature. Utiliser
+    /// `mesh_crypto::verify_cert` pour obtenir un certificat de confiance.
+    pub fn decode_unverified(&self) -> Result<MemberCert> {
+        from_cbor(&self.body.0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Demande d'adhésion / admission
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JoinRequestBody {
+    pub version: u8,
+    pub node_id: NodeId,
+    pub name: String,
+    pub identity_key: Key32,
+    pub wg_key: Key32,
+    pub created_at: u64,
+}
+
+/// Demande signée par la clé d'identité du nouveau device (preuve de
+/// possession de la clé privée).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JoinRequest {
+    pub body: ByteBuf,
+    pub signature: Sig64,
+}
+
+/// Réponse de l'autorité : paramètres du mesh + certificat + seeds.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AdmissionBundle {
+    pub version: u8,
+    pub mesh: MeshParams,
+    pub cert: SignedCert,
+    /// Points de contact initiaux "hôte:port" (LAN, DNS, IP publique…).
+    pub seeds: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Tokens texte (copier/coller, QR code, lien…)
+// ---------------------------------------------------------------------------
+
+pub const JOIN_REQUEST_PREFIX: &str = "rmjoin1.";
+pub const ADMISSION_PREFIX: &str = "rmadmit1.";
+
+pub fn encode_token<T: Serialize>(prefix: &str, value: &T) -> Result<String> {
+    Ok(format!("{prefix}{}", URL_SAFE_NO_PAD.encode(to_cbor(value)?)))
+}
+
+pub fn decode_token<T: for<'de> Deserialize<'de>>(prefix: &str, token: &str) -> Result<T> {
+    let token = token.trim();
+    let payload = token
+        .strip_prefix(prefix)
+        .ok_or_else(|| CoreError::Token(format!("préfixe attendu : {prefix}")))?;
+    let bytes = URL_SAFE_NO_PAD
+        .decode(payload)
+        .map_err(|e| CoreError::Token(e.to_string()))?;
+    from_cbor(&bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_roundtrip_cbor_and_json_like() {
+        let k = Key32([7u8; 32]);
+        let cbor = to_cbor(&k).unwrap();
+        assert_eq!(cbor.len(), 34, "CBOR doit encoder 32 octets bruts");
+        let back: Key32 = from_cbor(&cbor).unwrap();
+        assert_eq!(back, k);
+    }
+
+    #[test]
+    fn token_roundtrip() {
+        let id = NodeId([1; 16]);
+        let t = encode_token("x1.", &id).unwrap();
+        let back: NodeId = decode_token("x1.", &t).unwrap();
+        assert_eq!(back, id);
+        assert!(decode_token::<NodeId>("y1.", &t).is_err());
+    }
+}

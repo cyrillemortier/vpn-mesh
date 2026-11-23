@@ -1,0 +1,2 @@
+# Sudo sans mot de passe pour mc, limité aux scripts de mise à jour (sans argument).
+mc ALL=(root) NOPASSWD: /usr/local/sbin/sys-update-reboot "", /usr/local/sbin/sys-update-reboot --poweroff, /usr/local/sbin/sys-update-halt ""

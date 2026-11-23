@@ -1,0 +1,15 @@
+[Unit]
+Description=Arrêt propre des VPN (Tailscale, GlobalProtect) avant extinction/redémarrage
+# Démarré après les VPN => arrêté (ExecStop) AVANT eux, tant que le réseau est encore là
+After=network-online.target tailscaled.service gpd.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/usr/local/sbin/vpn-stop.sh
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

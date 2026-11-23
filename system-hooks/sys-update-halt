@@ -1,0 +1,3 @@
+#!/bin/bash
+# Met à jour hors ligne puis éteint la machine à la fin.
+exec /usr/local/sbin/sys-update-reboot --poweroff

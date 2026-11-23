@@ -1,0 +1,28 @@
+[Unit]
+Description=rust-mesh - VPN mesh WireGuard en espace utilisateur
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/mesh up
+Restart=on-failure
+RestartSec=3
+Environment=RUST_MESH_DIR=/var/lib/rust-mesh
+StateDirectory=rust-mesh
+StateDirectoryMode=0700
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+# Durcissement (compatible TUN, nft, écriture dans /proc/sys)
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+DeviceAllow=/dev/net/tun rw
+# /proc/sys doit rester inscriptible pour net.ipv4.ip_forward (ne pas activer ProtectKernelTunables)
+
+[Install]
+WantedBy=multi-user.target

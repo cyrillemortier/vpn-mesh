@@ -1,0 +1,224 @@
+//! Intégration OS du mesh : TUN, socket UDP, routes système, subnet router.
+
+use std::collections::BTreeSet;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Mutex;
+
+use ipnet::Ipv4Net;
+use mesh_dataplane::RouteSink;
+
+#[cfg(target_os = "android")]
+mod android;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(target_os = "android")]
+use android as os;
+#[cfg(target_os = "linux")]
+use linux as os;
+#[cfg(target_os = "macos")]
+use macos as os;
+#[cfg(windows)]
+use windows as os;
+
+// Fallback (iOS, BSD, ...) : tout est no-op.
+#[cfg(not(any(target_os = "android", target_os = "linux", target_os = "macos", windows)))]
+mod os {
+    use super::*;
+    pub fn state_dir() -> PathBuf {
+        PathBuf::from("./rust-mesh-state")
+    }
+    pub fn interface_name() -> Option<String> {
+        None
+    }
+    pub fn is_privileged() -> bool {
+        false
+    }
+    pub fn add_route(_: &str, _: u32, _: Ipv4Net) -> bool {
+        true
+    }
+    pub fn del_route(_: &str, _: u32, _: Ipv4Net) -> bool {
+        true
+    }
+    pub fn enable_subnet_router(_: &str, _: Ipv4Net, _: &[Ipv4Net]) -> anyhow::Result<ForwardingGuard> {
+        tracing::warn!("subnet router non supporté sur cet OS");
+        Ok(ForwardingGuard { _private: () })
+    }
+    pub fn drop_guard(_: &mut ForwardingGuard) {}
+}
+
+/// Répertoire d'état. `RUST_MESH_DIR` prioritaire.
+pub fn default_state_dir() -> PathBuf {
+    match std::env::var_os("RUST_MESH_DIR") {
+        Some(d) if !d.is_empty() => PathBuf::from(d),
+        _ => os::state_dir(),
+    }
+}
+
+/// Nom d'interface par défaut (None = choisi par l'OS).
+pub fn default_interface_name() -> Option<String> {
+    os::interface_name()
+}
+
+/// root (Unix) / administrateur (Windows, best effort).
+pub fn is_privileged() -> bool {
+    os::is_privileged()
+}
+
+#[derive(Debug, Clone)]
+pub struct TunParams {
+    pub name: Option<String>,
+    pub address: Ipv4Addr,
+    pub prefix_len: u8,
+    pub mtu: u16,
+}
+
+/// Crée l'interface TUN (à appeler dans un runtime tokio).
+/// tun-rs ajoute lui-même l'adresse et la route connectée du préfixe
+/// (kernel Linux, associate_route sur macOS, netconfig sur Windows).
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn create_tun(p: &TunParams) -> anyhow::Result<tun_rs::AsyncDevice> {
+    use anyhow::Context;
+    let mut b = tun_rs::DeviceBuilder::new()
+        .ipv4(p.address, p.prefix_len, None)
+        .mtu(p.mtu);
+    if let Some(n) = &p.name {
+        b = b.name(n.clone());
+    }
+    b.build_async().context("création du périphérique TUN")
+}
+
+/// Socket UDP 0.0.0.0:port, non bloquant, buffers 4 MiB si possible.
+pub fn bind_udp(port: u16) -> anyhow::Result<std::net::UdpSocket> {
+    use anyhow::Context;
+    use socket2::{Domain, Protocol, Socket, Type};
+    let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).context("socket UDP")?;
+    const BUF: usize = 4 * 1024 * 1024;
+    if let Err(e) = s.set_recv_buffer_size(BUF) {
+        tracing::debug!("SO_RCVBUF: {e}");
+    }
+    if let Err(e) = s.set_send_buffer_size(BUF) {
+        tracing::debug!("SO_SNDBUF: {e}");
+    }
+    s.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())
+        .with_context(|| format!("bind UDP 0.0.0.0:{port}"))?;
+    s.set_nonblocking(true).context("set_nonblocking")?;
+    Ok(s.into())
+}
+
+/// Exécute une commande (sans shell) ; log en cas d'échec. Renvoie true si succès.
+pub(crate) fn run_cmd(prog: &str, args: &[&str]) -> bool {
+    tracing::debug!("exec: {prog} {args:?}");
+    match Command::new(prog).args(args).output() {
+        Ok(o) if o.status.success() => true,
+        Ok(o) => {
+            tracing::warn!(
+                "commande échouée ({}): {prog} {args:?}: {}",
+                o.status,
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+            false
+        }
+        Err(e) => {
+            tracing::warn!("impossible de lancer {prog} {args:?}: {e}");
+            false
+        }
+    }
+}
+
+/// Diff pur : (à ajouter, à supprimer) pour passer de `current` à `wanted`.
+pub(crate) fn diff_routes(
+    current: &BTreeSet<Ipv4Net>,
+    wanted: &BTreeSet<Ipv4Net>,
+) -> (Vec<Ipv4Net>, Vec<Ipv4Net>) {
+    (
+        wanted.difference(current).copied().collect(),
+        current.difference(wanted).copied().collect(),
+    )
+}
+
+/// Routes système vers l'interface mesh. Supprime tout au Drop.
+pub struct SystemRoutes {
+    ifname: String,
+    if_index: u32,
+    routes: Mutex<BTreeSet<Ipv4Net>>,
+}
+
+impl SystemRoutes {
+    pub fn new(ifname: String, if_index: u32) -> Self {
+        Self { ifname, if_index, routes: Mutex::new(BTreeSet::new()) }
+    }
+}
+
+impl RouteSink for SystemRoutes {
+    fn set_routes(&self, routes: &[Ipv4Net]) {
+        let wanted: BTreeSet<Ipv4Net> = routes.iter().copied().collect();
+        let mut cur = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+        let (add, del) = diff_routes(&cur, &wanted);
+        for n in del {
+            os::del_route(&self.ifname, self.if_index, n);
+            cur.remove(&n); // même en cas d'échec : on ne réessaie pas indéfiniment
+        }
+        for n in add {
+            if os::add_route(&self.ifname, self.if_index, n) {
+                cur.insert(n);
+            }
+        }
+    }
+}
+
+impl Drop for SystemRoutes {
+    fn drop(&mut self) {
+        let cur = self.routes.get_mut().unwrap_or_else(|e| e.into_inner());
+        for n in std::mem::take(cur) {
+            os::del_route(&self.ifname, self.if_index, n);
+        }
+    }
+}
+
+/// Garde du rôle subnet router ; restaure l'état au Drop (Linux).
+pub struct ForwardingGuard {
+    #[cfg(target_os = "linux")]
+    pub(crate) prev_ip_forward: Option<String>,
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) _private: (),
+}
+
+impl Drop for ForwardingGuard {
+    fn drop(&mut self) {
+        os::drop_guard(self);
+    }
+}
+
+/// Active le rôle subnet router (voir `linux::enable_subnet_router`).
+pub fn enable_subnet_router(
+    ifname: &str,
+    mesh_cidr: Ipv4Net,
+    routes: &[Ipv4Net],
+) -> anyhow::Result<ForwardingGuard> {
+    os::enable_subnet_router(ifname, mesh_cidr, routes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn n(s: &str) -> Ipv4Net {
+        s.parse().unwrap()
+    }
+    #[test]
+    fn diff() {
+        let cur: BTreeSet<_> = [n("10.0.0.0/24"), n("10.1.0.0/16")].into();
+        let want: BTreeSet<_> = [n("10.1.0.0/16"), n("192.168.0.0/24")].into();
+        let (add, del) = diff_routes(&cur, &want);
+        assert_eq!(add, vec![n("192.168.0.0/24")]);
+        assert_eq!(del, vec![n("10.0.0.0/24")]);
+        let (a, d) = diff_routes(&want, &want);
+        assert!(a.is_empty() && d.is_empty());
+    }
+}

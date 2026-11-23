@@ -1,0 +1,580 @@
+//! État local d'un nœud et enrôlement (init / request / admit / join).
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{Context, Result, anyhow, bail};
+use ipnet::Ipv4Net;
+use mesh_core::{
+    AdmissionBundle, JoinRequest, JoinRequestBody, Key32, MemberCert, MeshId, MeshParams, NodeId,
+    SignedCert, ADMISSION_PREFIX, JOIN_REQUEST_PREFIX,
+};
+use mesh_crypto::{DeviceIdentity, WgKeys};
+use serde::{Deserialize, Serialize};
+
+const IDENTITY_FILE: &str = "identity.key";
+const WG_FILE: &str = "wireguard.key";
+const NODE_FILE: &str = "node.toml";
+const MESH_FILE: &str = "mesh.toml";
+const CERT_FILE: &str = "cert.toml";
+const IPAM_FILE: &str = "authority/ipam.toml";
+
+fn default_port() -> u16 {
+    51820
+}
+fn default_mtu() -> u16 {
+    1280
+}
+fn default_keepalive() -> u16 {
+    25
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NodeConfig {
+    pub node_id: NodeId,
+    pub name: String,
+    #[serde(default = "default_port")]
+    pub listen_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<String>,
+    #[serde(default = "default_mtu")]
+    pub mtu: u16,
+    #[serde(default)]
+    pub seeds: Vec<String>,
+    #[serde(default = "default_keepalive")]
+    pub persistent_keepalive: u16,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Ipam {
+    #[serde(default)]
+    next_serial: u64,
+    #[serde(default)]
+    assigned: BTreeMap<String, Ipv4Addr>,
+}
+
+// ---------------------------------------------------------------------------
+// E/S fichiers
+// ---------------------------------------------------------------------------
+
+fn ensure_dir(dir: &Path) -> Result<()> {
+    if dir.exists() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir).with_context(|| format!("création de {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn write_secret(path: &Path, bytes: &[u8; 32]) -> Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path).with_context(|| format!("écriture de {}", path.display()))?;
+    f.write_all(mesh_core::b64_encode(bytes).as_bytes())?;
+    f.write_all(b"\n")?;
+    Ok(())
+}
+
+fn read_secret(path: &Path) -> Result<[u8; 32]> {
+    let s = std::fs::read_to_string(path).with_context(|| format!("lecture de {}", path.display()))?;
+    let v = mesh_core::b64_decode(&s).map_err(|e| anyhow!("{} : base64 invalide ({e})", path.display()))?;
+    v.try_into().map_err(|_| anyhow!("{} : 32 octets attendus", path.display()))
+}
+
+/// Écriture atomique (tmp + rename).
+fn write_atomic(path: &Path, data: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        ensure_dir(parent)?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, data).with_context(|| format!("écriture de {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("renommage vers {}", path.display()))?;
+    Ok(())
+}
+
+fn write_toml<T: Serialize>(path: &Path, v: &T) -> Result<()> {
+    write_atomic(path, &toml::to_string_pretty(v).context("sérialisation TOML")?)
+}
+
+fn read_toml<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
+    let s = std::fs::read_to_string(path).with_context(|| format!("lecture de {}", path.display()))?;
+    toml::from_str(&s).with_context(|| format!("analyse de {}", path.display()))
+}
+
+fn load_identity(dir: &Path) -> Result<DeviceIdentity> {
+    Ok(DeviceIdentity::from_seed(read_secret(&dir.join(IDENTITY_FILE))?))
+}
+
+fn load_wg(dir: &Path) -> Result<WgKeys> {
+    Ok(WgKeys::from_bytes(read_secret(&dir.join(WG_FILE))?))
+}
+
+/// Crée identité + clés WireGuard si absentes.
+fn ensure_keys(dir: &Path) -> Result<(DeviceIdentity, WgKeys)> {
+    ensure_dir(dir)?;
+    let id_path = dir.join(IDENTITY_FILE);
+    let id = if id_path.exists() {
+        load_identity(dir)?
+    } else {
+        let id = DeviceIdentity::generate()?;
+        write_secret(&id_path, &id.seed())?;
+        id
+    };
+    let wg_path = dir.join(WG_FILE);
+    let wg = if wg_path.exists() {
+        load_wg(dir)?
+    } else {
+        let wg = WgKeys::generate()?;
+        write_secret(&wg_path, &wg.secret_bytes())?;
+        wg
+    };
+    Ok((id, wg))
+}
+
+/// Crée node.toml si absent ; sinon met à jour nom et port.
+fn ensure_node_config(dir: &Path, name: &str, port: u16) -> Result<NodeConfig> {
+    let path = dir.join(NODE_FILE);
+    let cfg = if path.exists() {
+        let mut c: NodeConfig = read_toml(&path)?;
+        c.name = name.to_string();
+        c.listen_port = port;
+        c
+    } else {
+        NodeConfig {
+            node_id: NodeId::random()?,
+            name: name.to_string(),
+            listen_port: port,
+            interface: None,
+            mtu: default_mtu(),
+            seeds: vec![],
+            persistent_keepalive: default_keepalive(),
+        }
+    };
+    write_toml(&path, &cfg)?;
+    Ok(cfg)
+}
+
+fn load_ipam(dir: &Path) -> Result<Ipam> {
+    let p = dir.join(IPAM_FILE);
+    if p.exists() {
+        let mut i: Ipam = read_toml(&p)?;
+        if i.next_serial == 0 {
+            i.next_serial = 1;
+        }
+        Ok(i)
+    } else {
+        Ok(Ipam { next_serial: 1, assigned: BTreeMap::new() })
+    }
+}
+
+fn first_host(cidr: Ipv4Net) -> Result<Ipv4Addr> {
+    cidr.hosts().next().ok_or_else(|| anyhow!("CIDR {cidr} sans adresse hôte"))
+}
+
+fn sign_member(
+    authority: &DeviceIdentity,
+    cert: &MemberCert,
+) -> Result<SignedCert> {
+    Ok(mesh_crypto::sign_cert(authority, cert)?)
+}
+
+// ---------------------------------------------------------------------------
+// init
+// ---------------------------------------------------------------------------
+
+pub struct InitOptions {
+    pub mesh_name: String,
+    pub cidr: Ipv4Net,
+    pub node_name: String,
+    pub listen_port: u16,
+    pub routes: Vec<Ipv4Net>,
+}
+
+/// Crée un nouveau mesh : le nœud local en devient le fondateur et l'autorité.
+pub fn init_mesh(dir: &Path, o: &InitOptions) -> Result<MemberCert> {
+    ensure_dir(dir)?;
+    if dir.join(MESH_FILE).exists() {
+        bail!("un mesh existe déjà dans {} (mesh.toml présent)", dir.display());
+    }
+    let (identity, wg) = ensure_keys(dir)?;
+    let cfg = ensure_node_config(dir, &o.node_name, o.listen_port)?;
+    let ip = first_host(o.cidr)?;
+    let now = mesh_core::now_secs();
+    let mesh = MeshParams {
+        version: 1,
+        mesh_id: MeshId::random()?,
+        name: o.mesh_name.clone(),
+        epoch: 1,
+        address_space: o.cidr,
+        authority_key: identity.public(),
+        created_at: now,
+    };
+    let mut ipam = load_ipam(dir)?;
+    let serial = ipam.next_serial;
+    ipam.next_serial += 1;
+    ipam.assigned.insert(cfg.node_id.to_string(), ip);
+    let cert = MemberCert {
+        version: 1,
+        mesh_id: mesh.mesh_id,
+        node_id: cfg.node_id,
+        name: cfg.name.clone(),
+        identity_key: identity.public(),
+        wg_key: wg.public(),
+        mesh_ip: ip,
+        routes: o.routes.clone(),
+        roles: vec!["authority".into(), "admin".into()],
+        serial,
+        issued_at: now,
+        expires_at: None,
+    };
+    let signed = sign_member(&identity, &cert)?;
+    write_toml(&dir.join(IPAM_FILE), &ipam)?;
+    write_toml(&dir.join(CERT_FILE), &signed)?;
+    write_toml(&dir.join(MESH_FILE), &mesh)?;
+    Ok(cert)
+}
+
+// ---------------------------------------------------------------------------
+// request
+// ---------------------------------------------------------------------------
+
+/// Prépare (ou réutilise) l'identité locale et renvoie un token `rmjoin1.`.
+pub fn create_join_request(dir: &Path, node_name: &str, listen_port: u16) -> Result<String> {
+    let (identity, wg) = ensure_keys(dir)?;
+    let cfg = ensure_node_config(dir, node_name, listen_port)?;
+    let body = JoinRequestBody {
+        version: 1,
+        node_id: cfg.node_id,
+        name: cfg.name,
+        identity_key: identity.public(),
+        wg_key: wg.public(),
+        created_at: mesh_core::now_secs(),
+    };
+    let req = mesh_crypto::sign_join_request(&identity, &body)?;
+    Ok(mesh_core::encode_token(JOIN_REQUEST_PREFIX, &req)?)
+}
+
+// ---------------------------------------------------------------------------
+// admit
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+pub struct AdmitOptions {
+    pub ip: Option<Ipv4Addr>,
+    pub routes: Vec<Ipv4Net>,
+    pub roles: Vec<String>,
+    pub seeds: Vec<String>,
+    pub ttl_days: Option<u64>,
+}
+
+/// Admet un nœud : doit tourner sur l'autorité du mesh.
+pub fn admit(authority_dir: &Path, request_token: &str, o: &AdmitOptions) -> Result<(MemberCert, String)> {
+    let mesh_path = authority_dir.join(MESH_FILE);
+    if !mesh_path.exists() {
+        bail!("aucun mesh dans {} : lancez d'abord `mesh init`", authority_dir.display());
+    }
+    let mesh: MeshParams = read_toml(&mesh_path)?;
+    let identity = load_identity(authority_dir)?;
+    if identity.public() != mesh.authority_key {
+        bail!("ce nœud n'est pas l'autorité du mesh « {} » : `admit` doit être lancé sur l'autorité", mesh.name);
+    }
+    let node_cfg: NodeConfig = read_toml(&authority_dir.join(NODE_FILE))?;
+
+    let req: JoinRequest = mesh_core::decode_token(JOIN_REQUEST_PREFIX, request_token)
+        .map_err(|e| anyhow!("token de demande invalide : {e}"))?;
+    let body = mesh_crypto::verify_join_request(&req).map_err(|e| anyhow!("demande invalide : {e}"))?;
+
+    let mut ipam = load_ipam(authority_dir)?;
+    let key = body.node_id.to_string();
+    let used: Vec<Ipv4Addr> = ipam
+        .assigned
+        .iter()
+        .filter(|(k, _)| **k != key)
+        .map(|(_, v)| *v)
+        .collect();
+    let ip = match (o.ip, ipam.assigned.get(&key)) {
+        (Some(ip), _) => {
+            if !mesh.address_space.contains(&ip) {
+                bail!("{ip} n'est pas dans {}", mesh.address_space);
+            }
+            if ip == mesh.address_space.network() || ip == mesh.address_space.broadcast() {
+                bail!("{ip} est l'adresse réseau/broadcast de {}", mesh.address_space);
+            }
+            if used.contains(&ip) {
+                bail!("{ip} est déjà attribuée");
+            }
+            ip
+        }
+        (None, Some(ip)) => *ip,
+        (None, None) => mesh
+            .address_space
+            .hosts()
+            .find(|h| !used.contains(h))
+            .ok_or_else(|| anyhow!("plus d'adresse libre dans {}", mesh.address_space))?,
+    };
+
+    let now = mesh_core::now_secs();
+    let serial = ipam.next_serial;
+    ipam.next_serial += 1;
+    ipam.assigned.insert(key, ip);
+    let roles = if o.roles.is_empty() { vec!["member".to_string()] } else { o.roles.clone() };
+    let cert = MemberCert {
+        version: 1,
+        mesh_id: mesh.mesh_id,
+        node_id: body.node_id,
+        name: body.name,
+        identity_key: body.identity_key,
+        wg_key: body.wg_key,
+        mesh_ip: ip,
+        routes: o.routes.clone(),
+        roles,
+        serial,
+        issued_at: now,
+        expires_at: o.ttl_days.map(|d| now + d * 86_400),
+    };
+    let signed = sign_member(&identity, &cert)?;
+
+    let seeds = if o.seeds.is_empty() {
+        let mut s: Vec<String> = mesh_dataplane::local_endpoints(node_cfg.listen_port)
+            .into_iter()
+            .map(|a| a.to_string())
+            .collect();
+        for x in &node_cfg.seeds {
+            if !s.contains(x) {
+                s.push(x.clone());
+            }
+        }
+        s
+    } else {
+        o.seeds.clone()
+    };
+
+    write_toml(&authority_dir.join(IPAM_FILE), &ipam)?;
+    let bundle = AdmissionBundle { version: 1, mesh, cert: signed, seeds };
+    let token = mesh_core::encode_token(ADMISSION_PREFIX, &bundle)?;
+    Ok((cert, token))
+}
+
+// ---------------------------------------------------------------------------
+// join
+// ---------------------------------------------------------------------------
+
+/// Applique un token `rmadmit1.` : vérifie le certificat puis écrit l'état.
+pub fn join(dir: &Path, bundle_token: &str) -> Result<MemberCert> {
+    let bundle: AdmissionBundle = mesh_core::decode_token(ADMISSION_PREFIX, bundle_token)
+        .map_err(|e| anyhow!("token d'admission invalide : {e}"))?;
+    let id_path = dir.join(IDENTITY_FILE);
+    if !id_path.exists() || !dir.join(WG_FILE).exists() || !dir.join(NODE_FILE).exists() {
+        bail!("aucune demande locale dans {} : lancez d'abord `mesh request`", dir.display());
+    }
+    let identity = load_identity(dir)?;
+    let wg = load_wg(dir)?;
+    let mut cfg: NodeConfig = read_toml(&dir.join(NODE_FILE))?;
+
+    let mesh_path = dir.join(MESH_FILE);
+    if mesh_path.exists() {
+        let cur: MeshParams = read_toml(&mesh_path)?;
+        if cur.mesh_id != bundle.mesh.mesh_id {
+            bail!("ce nœud appartient déjà à un autre mesh (« {} »)", cur.name);
+        }
+    }
+    let cert = mesh_crypto::verify_cert(
+        &bundle.mesh.authority_key,
+        &bundle.mesh.mesh_id,
+        &bundle.cert,
+        mesh_core::now_secs(),
+    )
+    .map_err(|e| anyhow!("certificat invalide : {e}"))?;
+    if cert.identity_key != identity.public() {
+        bail!("le certificat ne correspond pas à la clé d'identité locale");
+    }
+    if cert.wg_key != wg.public() {
+        bail!("le certificat ne correspond pas à la clé WireGuard locale");
+    }
+    if cert.node_id != cfg.node_id {
+        bail!("le certificat est destiné à un autre node_id");
+    }
+    if !bundle.mesh.address_space.contains(&cert.mesh_ip) {
+        bail!("adresse {} hors de {}", cert.mesh_ip, bundle.mesh.address_space);
+    }
+
+    for s in &bundle.seeds {
+        if !cfg.seeds.contains(s) {
+            cfg.seeds.push(s.clone());
+        }
+    }
+    write_toml(&dir.join(NODE_FILE), &cfg)?;
+    write_toml(&mesh_path, &bundle.mesh)?;
+    write_toml(&dir.join(CERT_FILE), &bundle.cert)?;
+    Ok(cert)
+}
+
+// ---------------------------------------------------------------------------
+// load
+// ---------------------------------------------------------------------------
+
+pub struct LoadedNode {
+    pub config: NodeConfig,
+    pub mesh: MeshParams,
+    pub identity: Arc<DeviceIdentity>,
+    pub wg: WgKeys,
+    pub cert: SignedCert,
+    pub cert_body: MemberCert,
+}
+
+/// Charge l'état complet et revérifie le certificat.
+pub fn load(dir: &Path) -> Result<LoadedNode> {
+    if !dir.join(MESH_FILE).exists() || !dir.join(CERT_FILE).exists() {
+        bail!(
+            "nœud non configuré dans {} : utilisez `mesh init` ou `mesh request` puis `mesh join`",
+            dir.display()
+        );
+    }
+    let config: NodeConfig = read_toml(&dir.join(NODE_FILE))?;
+    let mesh: MeshParams = read_toml(&dir.join(MESH_FILE))?;
+    let cert: SignedCert = read_toml(&dir.join(CERT_FILE))?;
+    let identity = load_identity(dir)?;
+    let wg = load_wg(dir)?;
+    let cert_body = mesh_crypto::verify_cert(&mesh.authority_key, &mesh.mesh_id, &cert, mesh_core::now_secs())
+        .map_err(|e| anyhow!("certificat local invalide : {e}"))?;
+    let pk: Key32 = identity.public();
+    if cert_body.identity_key != pk || cert_body.wg_key != wg.public() {
+        bail!("le certificat ne correspond pas aux clés locales");
+    }
+    Ok(LoadedNode { config, mesh, identity: Arc::new(identity), wg, cert, cert_body })
+}
+
+impl LoadedNode {
+    pub fn engine_config(&self, status_file: Option<PathBuf>) -> mesh_dataplane::EngineConfig {
+        mesh_dataplane::EngineConfig {
+            mesh: self.mesh.clone(),
+            node_id: self.config.node_id,
+            identity: self.identity.clone(),
+            wg: self.wg.clone(),
+            cert: self.cert.clone(),
+            seeds: self.config.seeds.clone(),
+            persistent_keepalive: self.config.persistent_keepalive,
+            status_file,
+        }
+    }
+}
+
+pub fn status_file(dir: &Path) -> PathBuf {
+    dir.join("status.json")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp() -> PathBuf {
+        let p = std::env::temp_dir().join(format!("mesh-node-test-{}", NodeId::random().unwrap().short()));
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn init(dir: &Path, name: &str) -> MemberCert {
+        init_mesh(
+            dir,
+            &InitOptions {
+                mesh_name: name.into(),
+                cidr: "10.73.0.0/16".parse().unwrap(),
+                node_name: "fondateur".into(),
+                listen_port: 51820,
+                routes: vec![],
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn full_flow() {
+        let (a, b, c) = (tmp(), tmp(), tmp());
+        let f = init(&a, "m");
+        assert_eq!(f.mesh_ip, Ipv4Addr::new(10, 73, 0, 1));
+        assert!(init_mesh(&a, &InitOptions {
+            mesh_name: "x".into(), cidr: "10.1.0.0/16".parse().unwrap(),
+            node_name: "x".into(), listen_port: 1, routes: vec![],
+        }).is_err());
+
+        let req = create_join_request(&b, "laptop", 51820).unwrap();
+        assert!(req.starts_with("rmjoin1."));
+        let (cert, tok) = admit(&a, &req, &AdmitOptions {
+            routes: vec!["192.168.1.0/24".parse().unwrap()],
+            seeds: vec!["1.2.3.4:51820".into()],
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(cert.mesh_ip, Ipv4Addr::new(10, 73, 0, 2));
+        assert_eq!(cert.serial, 2);
+        let joined = join(&b, &tok).unwrap();
+        assert_eq!(joined, cert);
+
+        let nb = load(&b).unwrap();
+        let na = load(&a).unwrap();
+        assert_eq!(nb.mesh.mesh_id, na.mesh.mesh_id);
+        assert_eq!(nb.cert_body.mesh_ip, Ipv4Addr::new(10, 73, 0, 2));
+        assert_eq!(na.cert_body.mesh_ip, Ipv4Addr::new(10, 73, 0, 1));
+        assert_eq!(nb.config.seeds, vec!["1.2.3.4:51820".to_string()]);
+
+        // Ré-admission : même IP, nouveau serial.
+        let (cert2, _) = admit(&a, &req, &AdmitOptions::default()).unwrap();
+        assert_eq!(cert2.mesh_ip, cert.mesh_ip);
+        assert_eq!(cert2.serial, 3);
+
+        // IP explicite : hors CIDR, prise, libre.
+        let req_c = create_join_request(&c, "tel", 51820).unwrap();
+        assert!(admit(&a, &req_c, &AdmitOptions { ip: Some("192.168.0.5".parse().unwrap()), ..Default::default() }).is_err());
+        assert!(admit(&a, &req_c, &AdmitOptions { ip: Some("10.73.0.1".parse().unwrap()), ..Default::default() }).is_err());
+        let (cc, _) = admit(&a, &req_c, &AdmitOptions { ip: Some("10.73.5.5".parse().unwrap()), ..Default::default() }).unwrap();
+        assert_eq!(cc.mesh_ip, Ipv4Addr::new(10, 73, 5, 5));
+    }
+
+    #[test]
+    fn error_cases() {
+        let (a, a2, b) = (tmp(), tmp(), tmp());
+        init(&a, "m1");
+        init(&a2, "m2");
+        let req = create_join_request(&b, "n", 51820).unwrap();
+
+        // admit sur un nœud non autorité
+        let (_, tok) = admit(&a, &req, &AdmitOptions::default()).unwrap();
+        join(&b, &tok).unwrap();
+        let req_c = create_join_request(&tmp(), "c", 51820).unwrap();
+        assert!(admit(&b, &req_c, &AdmitOptions::default()).is_err());
+
+        // mauvais mesh : b est déjà dans m1
+        let (_, tok2) = admit(&a2, &req, &AdmitOptions::default()).unwrap();
+        assert!(join(&b, &tok2).is_err());
+
+        // token altéré
+        let mut bad = tok.clone();
+        let n = bad.len();
+        let last = if bad.ends_with('A') { "B" } else { "A" };
+        bad.replace_range(n - 1.., last);
+        let d = tmp();
+        let _ = create_join_request(&d, "d", 51820).unwrap();
+        assert!(join(&d, &bad).is_err());
+
+        // certificat destiné à une autre identité
+        assert!(join(&d, &tok).is_err());
+        // demande altérée
+        let mut badreq = req.clone();
+        let n = badreq.len();
+        badreq.replace_range(n - 3.., "AAA");
+        assert!(admit(&a, &badreq, &AdmitOptions::default()).is_err());
+    }
+}

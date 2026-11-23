@@ -1,0 +1,13 @@
+#!/bin/bash
+# Usage: sys-update-reboot [--poweroff]
+# Télécharge les mises à jour, coupe les VPN, puis applique tout au redémarrage
+# (dnf offline = méthode Fedora : transaction exécutée hors service, sûre).
+set -euo pipefail
+[ "$(id -u)" -eq 0 ] || exec sudo "$0" "$@"
+
+case "${1:-}" in ""|--poweroff) ;; *) echo "Argument refusé: $1" >&2; exit 2;; esac
+[ $# -le 1 ] || { echo "Trop d'arguments" >&2; exit 2; }
+
+dnf upgrade --refresh --downloadonly -y
+/usr/local/sbin/vpn-stop.sh
+exec dnf offline reboot "$@"

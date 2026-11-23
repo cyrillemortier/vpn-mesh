@@ -1,0 +1,21 @@
+#!/bin/bash
+# Usage: sys-power reboot|halt [args...]
+# Demande s'il faut mettre à jour avant de redémarrer/éteindre.
+#  - avec des arguments (ex: -f) ou sans terminal : commande système normale, sans prompt
+#  - o/y : mise à jour hors ligne (sys-update-*), N (défaut) : arrêt immédiat
+action="${1:-}"; shift || true
+case "$action" in
+  reboot) verbe="redémarrer"; plain=(systemctl reboot);   upd=(sudo /usr/local/sbin/sys-update-reboot) ;;
+  halt)   verbe="éteindre";   plain=(systemctl poweroff); upd=(sudo /usr/local/sbin/sys-update-halt) ;;
+  *) echo "Usage: sys-power reboot|halt" >&2; exit 2 ;;
+esac
+
+if [ $# -gt 0 ] || [ ! -t 0 ]; then
+  exec "${plain[@]}" "$@"
+fi
+
+read -r -p "Mettre à jour le système avant de $verbe ? [o/N] " rep
+case "${rep,,}" in
+  o|oui|y|yes) exec "${upd[@]}" ;;
+  *)           exec "${plain[@]}" ;;
+esac

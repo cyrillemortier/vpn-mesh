@@ -1,0 +1,12 @@
+[package]
+name = "mesh-proto"
+description = "Protocole de contrôle UDP (multiplexé avec WireGuard sur le même socket)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mesh-core.workspace = true
+mesh-crypto.workspace = true
+serde.workspace = true
+thiserror.workspace = true

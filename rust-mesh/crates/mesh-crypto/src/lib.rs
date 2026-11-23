@@ -1,0 +1,255 @@
+//! Primitives cryptographiques de rust-mesh.
+//!
+//! - Identité device : Ed25519 (signature des certificats, demandes, messages
+//!   de contrôle).
+//! - Transport : clés X25519 WireGuard (type ré-exporté par boringtun).
+//!
+//! Aucune primitive n'est implémentée ici : on assemble ed25519-dalek et les
+//! types x25519 de boringtun, avec séparation de domaine systématique.
+
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use mesh_core::{
+    JoinRequest, JoinRequestBody, Key32, MemberCert, MeshId, Sig64, SignedCert, ByteBuf,
+    from_cbor, random_bytes, sig_context, to_cbor,
+};
+
+pub use boringtun::x25519;
+
+#[derive(Debug, thiserror::Error)]
+pub enum CryptoError {
+    #[error("signature invalide")]
+    BadSignature,
+    #[error("clé publique invalide")]
+    BadPublicKey,
+    #[error("certificat d'un autre mesh")]
+    WrongMesh,
+    #[error("certificat expiré")]
+    Expired,
+    #[error("format : {0}")]
+    Format(String),
+}
+
+impl From<mesh_core::CoreError> for CryptoError {
+    fn from(e: mesh_core::CoreError) -> Self {
+        CryptoError::Format(e.to_string())
+    }
+}
+
+pub type Result<T> = std::result::Result<T, CryptoError>;
+
+fn with_ctx(ctx: &[u8], msg: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(ctx.len() + msg.len());
+    v.extend_from_slice(ctx);
+    v.extend_from_slice(msg);
+    v
+}
+
+// ---------------------------------------------------------------------------
+// Identité device (Ed25519)
+// ---------------------------------------------------------------------------
+
+/// Clé d'identité persistante d'un device. Générée localement, jamais exportée.
+pub struct DeviceIdentity {
+    signing: SigningKey,
+}
+
+impl DeviceIdentity {
+    pub fn generate() -> Result<Self> {
+        let seed = random_bytes::<32>()?;
+        Ok(Self::from_seed(seed))
+    }
+
+    pub fn from_seed(seed: [u8; 32]) -> Self {
+        Self { signing: SigningKey::from_bytes(&seed) }
+    }
+
+    /// Graine secrète (à stocker en 0600).
+    pub fn seed(&self) -> [u8; 32] {
+        self.signing.to_bytes()
+    }
+
+    pub fn public(&self) -> Key32 {
+        Key32(self.signing.verifying_key().to_bytes())
+    }
+
+    pub fn sign(&self, ctx: &[u8], msg: &[u8]) -> Sig64 {
+        let sig: Signature = self.signing.sign(&with_ctx(ctx, msg));
+        Sig64(sig.to_bytes())
+    }
+}
+
+impl std::fmt::Debug for DeviceIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DeviceIdentity({})", self.public())
+    }
+}
+
+pub fn verify(public: &Key32, ctx: &[u8], msg: &[u8], sig: &Sig64) -> Result<()> {
+    let vk = VerifyingKey::from_bytes(public.as_bytes()).map_err(|_| CryptoError::BadPublicKey)?;
+    let sig = Signature::from_bytes(sig.as_bytes());
+    vk.verify_strict(&with_ctx(ctx, msg), &sig)
+        .map_err(|_| CryptoError::BadSignature)
+}
+
+// ---------------------------------------------------------------------------
+// Clés WireGuard (X25519)
+// ---------------------------------------------------------------------------
+
+/// Paire de clés WireGuard. Rotative indépendamment de l'identité device.
+pub struct WgKeys {
+    secret: x25519::StaticSecret,
+}
+
+impl WgKeys {
+    pub fn generate() -> Result<Self> {
+        Ok(Self::from_bytes(random_bytes::<32>()?))
+    }
+
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self { secret: x25519::StaticSecret::from(bytes) }
+    }
+
+    pub fn secret_bytes(&self) -> [u8; 32] {
+        self.secret.to_bytes()
+    }
+
+    pub fn public(&self) -> Key32 {
+        Key32(x25519::PublicKey::from(&self.secret).to_bytes())
+    }
+
+    pub fn static_secret(&self) -> x25519::StaticSecret {
+        self.secret.clone()
+    }
+}
+
+impl Clone for WgKeys {
+    fn clone(&self) -> Self {
+        Self { secret: self.secret.clone() }
+    }
+}
+
+impl std::fmt::Debug for WgKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "WgKeys({})", self.public())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Certificats de membre
+// ---------------------------------------------------------------------------
+
+/// Signe un certificat avec la clé de l'autorité du mesh.
+pub fn sign_cert(authority: &DeviceIdentity, cert: &MemberCert) -> Result<SignedCert> {
+    let body = to_cbor(cert)?;
+    let signature = authority.sign(sig_context::MEMBER_CERT, &body);
+    Ok(SignedCert { body: ByteBuf(body), signature })
+}
+
+/// Vérifie signature, mesh et expiration ; retourne le certificat décodé.
+pub fn verify_cert(
+    authority_key: &Key32,
+    mesh_id: &MeshId,
+    signed: &SignedCert,
+    now_secs: u64,
+) -> Result<MemberCert> {
+    verify(authority_key, sig_context::MEMBER_CERT, &signed.body.0, &signed.signature)?;
+    let cert: MemberCert = from_cbor(&signed.body.0)?;
+    if &cert.mesh_id != mesh_id {
+        return Err(CryptoError::WrongMesh);
+    }
+    if cert.is_expired(now_secs) {
+        return Err(CryptoError::Expired);
+    }
+    Ok(cert)
+}
+
+// ---------------------------------------------------------------------------
+// Demandes d'adhésion
+// ---------------------------------------------------------------------------
+
+pub fn sign_join_request(identity: &DeviceIdentity, body: &JoinRequestBody) -> Result<JoinRequest> {
+    let bytes = to_cbor(body)?;
+    let signature = identity.sign(sig_context::JOIN_REQUEST, &bytes);
+    Ok(JoinRequest { body: ByteBuf(bytes), signature })
+}
+
+/// Vérifie la preuve de possession : la demande est signée par la clé
+/// d'identité qu'elle déclare.
+pub fn verify_join_request(req: &JoinRequest) -> Result<JoinRequestBody> {
+    let body: JoinRequestBody = from_cbor(&req.body.0)?;
+    verify(&body.identity_key, sig_context::JOIN_REQUEST, &req.body.0, &req.signature)?;
+    Ok(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mesh_core::NodeId;
+    use std::net::Ipv4Addr;
+
+    fn cert(mesh_id: MeshId, expires_at: Option<u64>) -> MemberCert {
+        MemberCert {
+            version: 1,
+            mesh_id,
+            node_id: NodeId([2; 16]),
+            name: "n".into(),
+            identity_key: Key32([3; 32]),
+            wg_key: Key32([4; 32]),
+            mesh_ip: Ipv4Addr::new(10, 73, 0, 2),
+            routes: vec![],
+            roles: vec![],
+            serial: 1,
+            issued_at: 0,
+            expires_at,
+        }
+    }
+
+    #[test]
+    fn cert_sign_verify() {
+        let auth = DeviceIdentity::generate().unwrap();
+        let mesh = MeshId([1; 16]);
+        let signed = sign_cert(&auth, &cert(mesh, None)).unwrap();
+        assert!(verify_cert(&auth.public(), &mesh, &signed, 10).is_ok());
+
+        let other = DeviceIdentity::generate().unwrap();
+        assert!(verify_cert(&other.public(), &mesh, &signed, 10).is_err());
+        assert!(matches!(
+            verify_cert(&auth.public(), &MeshId([9; 16]), &signed, 10),
+            Err(CryptoError::WrongMesh)
+        ));
+
+        let mut tampered = signed.clone();
+        let last = tampered.body.0.len() - 1;
+        tampered.body.0[last] ^= 1;
+        assert!(verify_cert(&auth.public(), &mesh, &tampered, 10).is_err());
+    }
+
+    #[test]
+    fn cert_expiry() {
+        let auth = DeviceIdentity::generate().unwrap();
+        let mesh = MeshId([1; 16]);
+        let signed = sign_cert(&auth, &cert(mesh, Some(100))).unwrap();
+        assert!(verify_cert(&auth.public(), &mesh, &signed, 99).is_ok());
+        assert!(matches!(
+            verify_cert(&auth.public(), &mesh, &signed, 100),
+            Err(CryptoError::Expired)
+        ));
+    }
+
+    #[test]
+    fn domain_separation() {
+        let id = DeviceIdentity::generate().unwrap();
+        let sig = id.sign(sig_context::CONTROL, b"x");
+        assert!(verify(&id.public(), sig_context::CONTROL, b"x", &sig).is_ok());
+        assert!(verify(&id.public(), sig_context::MEMBER_CERT, b"x", &sig).is_err());
+    }
+
+    #[test]
+    fn identity_seed_roundtrip() {
+        let id = DeviceIdentity::generate().unwrap();
+        let again = DeviceIdentity::from_seed(id.seed());
+        assert_eq!(id.public(), again.public());
+        let wg = WgKeys::generate().unwrap();
+        assert_eq!(WgKeys::from_bytes(wg.secret_bytes()).public(), wg.public());
+    }
+}

@@ -1,0 +1,89 @@
+//! Table de routage (plus long préfixe) et allowed IPs.
+
+use std::net::Ipv4Addr;
+
+use ipnet::Ipv4Net;
+use mesh_core::{MemberCert, NodeId};
+
+/// Allowed IPs d'un pair : mesh_ip/32 + routes de son certificat.
+pub fn allowed_ips(cert: &MemberCert) -> Vec<Ipv4Net> {
+    let mut v = Vec::with_capacity(1 + cert.routes.len());
+    if let Ok(n) = Ipv4Net::new(cert.mesh_ip, 32) {
+        v.push(n);
+    }
+    v.extend(cert.routes.iter().copied());
+    v
+}
+
+pub fn ip_allowed(allowed: &[Ipv4Net], ip: Ipv4Addr) -> bool {
+    allowed.iter().any(|n| n.contains(&ip))
+}
+
+/// Table triée par longueur de préfixe décroissante.
+#[derive(Default, Debug, Clone)]
+pub struct RouteTable {
+    entries: Vec<(Ipv4Net, NodeId)>,
+}
+
+impl RouteTable {
+    pub fn from_entries(mut entries: Vec<(Ipv4Net, NodeId)>) -> Self {
+        entries.sort_by(|a, b| {
+            b.0.prefix_len()
+                .cmp(&a.0.prefix_len())
+                .then(a.1.cmp(&b.1))
+                .then(a.0.cmp(&b.0))
+        });
+        Self { entries }
+    }
+
+    pub fn lookup(&self, ip: Ipv4Addr) -> Option<NodeId> {
+        self.entries.iter().find(|(n, _)| n.contains(&ip)).map(|(_, id)| *id)
+    }
+}
+
+/// Routes à installer dans l'OS : routes des pairs hors address_space et hors routes locales.
+pub fn compute_sink_routes<'a>(
+    peer_routes: impl Iterator<Item = &'a Ipv4Net>,
+    space: &Ipv4Net,
+    local: &[Ipv4Net],
+) -> Vec<Ipv4Net> {
+    let mut v: Vec<Ipv4Net> = peer_routes
+        .filter(|r| !space.contains(*r) && !local.iter().any(|l| l.contains(*r)))
+        .copied()
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn net(s: &str) -> Ipv4Net {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn longest_prefix() {
+        let a = NodeId([1; 16]);
+        let b = NodeId([2; 16]);
+        let t = RouteTable::from_entries(vec![
+            (net("192.168.0.0/16"), a),
+            (net("192.168.1.0/24"), b),
+            (net("10.73.0.2/32"), a),
+        ]);
+        assert_eq!(t.lookup("192.168.1.5".parse().unwrap()), Some(b));
+        assert_eq!(t.lookup("192.168.2.5".parse().unwrap()), Some(a));
+        assert_eq!(t.lookup("10.73.0.2".parse().unwrap()), Some(a));
+        assert_eq!(t.lookup("8.8.8.8".parse().unwrap()), None);
+    }
+
+    #[test]
+    fn sink_routes_filtering() {
+        let space = net("10.73.0.0/16");
+        let rs = [net("10.73.5.0/24"), net("192.168.1.0/24"), net("172.16.0.0/12"), net("192.168.1.0/24")];
+        let out = compute_sink_routes(rs.iter(), &space, &[net("172.16.0.0/12")]);
+        assert_eq!(out, vec![net("192.168.1.0/24")]);
+    }
+}
