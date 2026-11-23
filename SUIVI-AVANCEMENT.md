@@ -138,13 +138,25 @@ xychart-beta
 
 | ID | Tâche | État | Objectif | Référence |
 |:---:|---|:---:|---|---|
-| **P1.1** | Data plane : traitement par lots `sendmmsg` / `recvmmsg` (+ TUN par lots) | ⬜ | ≥ 1 Gbit/s | [banc de débit](rust-mesh/docs/benchmark-debit.md) |
-| **P1.2** | Data plane : offload TSO/GSO/GRO (tun-rs `offload(true)`, `UDP_SEGMENT`) | ⬜ | ≥ 2,5 Gbit/s (niveau du kernel) | idem |
-| **P1.3** | Data plane : plusieurs cœurs (pipeline TUN → workers crypto → UDP, multi-queue) | ⬜ | ≥ 5 Gbit/s | idem |
+| **P1.1** | Data plane : traitement par lots `sendmmsg` / `recvmmsg` (+ TUN par lots) | 🟡 spike validé (×2) : portage à faire | ≥ 1 Gbit/s | [banc de débit](rust-mesh/docs/benchmark-debit.md) |
+| **P1.2** | Data plane : offload TSO/GSO/GRO (tun-rs `offload(true)`, `UDP_SEGMENT`) | 🟡 spike validé : ~3,6 Gbit/s, stable, ≈ 1,4× le kernel. Portage à faire | ≥ 2,5 Gbit/s (niveau du kernel) | idem |
+| **P1.3** | Data plane : plusieurs cœurs (pipeline TUN → workers crypto → UDP, multi-queue) | 🟡 spike non concluant : instable, CPU +80 %. À reprendre après le portage | ≥ 5 Gbit/s | idem |
 
 Ordre imposé : P1.1 → P1.2 → P1.3. On relance `scripts/bench-throughput.sh` après chaque étape. Les retransmissions doivent tendre vers 0, et les tests e2e doivent rester verts.
 
 Mesure de départ (i7-1265U) : rust-mesh **0,62 Gbit/s**, WireGuard kernel **2,81 Gbit/s**, veth brut 27 Gbit/s.
+
+---
+
+## 3 bis. Évolutions futures (backlog produit)
+
+| ID | Fonction | Principe | Pré-requis |
+|:---:|---|---|---|
+| **F1** | **Transfert / synchronisation de fichiers P2P** (type Taildrop / Syncthing) | Envoi de fichiers entre nœuds du mesh, directement en P2P via le tunnel. Synchronisation de dossiers. | Data plane optimisé (P1), identité des nœuds (✅) |
+| F1.a | Compression **au niveau applicatif** (zstd) | La compression est faite dans le service de transfert, **pas dans le tunnel**. Grand contexte, seuls les fichiers compressibles sont compressés, pas de fuite de type VORACLE. | F1 |
+| F1.b | Reprise sur coupure, déduplication par blocs | Fichiers découpés en blocs hachés. Seuls les blocs manquants sont renvoyés. | F1 |
+
+Décision : **le tunnel ne compresse pas** (comme WireGuard, Tailscale et NetBird). C'est inutile sur un trafic déjà chiffré ou compressé, risqué (attaques CRIME, BREACH, VORACLE) et coûteux en CPU. La compression viendra avec F1, côté application.
 
 ---
 
