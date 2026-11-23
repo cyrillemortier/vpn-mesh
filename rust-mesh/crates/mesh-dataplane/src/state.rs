@@ -16,11 +16,12 @@ use mesh_proto::{Hello, MAX_ENDPOINTS, MAX_HINTS, Message, PeerHint, VerifiedHel
 use tracing::{debug, info};
 
 use crate::peer::{
-    Peer, PunchSet, ReplayGuard, UpsertAction, alloc_index, decide_upsert, plan_hints,
+    Peer, Shared, PunchSet, ReplayGuard, UpsertAction, alloc_index, decide_upsert, plan_hints,
     valid_endpoint,
 };
 use crate::routing::{RouteTable, compute_sink_routes, ip_allowed};
 use crate::status::{PeerStatus, Status};
+use crate::table::{DataPeer, DataTable, Publish};
 use crate::{EngineConfig, RouteSink};
 
 pub trait PacketIo {
@@ -50,6 +51,7 @@ pub struct State {
     by_index: HashMap<u32, NodeId>,
     by_wg: HashMap<[u8; 32], NodeId>,
     table: RouteTable,
+    publish: Arc<Publish>,
     replay: ReplayGuard,
     punch: PunchSet,
     next_index: u32,
@@ -94,6 +96,7 @@ impl State {
             by_index: HashMap::new(),
             by_wg: HashMap::new(),
             table: RouteTable::default(),
+            publish: Arc::new(Publish::default()),
             replay: ReplayGuard::default(),
             punch: PunchSet::default(),
             next_index: 1,
@@ -106,6 +109,18 @@ impl State {
             admission: cfg.admission,
             join_limits: HashMap::new(),
         })
+    }
+
+    pub fn publish(&self) -> Arc<Publish> {
+        self.publish.clone()
+    }
+
+    /// Itinérance constatée par un thread de données : mémorise le candidat.
+    pub fn on_roam(&mut self, id: NodeId, src: SocketAddr) {
+        if let Some(p) = self.peers.get_mut(&id) {
+            info!(peer = %id.short(), endpoint = %src, "endpoint du pair mis à jour");
+            p.add_candidate(src);
+        }
     }
 
     pub fn set_seed_addrs(&mut self, a: Vec<SocketAddr>) {
@@ -138,11 +153,11 @@ impl State {
             return;
         };
         let Some(peer) = self.peers.get_mut(&id) else { return };
-        let Some(ep) = peer.endpoint else {
+        let Some(ep) = peer.endpoint() else {
             debug!(%dst, "pair sans endpoint");
             return;
         };
-        match peer.tunn.encapsulate(pkt, out) {
+        match peer.shared.tunn().encapsulate(pkt, out) {
             TunnResult::WriteToNetwork(d) => io.udp(ep, d),
             TunnResult::Err(e) => debug!(?e, "encapsulate"),
             _ => {}
@@ -190,7 +205,7 @@ impl State {
         for i in 0..64 {
             let first = i == 0;
             let dg: &[u8] = if first { data } else { &[] };
-            match peer.tunn.decapsulate(Some(ip), dg, out) {
+            match peer.shared.tunn().decapsulate(Some(ip), dg, out) {
                 TunnResult::Done => {
                     if first && kind == Kind::Data {
                         authed = true; // keepalive
@@ -224,11 +239,8 @@ impl State {
         }
         if authed {
             let now = Instant::now();
-            peer.last_wg_rx = Some(now);
-            peer.last_seen = Some(now);
-            if peer.endpoint != Some(src) {
+            if peer.shared.rx_authed(src, now) {
                 info!(peer = %id.short(), endpoint = %src, "endpoint du pair mis à jour");
-                peer.endpoint = Some(src);
             }
             peer.add_candidate(src);
         }
@@ -362,10 +374,11 @@ impl State {
                     self.by_index.insert(index, sender);
                     self.by_wg.insert(cert.wg_key.0, sender);
                     old.index = index;
-                    old.tunn = tunn;
+                    let ep = old.shared.endpoint();
+                    old.shared = Arc::new(Shared::new(tunn));
+                    old.shared.set_endpoint(ep);
                     old.allowed = crate::routing::allowed_ips(&cert);
                     old.cert = cert;
-                    old.last_wg_rx = None;
                     fresh = true;
                 }
                 self.refresh_routes();
@@ -389,17 +402,17 @@ impl State {
                 peer.add_candidate(*e);
             }
             if !active {
-                if peer.endpoint != Some(src) {
+                if peer.endpoint() != Some(src) {
                     info!(peer = %sender.short(), endpoint = %src, "endpoint du pair");
                 }
-                peer.endpoint = Some(src);
+                peer.shared.set_endpoint(Some(src));
             }
-            if peer.endpoint == Some(src) {
-                peer.last_seen = Some(now);
+            if peer.endpoint() == Some(src) {
+                peer.shared.touch_seen(now);
             }
             if fresh
-                && let Some(ep) = peer.endpoint
-                    && let TunnResult::WriteToNetwork(d) = peer.tunn.format_handshake_initiation(out, false) {
+                && let Some(ep) = peer.endpoint()
+                    && let TunnResult::WriteToNetwork(d) = peer.shared.tunn().format_handshake_initiation(out, false) {
                         io.udp(ep, d);
                     }
         }
@@ -438,6 +451,13 @@ impl State {
             }
         }
         self.table = RouteTable::from_entries(entries);
+        let mut dp = Vec::new();
+        let mut idx = Vec::new();
+        for p in self.peers.values() {
+            dp.push(DataPeer { id: p.node_id, shared: p.shared.clone(), allowed: p.allowed.clone() });
+            idx.push(p.index);
+        }
+        self.publish.set(DataTable::new(dp, idx, self.table.iter()));
         let routes = compute_sink_routes(
             self.peers.values().flat_map(|p| p.cert.routes.iter()),
             &self.mesh.address_space,
@@ -470,7 +490,7 @@ impl State {
             .filter(|p| p.endpoint_active(now))
             .take(MAX_HINTS)
             .map(|p| {
-                let mut eps: Vec<SocketAddr> = p.endpoint.into_iter().collect();
+                let mut eps: Vec<SocketAddr> = p.endpoint().into_iter().collect();
                 for c in &p.candidates {
                     if !eps.contains(c) {
                         eps.push(*c);
@@ -508,7 +528,7 @@ impl State {
             }
         };
         for p in self.peers.values() {
-            if let Some(ep) = p.endpoint {
+            if let Some(ep) = p.endpoint() {
                 push(ep, &mut targets);
             }
             if !p.endpoint_active(now) {
@@ -537,9 +557,10 @@ impl State {
     pub fn on_timer<I: PacketIo>(&mut self, out: &mut [u8], io: &mut I) {
         let now = Instant::now();
         for p in self.peers.values_mut() {
-            match p.tunn.update_timers(out) {
+            let timer = p.shared.tunn().update_timers(out);
+            match timer {
                 TunnResult::WriteToNetwork(d) => {
-                    if let Some(ep) = p.endpoint {
+                    if let Some(ep) = p.endpoint() {
                         io.udp(ep, d);
                     }
                 }
@@ -580,8 +601,8 @@ impl State {
             .peers
             .values()
             .map(|p| {
-                let (hs, tx, rx, _loss, rtt) = p.tunn.stats();
-                let state = if p.endpoint.is_none() {
+                let (hs, tx, rx, _loss, rtt) = p.shared.tunn().stats();
+                let state = if p.endpoint().is_none() {
                     "no-endpoint"
                 } else if p.is_connected(now) {
                     "connected"
@@ -592,7 +613,7 @@ impl State {
                     node_id: p.node_id.to_string(),
                     name: p.cert.name.clone(),
                     mesh_ip: Some(p.cert.mesh_ip),
-                    endpoint: p.endpoint,
+                    endpoint: p.endpoint(),
                     state: state.to_string(),
                     last_handshake_secs: hs.map(|d| d.as_secs()),
                     tx_bytes: tx as u64,

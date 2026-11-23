@@ -82,16 +82,32 @@ pub struct TunParams {
 /// Crée l'interface TUN (à appeler dans un runtime tokio).
 /// tun-rs ajoute lui-même l'adresse et la route connectée du préfixe
 /// (kernel Linux, associate_route sur macOS, netconfig sur Windows).
+///
+/// Sous Linux le TUN est créé en mode offload (`IFF_VNET_HDR`, TSO/GSO/GRO côté TUN) pour le
+/// chemin rapide du moteur ; en cas d'échec (noyau ancien, droits) ou avec
+/// `RUST_MESH_NO_OFFLOAD=1`, repli sur un TUN classique (le moteur utilise alors le chemin portable).
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn create_tun(p: &TunParams) -> anyhow::Result<tun_rs::AsyncDevice> {
     use anyhow::Context;
-    let mut b = tun_rs::DeviceBuilder::new()
-        .ipv4(p.address, p.prefix_len, None)
-        .mtu(p.mtu);
-    if let Some(n) = &p.name {
-        b = b.name(n.clone());
+    let builder = || {
+        let mut b = tun_rs::DeviceBuilder::new().ipv4(p.address, p.prefix_len, None).mtu(p.mtu);
+        if let Some(n) = &p.name {
+            b = b.name(n.clone());
+        }
+        b
+    };
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("RUST_MESH_NO_OFFLOAD").is_none() {
+        match builder().offload(true).build_async() {
+            Ok(d) if d.tcp_gso() => return Ok(d),
+            Ok(d) => {
+                tracing::warn!("offload TUN indisponible, chemin portable");
+                drop(d);
+            }
+            Err(e) => tracing::warn!("TUN offload refusé ({e}), repli sur le chemin portable"),
+        }
     }
-    b.build_async().context("création du périphérique TUN")
+    builder().build_async().context("création du périphérique TUN")
 }
 
 /// Socket UDP 0.0.0.0:port, non bloquant, buffers 4 MiB si possible.

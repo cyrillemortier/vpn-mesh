@@ -1073,6 +1073,7 @@ dependencies = [
  "anyhow",
  "boringtun",
  "ipnet",
+ "libc",
  "mesh-core",
  "mesh-crypto",
  "mesh-proto",

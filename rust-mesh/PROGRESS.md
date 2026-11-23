@@ -54,8 +54,8 @@ Référence : `../mesh-rust-note-cadrage.md`. Contrats d'API : `docs/CONTRACTS.m
 
 ## TODO obligatoires — performance du data plane (voir docs/benchmark-debit.md)
 
-1. **P1.1** Batching `sendmmsg`/`recvmmsg` + lecture TUN par lots : objectif ≥ 1 Gbit/s.
-2. **P1.2** Offload TSO/GSO/GRO (tun-rs `offload(true)`, `UDP_SEGMENT`) : objectif ≥ 2,5 Gbit/s.
+1. **P1.1** Batching `sendmmsg`/`recvmmsg` + lecture TUN par lots : objectif ≥ 1 Gbit/s. **FAIT (2026-11-23)** : porté, voir benchmark-debit.md.
+2. **P1.2** Offload TSO/GSO/GRO (tun-rs `offload(true)`, `UDP_SEGMENT`) : objectif ≥ 2,5 Gbit/s. **FAIT (2026-11-23)** : 3,1-3,5 Gbit/s mesurés dans le produit.
 3. **P1.3** Plusieurs cœurs (pipeline TUN → workers crypto → UDP) : objectif ≥ 5 Gbit/s.
 
 Point de départ : 0,62 Gbit/s, 1 cœur saturé (WireGuard kernel : 2,81 Gbit/s). Banc : `unshare -rn bash scripts/bench-throughput.sh`.

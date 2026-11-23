@@ -62,7 +62,7 @@ xychart-beta
 | `mesh status` | ✅ | Pairs, endpoint, handshake, octets RX/TX. |
 | Routage CIDR | 🟢 | Routes de sous-réseau approuvées dans le certificat. |
 | Légèreté | ✅ | Binaire de 3 Mo, **5,7 Mio de RAM** au repos (objectif < 30-50 Mio). |
-| Débit | ⚠️ | **0,62-0,74 Gbit/s** (1 cœur saturé), contre 2,8 Gbit/s pour WireGuard kernel. Voir le [banc](rust-mesh/docs/benchmark-debit.md) et le TODO P1. |
+| Débit | ✅ | **~3,4 Gbit/s** sous Linux (offload + GSO/GRO + 2 threads), contre 0,62 avant. ≈ 95 % du WireGuard kernel. Voir le [banc](rust-mesh/docs/benchmark-debit.md). |
 
 ### Phase 2 — Bootstrap / admission
 
@@ -138,13 +138,13 @@ xychart-beta
 
 | ID | Tâche | État | Objectif | Référence |
 |:---:|---|:---:|---|---|
-| **P1.1** | Data plane : traitement par lots `sendmmsg` / `recvmmsg` (+ TUN par lots) | 🟡 spike validé (×2) : portage à faire | ≥ 1 Gbit/s | [banc de débit](rust-mesh/docs/benchmark-debit.md) |
-| **P1.2** | Data plane : offload TSO/GSO/GRO (tun-rs `offload(true)`, `UDP_SEGMENT`) | 🟡 spike validé : ~3,6 Gbit/s, stable, ≈ 1,4× le kernel. Portage à faire | ≥ 2,5 Gbit/s (niveau du kernel) | idem |
+| **P1.1** | Data plane : traitement par lots `sendmmsg` / `recvmmsg` (+ TUN par lots) | ✅ porté dans le produit | ≥ 1 Gbit/s | [banc de débit](rust-mesh/docs/benchmark-debit.md) |
+| **P1.2** | Data plane : offload TSO/GSO/GRO (tun-rs `offload(true)`, `UDP_SEGMENT`) | ✅ porté : **~3,4 Gbit/s** (×5,5), ≈ 95 % du kernel, Linux. Repli automatique ailleurs | ≥ 2,5 Gbit/s (niveau du kernel) | idem |
 | **P1.3** | Data plane : plusieurs cœurs (pipeline TUN → workers crypto → UDP, multi-queue) | 🟡 spike non concluant : instable, CPU +80 %. À reprendre après le portage | ≥ 5 Gbit/s | idem |
 
 Ordre imposé : P1.1 → P1.2 → P1.3. On relance `scripts/bench-throughput.sh` après chaque étape. Les retransmissions doivent tendre vers 0, et les tests e2e doivent rester verts.
 
-Mesure de départ (i7-1265U) : rust-mesh **0,62 Gbit/s**, WireGuard kernel **2,81 Gbit/s**, veth brut 27 Gbit/s.
+Mesure de départ (i7-1265U) : rust-mesh **0,62 Gbit/s**, WireGuard kernel **2,81 Gbit/s**, veth brut 27 Gbit/s. **Après portage de P1.1 et P1.2 : ~3,4 Gbit/s** (kernel 3,5-3,6 dans les mêmes runs). Il reste P1.3 (plusieurs cœurs) et l'optimisation des chemins Windows, macOS et Android.
 
 ---
 
@@ -199,7 +199,7 @@ Décision : **le tunnel ne compresse pas** (comme WireGuard, Tailscale et NetBir
 | Ordre | Chantier | Pourquoi |
 |:---:|---|---|
 | 1 | Intégration et tests (démon, Windows v2 en VM, APK) + premier push Gitea | Consolider ce qui est en cours |
-| 1 bis | **P1.1 → P1.3 optimisation du débit** (TODO obligatoire) | Passer de 0,6 à ≥ 2,5 Gbit/s |
+| 1 bis | ~~P1.1 + P1.2~~ ✅ fait (3,4 Gbit/s). **P1.3 multi-cœurs** + batching sur les autres OS | Viser ≥ 5 Gbit/s, et un débit équivalent hors Linux |
 | 2 | Test réel 4G ↔ homelab + diagnostics NAT | Lever le risque n°1 |
 | 3 | Bootstrap Cloudflare + Keycloak | Critères MVP 2, 3 et 4 |
 | 4 | Révocation, puis voters/Raft | Critères 7 et 12, sécurité |

@@ -36,6 +36,10 @@ impl RouteTable {
         Self { entries }
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = (Ipv4Net, NodeId)> + '_ {
+        self.entries.iter().copied()
+    }
+
     pub fn lookup(&self, ip: Ipv4Addr) -> Option<NodeId> {
         self.entries.iter().find(|(n, _)| n.contains(&ip)).map(|(_, id)| *id)
     }

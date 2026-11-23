@@ -99,6 +99,13 @@ Comportement attendu (voir `mesh-proto` pour Hello) :
   endpoint = source si aucun endpoint actif (pas de réception depuis 15 s) ; ajouter `local_endpoints` comme candidats ; `observed_addr` → observed_endpoints ;
   hints : pairs connus → candidats, inconnus → liste de cibles à « puncher » (envoi de Hello) pendant 60 s ;
   si `!reply` → répondre immédiatement `reply: true`. Nouveau pair → `format_handshake_initiation` envoyé tout de suite.
+- Architecture données/contrôle (signature d'`Engine::run` inchangée) : sous Linux, si le TUN est en mode offload
+  (`mesh_platform::create_tun` le crée ainsi, repli classique sinon ou avec `RUST_MESH_NO_OFFLOAD=1`), 2 threads de données
+  (`pump::linux` : TUN→chiffrement→UDP en GSO/`sendmmsg`, UDP GRO/`recvmmsg`→déchiffrement→TUN en `GROTable`) lisent un instantané
+  de la table de pairs (`table::Publish`, reconstruit par le thread de contrôle à chaque `refresh_routes`) et verrouillent le
+  `Mutex<Tunn>` du pair une fois par lot. Le contrôle reste mono-thread (boucle tokio, propriétaire de `State`) ; il reçoit par canal borné
+  (`try_send`, jamais bloquant) les datagrammes de contrôle et de handshake WG, et les événements d'itinérance. Ailleurs (Windows, macOS,
+  Android) : boucle paquet à paquet monotâche. `RUST_MESH_NO_GSO=1` désactive UDP GSO/GRO.
 - Hello périodique (5 s, 2 s tant qu'aucun pair n'est connecté) vers : endpoint de chaque pair, candidats des pairs sans endpoint actif, cibles de punch, seeds.
 - Timers : `update_timers` pour chaque pair ; `RouteSink::set_routes` à chaque changement de l'ensemble.
 

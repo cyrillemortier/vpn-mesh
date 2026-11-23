@@ -1,0 +1,90 @@
+//! Table de pairs publiée par le thread de contrôle et lue par les threads de données.
+//! Le contrôle reconstruit un instantané immuable à chaque changement (pair ajouté/retiré,
+//! allowed IPs, index) ; les threads de données le relisent une fois par lot (compteur de version).
+
+use std::collections::HashMap;
+use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+
+use ipnet::Ipv4Net;
+use mesh_core::NodeId;
+
+use crate::peer::Shared;
+
+pub struct DataPeer {
+    pub id: NodeId,
+    pub shared: Arc<Shared>,
+    pub allowed: Vec<Ipv4Net>,
+}
+
+#[derive(Default)]
+pub struct DataTable {
+    pub peers: Vec<DataPeer>,
+    /// (préfixe, index dans `peers`), plus long préfixe d'abord.
+    routes: Vec<(Ipv4Net, usize)>,
+    by_index: HashMap<u32, usize>,
+}
+
+impl DataTable {
+    pub fn new(
+        peers: Vec<DataPeer>,
+        indices: Vec<u32>,
+        routes: impl Iterator<Item = (Ipv4Net, NodeId)>,
+    ) -> Self {
+        let by_id: HashMap<NodeId, usize> = peers.iter().enumerate().map(|(i, p)| (p.id, i)).collect();
+        let routes = routes.filter_map(|(n, id)| by_id.get(&id).map(|i| (n, *i))).collect();
+        let by_index = indices.into_iter().enumerate().map(|(i, x)| (x, i)).collect();
+        Self { peers, routes, by_index }
+    }
+
+    pub fn lookup(&self, dst: Ipv4Addr) -> Option<usize> {
+        self.routes.iter().find(|(n, _)| n.contains(&dst)).map(|(_, i)| *i)
+    }
+
+    pub fn by_index(&self, idx: u32) -> Option<usize> {
+        self.by_index.get(&idx).copied()
+    }
+}
+
+#[derive(Default)]
+pub struct Publish {
+    version: AtomicU64,
+    table: RwLock<Arc<DataTable>>,
+}
+
+impl Publish {
+    pub fn set(&self, t: DataTable) {
+        *self.table.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(t);
+        self.version.fetch_add(1, Ordering::Release);
+    }
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+    pub fn snapshot(&self) -> Arc<DataTable> {
+        self.table.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+/// Lecteur avec cache : ne prend le verrou que si la version a changé.
+pub struct Reader {
+    publish: Arc<Publish>,
+    seen: u64,
+    cur: Arc<DataTable>,
+}
+
+impl Reader {
+    pub fn new(publish: Arc<Publish>) -> Self {
+        let seen = publish.version();
+        let cur = publish.snapshot();
+        Self { publish, seen, cur }
+    }
+    pub fn get(&mut self) -> Arc<DataTable> {
+        let v = self.publish.version();
+        if v != self.seen {
+            self.cur = self.publish.snapshot();
+            self.seen = v;
+        }
+        self.cur.clone()
+    }
+}

@@ -2,9 +2,11 @@
 
 mod engine;
 mod peer;
+mod pump;
 mod routing;
 mod state;
 mod status;
+mod table;
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;

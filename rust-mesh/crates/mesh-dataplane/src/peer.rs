@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use boringtun::noise::Tunn;
@@ -17,16 +19,78 @@ pub const PUNCH_DURATION: Duration = Duration::from_secs(60);
 const MAX_CANDIDATES: usize = 8;
 const MAX_PUNCH: usize = 64;
 
+fn epoch() -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+fn stamp(i: Instant) -> u64 {
+    i.saturating_duration_since(epoch()).as_nanos() as u64 + 1
+}
+
+fn unstamp(v: u64) -> Option<Instant> {
+    (v != 0).then(|| epoch() + Duration::from_nanos(v - 1))
+}
+
+/// Partie d'un pair partagée avec les threads de données : le `Tunn` (verrou pris par lot),
+/// l'endpoint courant et les horodatages de réception (atomiques, 0 = jamais).
+pub struct Shared {
+    tunn: Mutex<Tunn>,
+    endpoint: Mutex<Option<SocketAddr>>,
+    last_seen: AtomicU64,
+    last_wg_rx: AtomicU64,
+}
+
+impl Shared {
+    pub fn new(tunn: Tunn) -> Self {
+        Self {
+            tunn: Mutex::new(tunn),
+            endpoint: Mutex::new(None),
+            last_seen: AtomicU64::new(0),
+            last_wg_rx: AtomicU64::new(0),
+        }
+    }
+    pub fn tunn(&self) -> MutexGuard<'_, Tunn> {
+        self.tunn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub fn endpoint(&self) -> Option<SocketAddr> {
+        *self.endpoint.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub fn set_endpoint(&self, e: Option<SocketAddr>) {
+        *self.endpoint.lock().unwrap_or_else(|e| e.into_inner()) = e;
+    }
+    pub fn last_seen(&self) -> Option<Instant> {
+        unstamp(self.last_seen.load(Ordering::Relaxed))
+    }
+    pub fn last_wg_rx(&self) -> Option<Instant> {
+        unstamp(self.last_wg_rx.load(Ordering::Relaxed))
+    }
+    pub fn touch_seen(&self, now: Instant) {
+        self.last_seen.store(stamp(now), Ordering::Relaxed);
+    }
+    /// Réception WG authentifiée depuis `src` : met à jour les horodatages et l'endpoint
+    /// (itinérance). Renvoie true si l'endpoint a changé.
+    pub fn rx_authed(&self, src: SocketAddr, now: Instant) -> bool {
+        let s = stamp(now);
+        self.last_wg_rx.store(s, Ordering::Relaxed);
+        self.last_seen.store(s, Ordering::Relaxed);
+        let mut ep = self.endpoint.lock().unwrap_or_else(|e| e.into_inner());
+        if *ep != Some(src) {
+            *ep = Some(src);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 pub struct Peer {
     pub node_id: NodeId,
     pub cert: MemberCert,
     pub index: u32,
-    pub tunn: Tunn,
+    pub shared: Arc<Shared>,
     pub allowed: Vec<Ipv4Net>,
-    pub endpoint: Option<SocketAddr>,
     pub candidates: Vec<SocketAddr>,
-    pub last_seen: Option<Instant>,
-    pub last_wg_rx: Option<Instant>,
     pub up: bool,
 }
 
@@ -42,23 +106,24 @@ impl Peer {
             allowed: crate::routing::allowed_ips(&cert),
             cert,
             index,
-            tunn,
-            endpoint: None,
+            shared: Arc::new(Shared::new(tunn)),
             candidates: Vec::new(),
-            last_seen: None,
-            last_wg_rx: None,
             up: false,
         }
     }
 
+    pub fn endpoint(&self) -> Option<SocketAddr> {
+        self.shared.endpoint()
+    }
+
     pub fn endpoint_active(&self, now: Instant) -> bool {
-        self.endpoint.is_some()
-            && self.last_seen.is_some_and(|t| now.duration_since(t) < ENDPOINT_ACTIVE)
+        self.endpoint().is_some()
+            && self.shared.last_seen().is_some_and(|t| now.saturating_duration_since(t) < ENDPOINT_ACTIVE)
     }
 
     pub fn is_connected(&self, now: Instant) -> bool {
-        self.tunn.stats().0.is_some()
-            && self.last_wg_rx.is_some_and(|t| now.duration_since(t) < CONNECTED_WINDOW)
+        self.shared.tunn().stats().0.is_some()
+            && self.shared.last_wg_rx().is_some_and(|t| now.saturating_duration_since(t) < CONNECTED_WINDOW)
     }
 
     pub fn add_candidate(&mut self, a: SocketAddr) {

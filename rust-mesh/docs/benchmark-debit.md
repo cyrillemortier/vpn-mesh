@@ -70,12 +70,38 @@ Le chiffrement ne coûte que ~16 Gbit/s par cœur : le goulot est dans les appel
 
 ## Impact selon l'usage
 
-| Usage | Débit du lien | Suffisant aujourd'hui ? |
-|---|---|:---:|
-| Téléphone en 4G/5G → homelab | 50-300 Mbit/s | ✅ |
-| Laptop à l'extérieur → homelab (limité par l'upload fibre) | ~0,5-1 Gbit/s | ⚠️ limite |
-| Machine ↔ machine sur le LAN 1 Gbit/s | 1 Gbit/s | ❌ ~70 % du lien |
-| LAN 2,5 / 10 Gbit/s (NAS, sauvegardes) | 2,5-10 Gbit/s | ❌ |
+| Usage | Débit du lien | Avant (0,62) | Après portage (3,4, Linux) |
+|---|---|:---:|:---:|
+| Téléphone en 4G/5G → homelab | 50-300 Mbit/s | ✅ | ✅ |
+| Laptop à l'extérieur → homelab (limité par l'upload fibre) | ~0,5-1 Gbit/s | ⚠️ limite | ✅ |
+| Machine ↔ machine sur le LAN 1 Gbit/s | 1 Gbit/s | ❌ ~70 % du lien | ✅ |
+| LAN 2,5 Gbit/s | 2,5 Gbit/s | ❌ | ✅ |
+| LAN 10 Gbit/s (NAS, sauvegardes) | 10 Gbit/s | ❌ | ⚠️ ~35 % : P1.3 nécessaire |
+
+## Résultats après portage dans le produit (2026-11-23)
+
+Portage de v3-offload dans `crates/mesh-dataplane` (chemin rapide Linux : TUN offload, 2 threads de données, GSO/GRO, `sendmmsg`/`recvmmsg`, `Mutex<Tunn>` par pair pris par lot ; contrôle mono-thread). Binaire release, `unshare -rn bash scripts/bench-throughput.sh`, 3 runs successifs, MTU 1280, `iperf3 -t 10`. Kernel = WireGuard kernel mesuré dans les mêmes runs.
+
+| Configuration | 1 flux (Gbit/s) | 4 flux (Gbit/s) | Retrans. 1 flux / 4 flux | CPU démon émetteur 1 flux / 4 flux |
+|---|---:|---:|---|---|
+| **rust-mesh (produit, après portage)** | **3,13-3,54** (3,54 / 3,15 / 3,13) | **3,15-3,46** (3,46 / 3,15 / 3,21) | 0 / 1008-1188 | 83-90 % / 113-123 % d'un cœur |
+| wireguard-kernel (mêmes runs) | 2,70-3,57 (3,57 / 3,19 / 2,70) | 2,67-3,52 (3,44 / 3,52 / 2,67) | 0 / 0 | noyau |
+| rust-mesh avant portage | 0,62 | 0,74 | 341-541 | 100 % (saturé) |
+| spike v3-offload (réf.) | 3,36-3,79 | 3,16-3,61 | 0 / ~1000 | ~105 % |
+
+Le produit passe de **0,62 à ~3,1-3,5 Gbit/s (×5-6)**, avec **0 retransmission en 1 flux**, au niveau du WireGuard kernel de cette machine (rapport produit/kernel de 0,9-1,2 selon les runs ; la variance de la machine, ±15-20 %, est du même ordre que l'écart avec le spike). Le produit reste dans ~10 % du médian du spike v3 (≈3,6) : pas de surcoût mesurable du plan de contrôle (le contrôle n'est plus sur le chemin des paquets de données ; seuls Hello/handshake y passent, par canal). La table de pairs est lue une fois par lot via un instantané versionné ; aucun comptage par paquet.
+
+Les chiffres des 3 runs sont ceux de runs propres : un 3e run lancé en parallèle d'autres bancs a donné des valeurs aberrantes pour le kernel (0-2 Gbit/s) et a été refait.
+
+
+### Contre-vérification du portage (2 runs indépendants, même jour)
+
+| Run | rust-mesh 1 flux | rust-mesh 4 flux | Retrans. 1 / 4 flux | CPU démon émetteur 1 / 4 flux | WireGuard kernel 1 / 4 flux |
+|---|---:|---:|---|---|---|
+| 1 | 3,33 Gbit/s | 3,31 Gbit/s | 0 / 1085 | 90 % / 121 % | 3,53 / 3,37 Gbit/s |
+| 2 | 3,44 Gbit/s | 3,37 Gbit/s | 0 / 716 | 91 % / 120 % | 3,61 / 3,52 Gbit/s |
+
+**Verdict : portage validé.** Le produit passe de **0,62 à ~3,4 Gbit/s (×5,5)**, soit **~95 % du WireGuard kernel** mesuré dans les mêmes runs. Le CPU est en baisse : 90 % d'un cœur pour 3,4 Gbit/s, contre 100 % pour 0,62 auparavant, donc environ 6× moins de CPU par Gbit/s. Le rapport au kernel varie selon les runs (0,95× à 1,4×), parce que la référence kernel elle-même varie de 2,5 à 3,6 Gbit/s sur ce laptop (turbo et thermique).
 
 ## TODO : optimisation du data plane userspace
 
@@ -83,8 +109,8 @@ Ce travail fait partie de la roadmap. **Ce n'est pas un « nice to have ».** On
 
 | # | Étape | Principe | Gain attendu | Mesuré en spike |
 |:---:|---|---|---|:---|
-| 1 | **Traitement par lots (`sendmmsg` / `recvmmsg`)** | Lire et écrire N datagrammes UDP par appel système, et vider le TUN par lots avant d'envoyer. Moins d'appels système et moins de passages dans `select!`. | ×1,5-2 | threads + `sendmmsg`/`recvmmsg` : 1,46 → 2,90 Gbit/s (×2,0, 1 flux ; threads seuls ×1,6) |
-| 2 | **Offload TSO/GSO/GRO** | Activer `offload(true)` dans tun-rs (Linux, `IFF_VNET_HDR`). Le noyau délivre de gros segments TCP jusqu'à 64 Ko, que l'on découpe et chiffre en série. Côté UDP, on utilise `UDP_SEGMENT` et GRO. On fait un aller-retour noyau pour 64 Ko au lieu d'un par paquet de 1,2 Ko. | ×2-4 | 2,90 → 3,83 Gbit/s (×1,3 ; ×2,6 vs baseline), 0 retransmission en 1 flux, niveau du WireGuard kernel |
+| 1 | **Traitement par lots (`sendmmsg` / `recvmmsg`)** | Lire et écrire N datagrammes UDP par appel système, et vider le TUN par lots avant d'envoyer. Moins d'appels système et moins de passages dans `select!`. | ×1,5-2 | threads + `sendmmsg`/`recvmmsg` : 1,46 → 2,90 Gbit/s (×2,0, 1 flux ; threads seuls ×1,6). **Portée dans le produit (P1.1, 2026-11-23).** |
+| 2 | **Offload TSO/GSO/GRO** | Activer `offload(true)` dans tun-rs (Linux, `IFF_VNET_HDR`). Le noyau délivre de gros segments TCP jusqu'à 64 Ko, que l'on découpe et chiffre en série. Côté UDP, on utilise `UDP_SEGMENT` et GRO. On fait un aller-retour noyau pour 64 Ko au lieu d'un par paquet de 1,2 Ko. | ×2-4 | 2,90 → 3,83 Gbit/s (×1,3 ; ×2,6 vs baseline), 0 retransmission en 1 flux, niveau du WireGuard kernel. **Produit : étapes 1 + 2 portées (P1.1/P1.2, 2026-11-23) : 3,13-3,54 Gbit/s en 1 flux, 0 retransmission.** |
 | 3 | **Plusieurs cœurs** | Séparer en pipeline : réception TUN, chiffrement par pair ou par lot sur des workers, puis envoi UDP. Avec tun-rs en multi-queue, une file par cœur. L'état de contrôle reste mono-tâche, seul le chemin de données est parallélisé. | ×N cœurs | pipelines par direction : 5,11 Gbit/s sur un run, **non reproduit** (contre-vérification : ≈ v3, CPU +80 %, effondrements ponctuels). Gain réel non démontré : **à reprendre après le portage de v3** ; chiffrement parallèle d'un même pair non exploré (boringtun 0.7 : `Session` privé, nécessite un fork ; inutile tant que le chiffrement ne pèse que ~25 % d'un cœur) |
 
 **Objectifs à atteindre :**
