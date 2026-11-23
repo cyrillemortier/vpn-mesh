@@ -87,10 +87,10 @@ pub fn enable_subnet_router(
 
 pub fn drop_guard(g: &mut ForwardingGuard) {
     let _ = run_cmd("nft", &["delete", "table", "inet", "rust_mesh"]);
-    if let Some(prev) = g.prev_ip_forward.take() {
-        if let Err(e) = std::fs::write(IP_FORWARD, prev) {
-            tracing::warn!("restauration ip_forward: {e}");
-        }
+    if let Some(prev) = g.prev_ip_forward.take()
+        && let Err(e) = std::fs::write(IP_FORWARD, prev)
+    {
+        tracing::warn!("restauration ip_forward: {e}");
     }
 }
 

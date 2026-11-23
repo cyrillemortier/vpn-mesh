@@ -1,0 +1,194 @@
+# Suivi d'avancement — `rust-mesh`
+
+**Référence :** [Note de cadrage](mesh-rust-note-cadrage.md)
+**Dernière mise à jour :** 23 novembre 2026
+**Code :** [`rust-mesh/`](rust-mesh/) · détails techniques : [`rust-mesh/PROGRESS.md`](rust-mesh/PROGRESS.md)
+
+Légende : ✅ fait et testé · 🟢 fait, pas encore testé en conditions réelles · 🟡 en cours · ⬜ pas commencé · ➖ sans objet pour l'instant
+
+---
+
+## 1. Vue d'ensemble
+
+| Phase | Intitulé | Avancement | État | Commentaire |
+|:---:|---|---|:---:|---|
+| 0 | Spikes techniques | `████░░░░░░` 45 % | 🟡 | WireGuard depuis Rust, TUN et nftables sont validés. Le NAT 4G/CGNAT n'a pas encore été testé, alors que c'est le risque n°1. |
+| 1 | Mesh minimal Linux | `██████████` 100 % | ✅ | 2 puis 3 nœuds, ping via le tunnel et découverte par rendez-vous, validés en namespaces réseau. |
+| 2 | Bootstrap / admission | `█████░░░░░` 50 % | 🟡 | Invitation en ligne et démon « à la Tailscale » validés en e2e. Keycloak, Cloudflare et le QR code ne sont pas faits. |
+| 3 | Résilience distribuée | `░░░░░░░░░░` 0 % | ⬜ | L'autorité est le seul fondateur. Il n'y a ni Raft ni révocation. |
+| 4 | NAT traversal | `██░░░░░░░░` 20 % | 🟡 | Mécanismes de base en place (≈ STUN via les pairs, hints). Pas de punch coordonné. |
+| 5 | Routage avancé | `██░░░░░░░░` 25 % | 🟡 | Le subnet router Linux est fait. Exit node, DNS et IPv6 restent à faire. |
+| 6 | Clients desktop / mobile | `█████░░░░░` 50 % | 🟡 | Linux est OK. Windows est compilé, en test en VM. Android est en build. macOS n'est pas compilé. |
+| 7 | Durcissement | `█░░░░░░░░░` 10 % | ⬜ | 29 tests et un banc de débit. Pas de fuzzing ni de tests de partition. |
+| — | Livraison (CI/CD) | `███░░░░░░░` 30 % | 🟡 | Les workflows Gitea Actions et Harbor sont écrits. Le dépôt n'est pas encore créé. |
+
+```mermaid
+%%{init: {"theme": "neutral"}}%%
+xychart-beta
+    title "Avancement par phase (%)"
+    x-axis ["P0 Spikes", "P1 Mesh", "P2 Admission", "P3 Résilience", "P4 NAT", "P5 Routage", "P6 Clients", "P7 Durcis.", "CI/CD"]
+    y-axis "%" 0 --> 100
+    bar [45, 100, 50, 0, 20, 25, 50, 10, 30]
+```
+
+---
+
+## 2. Détail par phase
+
+### Phase 0 — Spikes techniques (§40)
+
+| # | Spike | État | Commentaire |
+|:---:|---|:---:|---|
+| 1 | WireGuard piloté depuis Rust | ✅ | Userspace (boringtun), même code sur les 4 OS. Le kernel Linux est reporté (ADR 1). |
+| 2 | TUN / backend userspace | ✅ | `tun-rs` : `mesh0` sous Linux, wintun sous Windows, utun sous macOS, fd VpnService sous Android. |
+| 3 | Hole punching entre deux NAT réels | ⬜ | **Prioritaire.** Validé seulement en LAN simulé. |
+| 4 | 4G/5G ↔ fibre homelab | ⬜ | **Prioritaire.** |
+| 5 | Control plane QUIC | ➖ | Remplacé par des messages UDP signés, multiplexés sur le socket WireGuard. |
+| 6 | OIDC Keycloak | ⬜ | |
+| 7 | JoinTicket signé | ✅ | Invitation `rminv1.` signée par l'autorité, à usages limités, testée en e2e. |
+| 8 | Passage Wi-Fi → 5G | ⬜ | Le roaming d'endpoint existe, mais n'a pas été testé sur un vrai changement de réseau. |
+| 9 | Routage `0.0.0.0/0` via un pair | ⬜ | |
+| 10 | nftables sans collision Docker/K8s | 🟢 | Table dédiée `inet rust_mesh`. Le `DROP` de la chaîne FORWARD de Docker peut encore bloquer le trafic : à tester. |
+
+### Phase 1 — Mesh minimal Linux
+
+| Élément | État | Commentaire |
+|---|:---:|---|
+| Identité device Ed25519 | ✅ | Clé générée localement, fichier en 0600. |
+| Clé WireGuard séparée | ✅ | Liée à l'identité par le certificat de membre. |
+| Membership signé | ✅ | Certificat signé par l'autorité, sans canonicalisation : la signature porte sur les octets CBOR exacts. |
+| WireGuard P2P | ✅ | Ping ~1 ms entre namespaces. |
+| Découverte via un pair rendez-vous | ✅ | C ne connaît que B, apprend A par B, puis se connecte **directement** à A. |
+| `mesh status` | ✅ | Pairs, endpoint, handshake, octets RX/TX. |
+| Routage CIDR | 🟢 | Routes de sous-réseau approuvées dans le certificat. |
+| Légèreté | ✅ | Binaire de 3 Mo, **5,7 Mio de RAM** au repos (objectif < 30-50 Mio). |
+| Débit | ⚠️ | **0,62-0,74 Gbit/s** (1 cœur saturé), contre 2,8 Gbit/s pour WireGuard kernel. Voir le [banc](rust-mesh/docs/benchmark-debit.md) et le TODO P1. |
+
+### Phase 2 — Bootstrap / admission
+
+| Élément | État | Commentaire |
+|---|:---:|---|
+| Admission hors ligne (`request` / `admit` / `join`) | ✅ | Tokens à copier-coller. |
+| Invitation en ligne (`mesh join rminv1…`) | ✅ | Expiration, usages limités (une invitation épuisée est refusée), rate limit. Testé en e2e. |
+| JoinTicket multi-seeds | ✅ | Seeds inclus dans l'invitation, plus `MESH_SEEDS`. |
+| Démon persistant + `mesh up` / `mesh down` | ✅ | Socket IPC (groupe `rust-mesh`), état mémorisé au redémarrage. Testé en e2e. |
+| Keycloak OIDC | ⬜ | |
+| Bootstrap API + Cloudflare Tunnel | ⬜ | Condition du critère « aucun port ouvert ». |
+| QR code | ⬜ | Le partage de l'invitation par lien et intent Android est prévu. |
+| Admission `pending` / quarantaine | ⬜ | |
+| Délégation d'invitation à un membre | ⬜ | Seule l'autorité invite aujourd'hui. |
+
+### Phase 3 — Résilience distribuée
+
+| Élément | État | Commentaire |
+|---|:---:|---|
+| Voters / consensus (Raft) | ⬜ | |
+| Élection de leader | ⬜ | |
+| Snapshots / deltas d'état | ⬜ | |
+| Révocation | ⬜ | Un membre ne peut aujourd'hui être exclu qu'à l'expiration de son certificat. |
+| Gossip de l'état éphémère | 🟢 | Hints d'endpoints dans les Hello (base du gossip). |
+
+### Phase 4 — NAT traversal
+
+| Élément | État | Commentaire |
+|---|:---:|---|
+| Endpoint observé (≈ STUN) | ✅ | `observed_addr` renvoyé par les pairs. |
+| Endpoints LAN annoncés | ✅ | |
+| Hints de rendez-vous | ✅ | |
+| Hole punching coordonné | ⬜ | Aujourd'hui, chaque côté tente périodiquement, ce qui suffit pour un NAT « cone ». |
+| Keepalive adaptatif | ⬜ | Fixe à 25 s. |
+| Diagnostics NAT (`mesh debug nat`) | ⬜ | |
+| Relay optionnel | ⬜ | Hors MVP. |
+
+### Phase 5 — Routage avancé
+
+| Élément | État | Commentaire |
+|---|:---:|---|
+| Subnet router Linux | 🟢 | `ip_forward` et masquerade nftables, restaurés à l'arrêt. |
+| Subnet router Windows / macOS | ⬜ | |
+| Exit node | ⬜ | |
+| Fail-open / fail-closed | ⬜ | |
+| DNS mesh | ⬜ | |
+| IPv6 | ⬜ | Ignoré pour l'instant. |
+
+### Phase 6 — Clients
+
+| Plateforme | Cœur | Service / démon | Interface | Build | Test réel |
+|---|:---:|:---:|:---:|:---:|:---:|
+| **Linux** | ✅ | 🟢 systemd + `install.sh` | ✅ CLI · ⬜ module waybar | ✅ | ✅ namespaces |
+| **Docker (GitOps)** | ✅ | ✅ variables `MESH_*` (e2e) | ✅ CLI | 🟢 Dockerfile | ⬜ |
+| **Windows** | ✅ | 🟢 service `RustMesh` | 🟢 systray | ✅ 3 exe cross-compilés | ✅ VM : ping + TCP via le tunnel ([note](rust-mesh/docs/test-windows.md)) |
+| **Android** | ✅ | 🟢 VpnService | 🟡 UI | 🟡 APK via Docker | ⬜ |
+| **macOS** | ✅ | 🟢 plist launchd | ✅ CLI | ⬜ | ⬜ |
+
+### Phase 7 — Durcissement
+
+| Élément | État | Commentaire |
+|---|:---:|---|
+| Tests unitaires (signatures, falsification, rejeu) | ✅ | 29 tests, clippy propre. |
+| Tests e2e automatisés | ✅ | Scripts en namespaces : 2 nœuds, 3 nœuds, invitation en ligne. |
+| Fuzzing du protocole | ⬜ | |
+| Tests de partition / révocation | ⬜ | |
+| SBOM, builds reproductibles, signature des binaires | ⬜ | |
+| Protection contre le flood de handshakes | ⬜ | Limite connue : un calcul DH a lieu avant la vérification anti-flood. |
+
+---
+
+## 3. TODO obligatoires (engagés, pas « nice to have »)
+
+| ID | Tâche | État | Objectif | Référence |
+|:---:|---|:---:|---|---|
+| **P1.1** | Data plane : traitement par lots `sendmmsg` / `recvmmsg` (+ TUN par lots) | ⬜ | ≥ 1 Gbit/s | [banc de débit](rust-mesh/docs/benchmark-debit.md) |
+| **P1.2** | Data plane : offload TSO/GSO/GRO (tun-rs `offload(true)`, `UDP_SEGMENT`) | ⬜ | ≥ 2,5 Gbit/s (niveau du kernel) | idem |
+| **P1.3** | Data plane : plusieurs cœurs (pipeline TUN → workers crypto → UDP, multi-queue) | ⬜ | ≥ 5 Gbit/s | idem |
+
+Ordre imposé : P1.1 → P1.2 → P1.3. On relance `scripts/bench-throughput.sh` après chaque étape. Les retransmissions doivent tendre vers 0, et les tests e2e doivent rester verts.
+
+Mesure de départ (i7-1265U) : rust-mesh **0,62 Gbit/s**, WireGuard kernel **2,81 Gbit/s**, veth brut 27 Gbit/s.
+
+---
+
+## 4. Critères de succès du MVP (§41)
+
+| # | Critère | État |
+|:---:|---|:---:|
+| 1 | Trois machines Linux forment un mesh | ✅ en namespaces, ⬜ sur de vraies machines |
+| 2 | Aucun port publié sur le homelab | ⬜ |
+| 3 | Un nouveau device distant atteint le bootstrap via Cloudflare | ⬜ |
+| 4 | Il s'authentifie via Keycloak | ⬜ |
+| 5 | Il obtient une identité de membre | ✅ |
+| 6 | Cloudflare sort du chemin une fois WireGuard établi | ➖ |
+| 7 | Un changement de leader n'interrompt pas le trafic P2P | ⬜ |
+| 8 | Un device peut en inviter un deuxième | 🟡 l'autorité seulement |
+| 9 | L'invitation fonctionne via l'inviteur ou un autre seed | ✅ multi-seeds |
+| 10 | Accès à un subnet privé | 🟢 |
+| 11 | Utilisation d'un exit node homelab | ⬜ |
+| 12 | La révocation coupe effectivement le membre | ⬜ |
+| 13 | Une perte de Cloudflare n'interrompt pas le mesh formé | ✅ par construction |
+
+**Score : 4 critères atteints sur 13, 2 en cours.**
+
+---
+
+## 5. Commentaire
+
+**Le socle est solide et léger.** Le data plane, l'identité, les certificats et la découverte via un pair rendez-vous fonctionnent de bout en bout. Le tout tient dans un binaire de 3 Mo qui consomme moins de 6 Mio de RAM. Le choix d'un WireGuard **userspace unique** (boringtun) pour les 4 OS s'écarte légèrement de la note, qui privilégiait le kernel Linux. En contrepartie, un seul code tourne partout et la compilation Windows a marché du premier coup. Le backend kernel reste une optimisation possible si les débits Linux deviennent un sujet.
+
+**Les clients avancent en parallèle :** Windows avec un service et un systray, Android avec une UI et un APK, Docker configurable en GitOps, la CI Gitea qui pousse vers Harbor. On aura bientôt un produit utilisable au quotidien sur le LAN et entre machines joignables.
+
+**L'essentiel de la valeur de la note reste devant nous.** Trois points doivent guider la suite :
+
+1. **Le risque n°1 n'est pas encore levé.** La note le dit explicitement (§50) : le point à valider en premier est le P2P à travers de vrais NAT 4G/5G/CGNAT. Tous nos tests se sont faits sur un réseau simulé sans NAT. **Prochaine étape recommandée : téléphone en 4G vers le homelab, sans port ouvert.**
+2. **Le critère « aucun port entrant » n'est pas atteint.** Il faut aujourd'hui un pair joignable en UDP. Il dépend du bootstrap Cloudflare (phase 2) et du hole punching coordonné (phase 4).
+3. **Sécurité opérationnelle.** Sans révocation (phase 3), un appareil perdu reste membre jusqu'à l'expiration de son certificat. Tant que la révocation n'existe pas, il faut **émettre des certificats à durée limitée** (`--ttl-days`).
+
+**Ordre proposé pour les prochaines sessions :**
+
+| Ordre | Chantier | Pourquoi |
+|:---:|---|---|
+| 1 | Intégration et tests (démon, Windows v2 en VM, APK) + premier push Gitea | Consolider ce qui est en cours |
+| 1 bis | **P1.1 → P1.3 optimisation du débit** (TODO obligatoire) | Passer de 0,6 à ≥ 2,5 Gbit/s |
+| 2 | Test réel 4G ↔ homelab + diagnostics NAT | Lever le risque n°1 |
+| 3 | Bootstrap Cloudflare + Keycloak | Critères MVP 2, 3 et 4 |
+| 4 | Révocation, puis voters/Raft | Critères 7 et 12, sécurité |
+| 5 | Exit node + DNS mesh + module waybar | Usage quotidien |

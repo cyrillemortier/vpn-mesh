@@ -1,0 +1,38 @@
+# CI : tests + clippy à chaque push / PR (runner Gitea act_runner).
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    container: rust:1.100-bookworm
+    defaults:
+      run:
+        working-directory: rust-mesh
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            /usr/local/cargo/registry
+            rust-mesh/target
+          key: cargo-${{ hashFiles('rust-mesh/Cargo.lock') }}
+      - run: rustup component add clippy
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+  windows-build:
+    runs-on: ubuntu-latest
+    container: rust:1.100-bookworm
+    defaults:
+      run:
+        working-directory: rust-mesh
+    steps:
+      - uses: actions/checkout@v4
+      - run: apt-get update && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
+      - run: rustup target add x86_64-pc-windows-gnu
+      - run: cargo build --release --target x86_64-pc-windows-gnu -p mesh-agent -p mesh-winsvc -p mesh-tray

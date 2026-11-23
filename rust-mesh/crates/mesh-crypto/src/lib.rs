@@ -9,7 +9,7 @@
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use mesh_core::{
-    JoinRequest, JoinRequestBody, Key32, MemberCert, MeshId, Sig64, SignedCert, ByteBuf,
+    Invite, InviteBody, JoinRequest, JoinRequestBody, Key32, MeshParams, MemberCert, MeshId, Sig64, SignedCert, ByteBuf,
     from_cbor, random_bytes, sig_context, to_cbor,
 };
 
@@ -181,6 +181,38 @@ pub fn verify_join_request(req: &JoinRequest) -> Result<JoinRequestBody> {
     Ok(body)
 }
 
+// ---------------------------------------------------------------------------
+// Invitations
+// ---------------------------------------------------------------------------
+
+pub fn sign_invite(authority: &DeviceIdentity, body: &InviteBody) -> Result<Invite> {
+    let bytes = to_cbor(body)?;
+    let signature = authority.sign(sig_context::INVITE, &bytes);
+    Ok(Invite { body: ByteBuf(bytes), signature })
+}
+
+/// Vérifie une invitation auto-portante : signature par `mesh.authority_key`
+/// (déclarée dans le corps) et expiration. L'appelant doit encore comparer
+/// la clé d'autorité à celle qu'il attend (`verify_invite_for`).
+pub fn verify_invite(invite: &Invite, now_secs: u64) -> Result<InviteBody> {
+    let body: InviteBody = from_cbor(&invite.body.0)?;
+    verify(&body.mesh.authority_key, sig_context::INVITE, &invite.body.0, &invite.signature)?;
+    if now_secs >= body.expires_at {
+        return Err(CryptoError::Expired);
+    }
+    Ok(body)
+}
+
+/// Vérifie l'invitation ET qu'elle appartient au mesh `mesh` connu de l'appelant
+/// (même mesh_id et même clé d'autorité).
+pub fn verify_invite_for(invite: &Invite, mesh: &MeshParams, now_secs: u64) -> Result<InviteBody> {
+    let body = verify_invite(invite, now_secs)?;
+    if body.mesh.mesh_id != mesh.mesh_id || body.mesh.authority_key != mesh.authority_key {
+        return Err(CryptoError::WrongMesh);
+    }
+    Ok(body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,5 +283,55 @@ mod tests {
         assert_eq!(id.public(), again.public());
         let wg = WgKeys::generate().unwrap();
         assert_eq!(WgKeys::from_bytes(wg.secret_bytes()).public(), wg.public());
+    }
+
+    fn invite_body(auth: &DeviceIdentity, expires_at: u64) -> InviteBody {
+        InviteBody {
+            version: 1,
+            mesh: MeshParams {
+                version: 1,
+                mesh_id: MeshId([9; 16]),
+                name: "m".into(),
+                epoch: 0,
+                address_space: "10.73.0.0/16".parse().unwrap(),
+                authority_key: auth.public(),
+                created_at: 0,
+            },
+            invite_id: mesh_core::InviteId([5; 16]),
+            issuer: NodeId([1; 16]),
+            seeds: vec!["1.2.3.4:51820".into()],
+            roles: vec![],
+            routes: vec![],
+            max_uses: 1,
+            created_at: 0,
+            expires_at,
+        }
+    }
+
+    #[test]
+    fn invite_sign_verify_and_failures() {
+        let auth = DeviceIdentity::generate().unwrap();
+        let body = invite_body(&auth, 100);
+        let inv = sign_invite(&auth, &body).unwrap();
+        assert_eq!(verify_invite(&inv, 50).unwrap(), body);
+        assert!(matches!(verify_invite(&inv, 100), Err(CryptoError::Expired)));
+        // corps altéré
+        let mut bad = inv.clone();
+        let n = bad.body.0.len() - 1;
+        bad.body.0[n] ^= 1;
+        assert!(verify_invite(&bad, 50).is_err());
+        // signée par une autre clé que celle déclarée
+        let other = DeviceIdentity::generate().unwrap();
+        let forged = sign_invite(&other, &body).unwrap();
+        assert!(verify_invite(&forged, 50).is_err());
+        // mauvais mesh
+        let mut mesh = body.mesh.clone();
+        mesh.mesh_id = MeshId([8; 16]);
+        assert!(matches!(verify_invite_for(&inv, &mesh, 50), Err(CryptoError::WrongMesh)));
+        assert!(verify_invite_for(&inv, &body.mesh, 50).is_ok());
+        // un certificat/une demande ne peut pas être rejoué comme invitation
+        let sig = auth.sign(sig_context::MEMBER_CERT, &inv.body.0);
+        let replay = Invite { body: inv.body.clone(), signature: sig };
+        assert!(verify_invite(&replay, 50).is_err());
     }
 }

@@ -36,6 +36,8 @@ pub mod sig_context {
     pub const MEMBER_CERT: &[u8] = b"rust-mesh/member-cert/v1\0";
     pub const JOIN_REQUEST: &[u8] = b"rust-mesh/join-request/v1\0";
     pub const CONTROL: &[u8] = b"rust-mesh/control/v1\0";
+    pub const INVITE: &[u8] = b"rust-mesh/invite/v1\0";
+    pub const JOIN_ONLINE: &[u8] = b"rust-mesh/join-online/v1\0";
 }
 
 // ---------------------------------------------------------------------------
@@ -275,6 +277,7 @@ macro_rules! id16 {
 
 id16!(NodeId);
 id16!(MeshId);
+id16!(InviteId);
 
 // ---------------------------------------------------------------------------
 // Paramètres du mesh (Genesis)
@@ -374,6 +377,40 @@ pub struct AdmissionBundle {
     /// Points de contact initiaux "hôte:port" (LAN, DNS, IP publique…).
     pub seeds: Vec<String>,
 }
+
+// ---------------------------------------------------------------------------
+// Invitation en ligne
+// ---------------------------------------------------------------------------
+
+/// Contenu d'une invitation, signé par l'autorité (contexte INVITE).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InviteBody {
+    pub version: u8,
+    pub mesh: MeshParams,
+    pub invite_id: InviteId,
+    pub issuer: NodeId,
+    pub seeds: Vec<String>,
+    pub roles: Vec<String>,
+    pub routes: Vec<Ipv4Net>,
+    pub max_uses: u32,
+    pub created_at: u64,
+    pub expires_at: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Invite {
+    pub body: ByteBuf,
+    pub signature: Sig64,
+}
+
+impl Invite {
+    /// Décode le corps SANS vérifier la signature.
+    pub fn decode_unverified(&self) -> Result<InviteBody> {
+        from_cbor(&self.body.0)
+    }
+}
+
+pub const INVITE_PREFIX: &str = "rminv1.";
 
 // ---------------------------------------------------------------------------
 // Tokens texte (copier/coller, QR code, lien…)

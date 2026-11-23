@@ -3,30 +3,37 @@
 Le binaire s'appelle `mesh` (`cargo build --release -p mesh-agent`). Le démon
 (`mesh up`) exige les droits root / administrateur.
 
-Parcours d'enrôlement (commun à tous les OS) :
+Le binaire `mesh` joue deux rôles : le **démon** (`mesh daemon`, root, géré par
+systemd / service Windows / container) et le **client** (`mesh up|down|status|join|invite|leave`,
+via IPC : socket Unix `/run/rust-mesh/meshd.sock` ou pipe `\\.\pipe\rust-mesh`, surchargeable par `MESH_SOCKET`).
 
-1. Sur le premier nœud : `sudo mesh init --mesh-name MON_MESH`
-2. Sur chaque nouveau nœud : `mesh request --name MON_NOEUD` (affiche un token `rmjoin1.`)
-3. Sur l'autorité : `sudo mesh admit <rmjoin1...>` (affiche un token `rmadmit1.`)
-4. Sur le nouveau nœud : `mesh join <rmadmit1...>`
-5. Démarrer le démon, puis `mesh status`.
+Parcours « Tailscale-like » :
 
-Le répertoire d'état par défaut dépend de l'OS (surcharge : `--state-dir` ou
-variable `RUST_MESH_DIR`).
+1. Premier nœud (autorité) : démon lancé avec `MESH_INIT_MESH_NAME=MON_MESH` (voir `/etc/default/rust-mesh`),
+   puis `mesh invite --ttl 1h --uses 1` affiche une invitation `rminv1.…`.
+2. Chaque nouveau nœud : `mesh join <rminv1…>` (en ligne : contacte les seeds de l'invitation), puis `mesh status`.
+3. `mesh down` / `mesh up` ; `mesh leave` oublie le mesh (les clés sont conservées).
+
+Le parcours hors-ligne reste disponible : `mesh init`, `mesh request`, `mesh admit`, `mesh apply`.
+
+Variables d'environnement du démon : `MESH_STATE_DIR`, `MESH_SOCKET`, `MESH_INVITE`, `MESH_NODE_NAME`,
+`MESH_LISTEN_PORT`, `MESH_SEEDS` (virgules), `MESH_AUTO_UP`, `MESH_INIT_MESH_NAME`, `MESH_INIT_CIDR`, `RUST_LOG`.
+Voir aussi `docker/README.md`.
 
 ## Linux (systemd)
 
 ```sh
-sudo install -m 0755 target/release/mesh /usr/local/bin/mesh
-sudo install -m 0644 packaging/linux/rust-mesh.service /etc/systemd/system/
-sudo systemctl daemon-reload
-# configurer d'abord le nœud (init ou request/join), avec RUST_MESH_DIR=/var/lib/rust-mesh
-sudo systemctl enable --now rust-mesh
+cargo build --release -p mesh-agent
+sudo packaging/linux/install.sh        # copie /usr/local/bin/mesh, crée le groupe rust-mesh,
+                                       # y ajoute $SUDO_USER, installe et active l'unité
+mesh join <rminv1...>                  # (après reconnexion pour le groupe)
 journalctl -u rust-mesh -f
+sudo packaging/linux/install.sh --uninstall
 ```
 
-État : `/var/lib/rust-mesh`. Le rôle subnet router nécessite `nft` et l'accès
-en écriture à `/proc/sys` (déjà autorisé par l'unité).
+État : `/var/lib/rust-mesh`. Socket : `/run/rust-mesh/meshd.sock` (0660, groupe `rust-mesh`).
+Options persistantes (ex. `MESH_INIT_MESH_NAME`) : `/etc/default/rust-mesh`. Le rôle
+subnet router nécessite `nft` et l'accès en écriture à `/proc/sys` (déjà autorisé par l'unité).
 
 ## macOS (launchd)
 

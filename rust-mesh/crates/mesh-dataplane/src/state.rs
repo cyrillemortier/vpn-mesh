@@ -59,6 +59,8 @@ pub struct State {
     last_ts: u64,
     sink: Arc<dyn RouteSink>,
     sink_routes: Option<Vec<Ipv4Net>>,
+    admission: Option<Arc<dyn crate::Admission>>,
+    join_limits: HashMap<std::net::IpAddr, (Instant, u32)>,
 }
 
 fn is_cookie_reply(d: &[u8]) -> bool {
@@ -101,6 +103,8 @@ impl State {
             last_ts: 0,
             sink,
             sink_routes: None,
+            admission: cfg.admission,
+            join_limits: HashMap::new(),
         })
     }
 
@@ -232,7 +236,59 @@ impl State {
 
     // -------------------------------------------------------------- contrôle
 
+    /// Limite : 5 demandes par fenêtre de 10 s et par IP source.
+    fn join_allowed(&mut self, ip: std::net::IpAddr) -> bool {
+        let now = Instant::now();
+        if self.join_limits.len() > 1024 {
+            self.join_limits.retain(|_, (t, _)| now.duration_since(*t).as_secs() < 10);
+        }
+        let e = self.join_limits.entry(ip).or_insert((now, 0));
+        if now.duration_since(e.0).as_secs() >= 10 {
+            *e = (now, 0);
+        }
+        e.1 += 1;
+        e.1 <= 5
+    }
+
+    fn on_join_request<I: PacketIo>(&mut self, src: SocketAddr, data: &[u8], io: &mut I) {
+        let Some(adm) = self.admission.clone() else { return };
+        if !self.join_allowed(src.ip()) {
+            debug!(%src, "JoinRequest : limite de débit");
+            return;
+        }
+        let now = mesh_core::now_millis();
+        let (body, join) = match mesh_proto::open_join_request(data, now) {
+            Ok(v) => v,
+            Err(e) => {
+                debug!(%src, error = %e, "JoinRequest rejeté");
+                return;
+            }
+        };
+        let result = match adm.admit_online(&body, &join) {
+            Ok(bundle) => {
+                info!(node = %body.node_id.short(), name = %body.name, "adhésion en ligne acceptée");
+                mesh_proto::JoinResult { bundle: Some(bundle), error: None }
+            }
+            Err(e) => {
+                info!(node = %body.node_id.short(), error = %e, "adhésion en ligne refusée");
+                mesh_proto::JoinResult { bundle: None, error: Some(e) }
+            }
+        };
+        match mesh_proto::encode_join_response(&self.identity, self.node_id, now, &result) {
+            Ok(pkt) => io.udp(src, &pkt),
+            Err(e) => debug!(error = %e, "JoinResponse"),
+        }
+    }
+
     fn on_control<I: PacketIo>(&mut self, src: SocketAddr, data: &[u8], out: &mut [u8], io: &mut I) {
+        match mesh_proto::peek_kind(data) {
+            Some(mesh_proto::Kind::Hello) => {}
+            Some(mesh_proto::Kind::JoinRequest) => {
+                self.on_join_request(src, data, io);
+                return;
+            }
+            _ => return,
+        }
         let v = match mesh_proto::open(data, &self.mesh, mesh_core::now_millis()) {
             Ok(v) => v,
             Err(e) => {
@@ -635,6 +691,7 @@ mod tests {
                 seeds: vec![],
                 persistent_keepalive: 25,
                 status_file: None,
+                admission: None,
             };
             let st = State::new(cfg, Arc::new(NoRoutes), port, vec![addr]).unwrap();
             Node { st, io: TestIo::default(), addr }

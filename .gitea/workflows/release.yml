@@ -1,0 +1,113 @@
+# Release sur tag vX.Y.Z :
+#  - binaires Linux / Windows / APK Android attachés à une release Gitea ;
+#  - image Docker poussée sur Harbor.
+#
+# Variables du dépôt (Settings > Actions > Variables) :
+#   HARBOR_REGISTRY   ex. harbor.nuc.mortier.live
+#   HARBOR_PROJECT    ex. homelab
+# Secrets :
+#   HARBOR_USERNAME / HARBOR_PASSWORD   (compte robot Harbor, droit push)
+#   RELEASE_TOKEN                       (token Gitea, scope write:repository)
+name: release
+on:
+  push:
+    tags: ['v*']
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  WINTUN_VERSION: 0.14.1
+  WINTUN_SHA256: 07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    container: rust:1.100-bookworm
+    steps:
+      - uses: actions/checkout@v4
+      - run: cd rust-mesh && cargo build --release -p mesh-agent
+      - run: |
+          mkdir -p out
+          tar -C rust-mesh -czf out/rust-mesh-${GITHUB_REF_NAME}-linux-x86_64.tar.gz \
+            --transform 's,^target/release/,,' target/release/mesh packaging/linux
+      - uses: actions/upload-artifact@v3
+        with: { name: linux, path: out/ }
+
+  windows:
+    runs-on: ubuntu-latest
+    container: rust:1.100-bookworm
+    steps:
+      - uses: actions/checkout@v4
+      - run: apt-get update && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 zip unzip curl
+      - run: rustup target add x86_64-pc-windows-gnu
+      - run: cd rust-mesh && cargo build --release --target x86_64-pc-windows-gnu -p mesh-agent -p mesh-winsvc -p mesh-tray
+      - name: Paquet Windows (exe + wintun + scripts)
+        run: |
+          set -e
+          curl -sSfLo wintun.zip https://www.wintun.net/builds/wintun-${WINTUN_VERSION}.zip
+          echo "${WINTUN_SHA256}  wintun.zip" | sha256sum -c
+          unzip -q wintun.zip
+          P=rust-mesh-${GITHUB_REF_NAME}-windows-x86_64
+          mkdir -p $P out
+          cp rust-mesh/target/x86_64-pc-windows-gnu/release/{mesh.exe,mesh-service.exe,mesh-tray.exe} $P/
+          cp wintun/bin/amd64/wintun.dll $P/
+          cp rust-mesh/packaging/windows/* $P/
+          zip -qr out/$P.zip $P
+      - uses: actions/upload-artifact@v3
+        with: { name: windows, path: out/ }
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build APK (image docker/android-build.Dockerfile)
+        run: |
+          set -e
+          cd rust-mesh
+          bash scripts/build-android.sh
+          mkdir -p ../out
+          cp dist/android/rust-mesh-debug.apk ../out/rust-mesh-${GITHUB_REF_NAME}-android.apk
+      - uses: actions/upload-artifact@v3
+        with: { name: android, path: out/ }
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build & push vers Harbor
+        env:
+          REG: ${{ vars.HARBOR_REGISTRY }}
+          PROJ: ${{ vars.HARBOR_PROJECT }}
+          HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
+          HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
+        run: |
+          set -e
+          IMG="$REG/$PROJ/rust-mesh"
+          V="${GITHUB_REF_NAME#v}"
+          echo "$HARBOR_PASSWORD" | docker login "$REG" -u "$HARBOR_USERNAME" --password-stdin
+          docker build -f rust-mesh/docker/Dockerfile -t "$IMG:$V" -t "$IMG:latest" rust-mesh
+          docker push "$IMG:$V"
+          docker push "$IMG:latest"
+
+  publish:
+    needs: [linux, windows, android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v3
+        with: { path: artifacts }
+      - name: Release Gitea + assets
+        env:
+          TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
+        run: |
+          set -e
+          id=$(curl -sSf -X POST -H "Authorization: token $TOKEN" -H 'Content-Type: application/json' \
+               -d "{\"tag_name\":\"${GITHUB_REF_NAME}\",\"name\":\"rust-mesh ${GITHUB_REF_NAME}\"}" \
+               "$API/releases" | sed -n 's/^{"id":\([0-9]*\).*/\1/p')
+          for f in artifacts/*/*; do
+            curl -sSf -X POST -H "Authorization: token $TOKEN" \
+                 -F "attachment=@$f" "$API/releases/$id/assets?name=$(basename "$f")" >/dev/null
+            echo "publié : $(basename "$f")"
+          done

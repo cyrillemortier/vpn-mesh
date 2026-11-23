@@ -52,6 +52,14 @@ Référence : `../mesh-rust-note-cadrage.md`. Contrats d'API : `docs/CONTRACTS.m
 - gcc est installé. La cross-compilation demande les toolchains des cibles, car `ring`, dépendance de boringtun, compile du C :
   `mingw64-gcc` pour Windows, le NDK Android avec `cargo-ndk`, et un Mac ou osxcross pour macOS.
 
+## TODO obligatoires — performance du data plane (voir docs/benchmark-debit.md)
+
+1. **P1.1** Batching `sendmmsg`/`recvmmsg` + lecture TUN par lots : objectif ≥ 1 Gbit/s.
+2. **P1.2** Offload TSO/GSO/GRO (tun-rs `offload(true)`, `UDP_SEGMENT`) : objectif ≥ 2,5 Gbit/s.
+3. **P1.3** Plusieurs cœurs (pipeline TUN → workers crypto → UDP) : objectif ≥ 5 Gbit/s.
+
+Point de départ : 0,62 Gbit/s, 1 cœur saturé (WireGuard kernel : 2,81 Gbit/s). Banc : `unshare -rn bash scripts/bench-throughput.sh`.
+
 ## Prochaines étapes
 
 1. Cross-check Windows (`rustup target add x86_64-pc-windows-gnu` + `sudo dnf install mingw64-gcc`) et Android (NDK).

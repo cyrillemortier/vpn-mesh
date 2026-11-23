@@ -1,0 +1,385 @@
+//! Démon rust-mesh : possède le cycle de vie du moteur, sert l'IPC, persiste l'état désiré.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail};
+use ipnet::Ipv4Net;
+use mesh_dataplane::{Engine, Status};
+use mesh_ipc::{DaemonStatus, Request, Response};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex, watch};
+use tracing::{error, info, warn};
+
+const DAEMON_FILE: &str = "daemon.toml";
+const DEFAULT_PORT: u16 = 51820;
+
+pub struct DaemonOptions {
+    pub state_dir: PathBuf,
+    pub endpoint: String,
+    pub env: EnvConfig,
+}
+
+/// Configuration par variables d'environnement (containers / GitOps).
+#[derive(Clone, Debug, Default)]
+pub struct EnvConfig {
+    pub invite: Option<String>,
+    pub node_name: Option<String>,
+    pub listen_port: Option<u16>,
+    pub extra_seeds: Vec<String>,
+    pub auto_up: Option<bool>,
+    pub init_mesh_name: Option<String>,
+    pub init_cidr: Option<Ipv4Net>,
+}
+
+fn env_str(k: &str) -> Option<String> {
+    std::env::var(k).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+impl EnvConfig {
+    pub fn from_env() -> Self {
+        Self {
+            invite: env_str("MESH_INVITE"),
+            node_name: env_str("MESH_NODE_NAME"),
+            listen_port: env_str("MESH_LISTEN_PORT").and_then(|s| s.parse().ok()),
+            extra_seeds: env_str("MESH_SEEDS")
+                .map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
+                .unwrap_or_default(),
+            auto_up: env_str("MESH_AUTO_UP").map(|s| matches!(s.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")),
+            init_mesh_name: env_str("MESH_INIT_MESH_NAME"),
+            init_cidr: env_str("MESH_INIT_CIDR").and_then(|s| s.parse().ok()),
+        }
+    }
+}
+
+pub fn hostname() -> String {
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok().map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "node".to_string())
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct DaemonFile {
+    #[serde(default)]
+    want_up: bool,
+}
+
+enum St {
+    Stopped,
+    Running,
+    Error(String),
+}
+
+struct RunningEngine {
+    stop: watch::Sender<bool>,
+    done: tokio::task::JoinHandle<()>,
+    status: watch::Receiver<Status>,
+}
+
+struct Inner {
+    st: St,
+    engine: Option<RunningEngine>,
+    generation: u64,
+}
+
+struct Daemon {
+    dir: PathBuf,
+    env: EnvConfig,
+    inner: Mutex<Inner>,
+    /// Sérialise les commandes de changement d'état.
+    cmd: Mutex<()>,
+}
+
+fn has_mesh(dir: &Path) -> bool {
+    dir.join("mesh.toml").exists() && dir.join("cert.toml").exists()
+}
+
+fn read_want_up(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join(DAEMON_FILE))
+        .ok()
+        .and_then(|s| toml::from_str::<DaemonFile>(&s).ok())
+        .map(|d| d.want_up)
+        .unwrap_or(false)
+}
+
+fn write_want_up(dir: &Path, want_up: bool) {
+    let r = toml::to_string(&DaemonFile { want_up })
+        .map_err(anyhow::Error::from)
+        .and_then(|s| std::fs::write(dir.join(DAEMON_FILE), s).map_err(Into::into));
+    if let Err(e) = r {
+        warn!(error = %e, "écriture de daemon.toml");
+    }
+}
+
+impl Daemon {
+    async fn is_running(&self) -> bool {
+        matches!(self.inner.lock().await.st, St::Running)
+    }
+
+    async fn status(&self) -> DaemonStatus {
+        let inner = self.inner.lock().await;
+        let is_authority = mesh_node::load(&self.dir)
+            .map(|n| n.mesh.authority_key == n.identity.public())
+            .unwrap_or(false);
+        let (state, err) = if !has_mesh(&self.dir) {
+            ("needs-join", None)
+        } else {
+            match &inner.st {
+                St::Stopped => ("stopped", None),
+                St::Running => ("running", None),
+                St::Error(e) => ("error", Some(e.clone())),
+            }
+        };
+        let mesh = match (&inner.st, &inner.engine) {
+            (St::Running, Some(e)) => Some(e.status.borrow().clone()),
+            _ => None,
+        };
+        DaemonStatus { state: state.into(), error: err, is_authority, mesh }
+    }
+
+    /// Prépare TUN/UDP/routes puis lance le moteur. L'appelant tient `cmd`.
+    async fn start(self: &Arc<Self>) -> Result<()> {
+        if self.is_running().await {
+            return Ok(());
+        }
+        let res = self.start_inner().await;
+        if let Err(e) = &res {
+            self.inner.lock().await.st = St::Error(format!("{e:#}"));
+        }
+        res
+    }
+
+    async fn start_inner(self: &Arc<Self>) -> Result<()> {
+        if !has_mesh(&self.dir) {
+            bail!("aucun mesh : rejoignez-en un avec `mesh join <invitation>`");
+        }
+        if !mesh_platform::is_privileged() {
+            bail!("le démon nécessite les droits root/administrateur (création de l'interface TUN)");
+        }
+        mesh_node::add_seeds(&self.dir, &self.env.extra_seeds)?;
+        let node = mesh_node::load(&self.dir)?;
+        let cert = node.cert_body.clone();
+        let name = node.config.interface.clone().or_else(mesh_platform::default_interface_name);
+        let tun = mesh_platform::create_tun(&mesh_platform::TunParams {
+            name,
+            address: cert.mesh_ip,
+            prefix_len: node.mesh.address_space.prefix_len(),
+            mtu: node.config.mtu,
+        })
+        .context("création de l'interface TUN")?;
+        let ifname = tun.name().context("nom de l'interface")?;
+        let if_index = tun.if_index().unwrap_or(0);
+        info!("interface {ifname}, IP {}", cert.mesh_ip);
+        let std_udp = mesh_platform::bind_udp(node.config.listen_port)
+            .with_context(|| format!("ouverture du port UDP {}", node.config.listen_port))?;
+        let udp = tokio::net::UdpSocket::from_std(std_udp)?;
+        let routes = Arc::new(mesh_platform::SystemRoutes::new(ifname.clone(), if_index));
+        let fwd = if cert.routes.is_empty() {
+            None
+        } else {
+            Some(mesh_platform::enable_subnet_router(&ifname, node.mesh.address_space, &cert.routes)?)
+        };
+        let cfg = node.engine_config(Some(mesh_node::status_file(&self.dir)));
+        let (status_tx, status_rx) = watch::channel(Status::default());
+        let (stop_tx, stop_rx) = watch::channel(false);
+
+        let mut inner = self.inner.lock().await;
+        inner.generation += 1;
+        let generation = inner.generation;
+        let me = self.clone();
+        let done = tokio::spawn(async move {
+            let res = Engine::run(cfg, tun, udp, routes.clone(), status_tx, stop_rx).await;
+            drop(routes);
+            drop(fwd);
+            let mut inner = me.inner.lock().await;
+            if inner.generation == generation {
+                match res {
+                    Ok(()) => {
+                        if matches!(inner.st, St::Running) {
+                            inner.st = St::Stopped;
+                        }
+                    }
+                    Err(e) => {
+                        error!(error = %e, "le moteur s'est arrêté");
+                        inner.st = St::Error(format!("{e:#}"));
+                    }
+                }
+            }
+        });
+        inner.engine = Some(RunningEngine { stop: stop_tx, done, status: status_rx });
+        inner.st = St::Running;
+        Ok(())
+    }
+
+    async fn stop(&self) {
+        let eng = {
+            let mut inner = self.inner.lock().await;
+            let e = inner.engine.take();
+            if e.is_some() || matches!(inner.st, St::Error(_)) {
+                inner.st = St::Stopped;
+            }
+            e
+        };
+        if let Some(e) = eng {
+            let _ = e.stop.send(true);
+            if tokio::time::timeout(std::time::Duration::from_secs(10), e.done).await.is_err() {
+                warn!("arrêt du moteur trop long");
+            }
+        }
+    }
+
+    async fn join(self: &Arc<Self>, invite: &str, name: Option<String>) -> Result<()> {
+        if self.is_running().await {
+            bail!("le nœud est actif : `mesh down` puis `mesh leave` avant de rejoindre un autre mesh");
+        }
+        let name = name.or_else(|| self.env.node_name.clone()).unwrap_or_else(hostname);
+        let port = self.env.listen_port.unwrap_or(DEFAULT_PORT);
+        let cert = mesh_node::join_with_invite_ex(&self.dir, invite, &name, port, &self.env.extra_seeds).await?;
+        info!("mesh rejoint : {} -> {}", cert.name, cert.mesh_ip);
+        Ok(())
+    }
+
+    async fn leave(&self) -> Result<()> {
+        self.stop().await;
+        write_want_up(&self.dir, false);
+        for f in ["mesh.toml", "cert.toml", "status.json"] {
+            match std::fs::remove_file(self.dir.join(f)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => bail!("suppression de {f} : {e}"),
+            }
+        }
+        self.inner.lock().await.st = St::Stopped;
+        Ok(())
+    }
+
+    async fn handle(self: Arc<Self>, req: Request) -> Response {
+        let _g = self.cmd.lock().await;
+        let r: Result<Response> = async {
+            match req {
+                Request::Status => Ok(Response { ok: true, status: Some(self.status().await), ..Default::default() }),
+                Request::Up => {
+                    self.start().await?;
+                    write_want_up(&self.dir, true);
+                    Ok(Response::ok())
+                }
+                Request::Down => {
+                    self.stop().await;
+                    write_want_up(&self.dir, false);
+                    Ok(Response::ok())
+                }
+                Request::Join { invite, name } => {
+                    if has_mesh(&self.dir) {
+                        bail!("ce nœud appartient déjà à un mesh : `mesh leave` d'abord");
+                    }
+                    self.join(&invite, name).await?;
+                    write_want_up(&self.dir, true);
+                    self.start().await?;
+                    Ok(Response { ok: true, status: Some(self.status().await), ..Default::default() })
+                }
+                Request::Leave => {
+                    self.leave().await?;
+                    Ok(Response::ok())
+                }
+                Request::InviteCreate { ttl_secs, max_uses, routes, roles } => {
+                    let token = mesh_node::create_invite(
+                        &self.dir,
+                        &mesh_node::InviteOptions { ttl_secs, max_uses, roles, routes, seeds: vec![] },
+                    )?;
+                    Ok(Response { ok: true, token: Some(token), ..Default::default() })
+                }
+            }
+        }
+        .await;
+        r.unwrap_or_else(|e| Response::err(format!("{e:#}")))
+    }
+}
+
+/// Exécute le démon jusqu'à ce que `shutdown` passe à `true`.
+pub async fn run(opts: DaemonOptions, mut shutdown: watch::Receiver<bool>) -> Result<()> {
+    let dir = opts.state_dir;
+    let env = opts.env;
+    std::fs::create_dir_all(&dir).with_context(|| format!("création de {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let d = Arc::new(Daemon {
+        dir: dir.clone(),
+        env: env.clone(),
+        inner: Mutex::new(Inner { st: St::Stopped, engine: None, generation: 0 }),
+        cmd: Mutex::new(()),
+    });
+
+    // IPC d'abord : les clients peuvent interroger l'état pendant l'amorçage.
+    let (ipc_stop_tx, ipc_stop_rx) = watch::channel(false);
+    let dd = d.clone();
+    let endpoint = opts.endpoint.clone();
+    let mut ipc = tokio::spawn(async move {
+        mesh_ipc::serve(
+            &endpoint,
+            move |req| {
+                let d = dd.clone();
+                Box::pin(d.handle(req))
+            },
+            ipc_stop_rx,
+        )
+        .await
+    });
+
+    // Amorçage (init / join en ligne), puis restauration de l'état désiré.
+    let mut want_up = read_want_up(&dir) || env.auto_up == Some(true);
+    {
+        let _g = d.cmd.lock().await;
+        if !has_mesh(&dir) {
+            let name = env.node_name.clone().unwrap_or_else(hostname);
+            let port = env.listen_port.unwrap_or(DEFAULT_PORT);
+            if let Some(mesh_name) = &env.init_mesh_name {
+                let cidr = env.init_cidr.unwrap_or_else(|| "10.73.0.0/16".parse().expect("cidr"));
+                match mesh_node::init_mesh(
+                    &dir,
+                    &mesh_node::InitOptions { mesh_name: mesh_name.clone(), cidr, node_name: name, listen_port: port, routes: vec![] },
+                ) {
+                    Ok(c) => {
+                        info!("mesh « {mesh_name} » créé, IP {}", c.mesh_ip);
+                        want_up = env.auto_up != Some(false);
+                    }
+                    Err(e) => d.inner.lock().await.st = St::Error(format!("init : {e:#}")),
+                }
+            } else if let Some(inv) = &env.invite {
+                match d.join(inv, None).await {
+                    Ok(()) => want_up = env.auto_up != Some(false),
+                    Err(e) => {
+                        error!(error = %e, "adhésion par invitation");
+                        d.inner.lock().await.st = St::Error(format!("join : {e:#}"));
+                    }
+                }
+            }
+        }
+        if want_up && has_mesh(&dir) {
+            write_want_up(&dir, true);
+            if let Err(e) = d.start().await {
+                error!(error = %e, "démarrage du mesh");
+            }
+        }
+    }
+
+    let res = tokio::select! {
+        r = &mut ipc => match r {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(e),
+            Err(e) => Err(anyhow::anyhow!("tâche IPC : {e}")),
+        },
+        _ = async { while !*shutdown.borrow() { if shutdown.changed().await.is_err() { break; } } } => Ok(()),
+    };
+    info!("arrêt du démon");
+    let _ = ipc_stop_tx.send(true);
+    d.stop().await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ipc).await;
+    res
+}

@@ -5,10 +5,17 @@ After=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/mesh up
+ExecStart=/usr/local/bin/mesh daemon
 Restart=on-failure
 RestartSec=3
-Environment=RUST_MESH_DIR=/var/lib/rust-mesh
+Environment=MESH_STATE_DIR=/var/lib/rust-mesh
+Environment=MESH_SOCKET=/run/rust-mesh/meshd.sock
+# Variables optionnelles (MESH_INVITE, MESH_NODE_NAME, MESH_SEEDS, ...)
+EnvironmentFile=-/etc/default/rust-mesh
+# Le groupe rust-mesh donne accès au socket IPC (0660) : `usermod -aG rust-mesh $USER`
+Group=rust-mesh
+RuntimeDirectory=rust-mesh
+RuntimeDirectoryMode=0750
 StateDirectory=rust-mesh
 StateDirectoryMode=0700
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW

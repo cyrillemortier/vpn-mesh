@@ -1,0 +1,19 @@
+[package]
+name = "mesh-daemon"
+description = "Démon rust-mesh : cycle de vie du moteur, IPC, invitations, configuration par environnement."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mesh-core.workspace = true
+mesh-node.workspace = true
+mesh-dataplane.workspace = true
+mesh-platform.workspace = true
+mesh-ipc.workspace = true
+anyhow.workspace = true
+ipnet.workspace = true
+serde.workspace = true
+toml.workspace = true
+tokio.workspace = true
+tracing.workspace = true

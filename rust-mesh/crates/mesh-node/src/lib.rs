@@ -9,8 +9,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result, anyhow, bail};
 use ipnet::Ipv4Net;
 use mesh_core::{
-    AdmissionBundle, JoinRequest, JoinRequestBody, Key32, MemberCert, MeshId, MeshParams, NodeId,
-    SignedCert, ADMISSION_PREFIX, JOIN_REQUEST_PREFIX,
+    AdmissionBundle, Invite, InviteBody, InviteId, JoinRequest, JoinRequestBody, Key32, MemberCert, MeshId, MeshParams, NodeId,
+    SignedCert, ADMISSION_PREFIX, INVITE_PREFIX, JOIN_REQUEST_PREFIX,
 };
 use mesh_crypto::{DeviceIdentity, WgKeys};
 use serde::{Deserialize, Serialize};
@@ -283,6 +283,22 @@ pub struct AdmitOptions {
 
 /// Admet un nœud : doit tourner sur l'autorité du mesh.
 pub fn admit(authority_dir: &Path, request_token: &str, o: &AdmitOptions) -> Result<(MemberCert, String)> {
+    let req: JoinRequest = mesh_core::decode_token(JOIN_REQUEST_PREFIX, request_token)
+        .map_err(|e| anyhow!("token de demande invalide : {e}"))?;
+    let body = mesh_crypto::verify_join_request(&req).map_err(|e| anyhow!("demande invalide : {e}"))?;
+    let bundle = admit_body(authority_dir, &body, o)?;
+    let cert = mesh_crypto::verify_cert(
+        &bundle.mesh.authority_key,
+        &bundle.mesh.mesh_id,
+        &bundle.cert,
+        mesh_core::now_secs(),
+    )?;
+    let token = mesh_core::encode_token(ADMISSION_PREFIX, &bundle)?;
+    Ok((cert, token))
+}
+
+/// Cœur de l'admission (IPAM, certificat, seeds) pour une demande DÉJÀ vérifiée.
+fn admit_body(authority_dir: &Path, body: &JoinRequestBody, o: &AdmitOptions) -> Result<AdmissionBundle> {
     let mesh_path = authority_dir.join(MESH_FILE);
     if !mesh_path.exists() {
         bail!("aucun mesh dans {} : lancez d'abord `mesh init`", authority_dir.display());
@@ -293,10 +309,7 @@ pub fn admit(authority_dir: &Path, request_token: &str, o: &AdmitOptions) -> Res
         bail!("ce nœud n'est pas l'autorité du mesh « {} » : `admit` doit être lancé sur l'autorité", mesh.name);
     }
     let node_cfg: NodeConfig = read_toml(&authority_dir.join(NODE_FILE))?;
-
-    let req: JoinRequest = mesh_core::decode_token(JOIN_REQUEST_PREFIX, request_token)
-        .map_err(|e| anyhow!("token de demande invalide : {e}"))?;
-    let body = mesh_crypto::verify_join_request(&req).map_err(|e| anyhow!("demande invalide : {e}"))?;
+    let body = body.clone();
 
     let mut ipam = load_ipam(authority_dir)?;
     let key = body.node_id.to_string();
@@ -364,9 +377,7 @@ pub fn admit(authority_dir: &Path, request_token: &str, o: &AdmitOptions) -> Res
     };
 
     write_toml(&authority_dir.join(IPAM_FILE), &ipam)?;
-    let bundle = AdmissionBundle { version: 1, mesh, cert: signed, seeds };
-    let token = mesh_core::encode_token(ADMISSION_PREFIX, &bundle)?;
-    Ok((cert, token))
+    Ok(AdmissionBundle { version: 1, mesh, cert: signed, seeds })
 }
 
 // ---------------------------------------------------------------------------
@@ -377,6 +388,10 @@ pub fn admit(authority_dir: &Path, request_token: &str, o: &AdmitOptions) -> Res
 pub fn join(dir: &Path, bundle_token: &str) -> Result<MemberCert> {
     let bundle: AdmissionBundle = mesh_core::decode_token(ADMISSION_PREFIX, bundle_token)
         .map_err(|e| anyhow!("token d'admission invalide : {e}"))?;
+    apply_bundle(dir, &bundle)
+}
+
+fn apply_bundle(dir: &Path, bundle: &AdmissionBundle) -> Result<MemberCert> {
     let id_path = dir.join(IDENTITY_FILE);
     if !id_path.exists() || !dir.join(WG_FILE).exists() || !dir.join(NODE_FILE).exists() {
         bail!("aucune demande locale dans {} : lancez d'abord `mesh request`", dir.display());
@@ -424,6 +439,249 @@ pub fn join(dir: &Path, bundle_token: &str) -> Result<MemberCert> {
 }
 
 // ---------------------------------------------------------------------------
+// Invitations en ligne
+// ---------------------------------------------------------------------------
+
+const INVITES_FILE: &str = "authority/invites.toml";
+
+#[derive(Clone, Debug)]
+pub struct InviteOptions {
+    pub ttl_secs: u64,
+    pub max_uses: u32,
+    pub roles: Vec<String>,
+    pub routes: Vec<Ipv4Net>,
+    pub seeds: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct InviteUse {
+    #[serde(default)]
+    nodes: Vec<String>,
+    #[serde(default)]
+    expires_at: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct InviteStore {
+    #[serde(default)]
+    used: BTreeMap<String, InviteUse>,
+}
+
+fn authority_seeds(dir: &Path, node_cfg: &NodeConfig) -> Vec<String> {
+    let mut s: Vec<String> = mesh_dataplane::local_endpoints(node_cfg.listen_port)
+        .into_iter()
+        .map(|a| a.to_string())
+        .collect();
+    for x in &node_cfg.seeds {
+        if !s.contains(x) {
+            s.push(x.clone());
+        }
+    }
+    let _ = dir;
+    s
+}
+
+/// Crée une invitation signée par l'autorité locale ; retourne le token `rminv1.`.
+pub fn create_invite(authority_dir: &Path, o: &InviteOptions) -> Result<String> {
+    let mesh: MeshParams = read_toml(&authority_dir.join(MESH_FILE))
+        .map_err(|_| anyhow!("aucun mesh dans {}", authority_dir.display()))?;
+    let identity = load_identity(authority_dir)?;
+    if identity.public() != mesh.authority_key {
+        bail!("ce nœud n'est pas l'autorité du mesh « {} » : impossible de créer une invitation", mesh.name);
+    }
+    if o.max_uses == 0 || o.ttl_secs == 0 {
+        bail!("max_uses et ttl doivent être > 0");
+    }
+    let cfg: NodeConfig = read_toml(&authority_dir.join(NODE_FILE))?;
+    let now = mesh_core::now_secs();
+    let body = InviteBody {
+        version: 1,
+        mesh,
+        invite_id: InviteId::random()?,
+        issuer: cfg.node_id,
+        seeds: if o.seeds.is_empty() { authority_seeds(authority_dir, &cfg) } else { o.seeds.clone() },
+        roles: o.roles.clone(),
+        routes: o.routes.clone(),
+        max_uses: o.max_uses,
+        created_at: now,
+        expires_at: now.saturating_add(o.ttl_secs),
+    };
+    let invite = mesh_crypto::sign_invite(&identity, &body)?;
+    Ok(mesh_core::encode_token(INVITE_PREFIX, &invite)?)
+}
+
+/// Admission côté autorité des demandes en ligne.
+pub struct NodeAdmission {
+    dir: PathBuf,
+}
+
+impl NodeAdmission {
+    pub fn new(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+
+    fn admit(&self, body: &JoinRequestBody, join: &mesh_proto::OnlineJoin) -> Result<AdmissionBundle> {
+        // L'autorité ne fait confiance qu'à SES propres paramètres : l'invitation
+        // doit être signée par sa clé et porter son mesh_id/authority_key.
+        let mesh: MeshParams = read_toml(&self.dir.join(MESH_FILE))?;
+        let identity = load_identity(&self.dir)?;
+        if identity.public() != mesh.authority_key {
+            bail!("nœud non autorité");
+        }
+        let now = mesh_core::now_secs();
+        let inv = mesh_crypto::verify_invite_for(&join.invite, &mesh, now)
+            .map_err(|e| anyhow!("invitation invalide : {e}"))?;
+        // La demande doit être celle qui a été vérifiée (cohérence défensive).
+        if body.name.is_empty() || body.name.len() > 64 {
+            bail!("nom de nœud invalide");
+        }
+        let mut store: InviteStore = {
+            let p = self.dir.join(INVITES_FILE);
+            if p.exists() { read_toml(&p)? } else { InviteStore::default() }
+        };
+        store.used.retain(|_, u| u.expires_at == 0 || u.expires_at > now);
+        let key = inv.invite_id.to_string();
+        let node_key = body.node_id.to_string();
+        let entry = store.used.entry(key).or_default();
+        entry.expires_at = inv.expires_at;
+        let already = entry.nodes.contains(&node_key);
+        if !already && entry.nodes.len() as u32 >= inv.max_uses {
+            bail!("invitation épuisée");
+        }
+        let opts = AdmitOptions {
+            ip: None,
+            routes: inv.routes.clone(),
+            roles: inv.roles.clone(),
+            seeds: inv.seeds.clone(),
+            ttl_days: None,
+        };
+        let bundle = admit_body(&self.dir, body, &opts)?;
+        if !already {
+            entry.nodes.push(node_key);
+        }
+        write_toml(&self.dir.join(INVITES_FILE), &store)?;
+        Ok(bundle)
+    }
+}
+
+impl mesh_dataplane::Admission for NodeAdmission {
+    fn admit_online(
+        &self,
+        body: &JoinRequestBody,
+        join: &mesh_proto::OnlineJoin,
+    ) -> std::result::Result<AdmissionBundle, String> {
+        self.admit(body, join).map_err(|e| e.to_string())
+    }
+}
+
+/// Rejoint un mesh à partir d'une invitation : contacte les seeds en UDP.
+pub async fn join_with_invite(
+    dir: &Path,
+    invite_token: &str,
+    node_name: &str,
+    listen_port: u16,
+) -> Result<MemberCert> {
+    join_with_invite_ex(dir, invite_token, node_name, listen_port, &[]).await
+}
+
+/// Ajoute des seeds à `node.toml` (s'il existe), sans doublon.
+pub fn add_seeds(dir: &Path, seeds: &[String]) -> Result<()> {
+    let path = dir.join(NODE_FILE);
+    if seeds.is_empty() || !path.exists() {
+        return Ok(());
+    }
+    let mut cfg: NodeConfig = read_toml(&path)?;
+    let before = cfg.seeds.len();
+    for s in seeds {
+        if !cfg.seeds.contains(s) {
+            cfg.seeds.push(s.clone());
+        }
+    }
+    if cfg.seeds.len() != before {
+        write_toml(&path, &cfg)?;
+    }
+    Ok(())
+}
+
+/// Comme `join_with_invite`, avec des seeds supplémentaires à contacter (et à conserver).
+pub async fn join_with_invite_ex(
+    dir: &Path,
+    invite_token: &str,
+    node_name: &str,
+    listen_port: u16,
+    extra_seeds: &[String],
+) -> Result<MemberCert> {
+    let invite: Invite = mesh_core::decode_token(INVITE_PREFIX, invite_token)
+        .map_err(|e| anyhow!("invitation illisible : {e}"))?;
+    let inv = mesh_crypto::verify_invite(&invite, mesh_core::now_secs())
+        .map_err(|e| anyhow!("invitation invalide : {e}"))?;
+    let authority_key = inv.mesh.authority_key;
+    if let Ok(cur) = read_toml::<MeshParams>(&dir.join(MESH_FILE)) {
+        bail!("ce nœud appartient déjà au mesh « {} » (utilisez `mesh leave` d'abord)", cur.name);
+    }
+    let (identity, wg) = ensure_keys(dir)?;
+    let cfg = ensure_node_config(dir, node_name, listen_port)?;
+    let body = JoinRequestBody {
+        version: 1,
+        node_id: cfg.node_id,
+        name: cfg.name.clone(),
+        identity_key: identity.public(),
+        wg_key: wg.public(),
+        created_at: mesh_core::now_secs(),
+    };
+    let request = mesh_crypto::sign_join_request(&identity, &body)?;
+    let online = mesh_proto::OnlineJoin { request, invite };
+
+    let mut addrs = Vec::new();
+    for s in inv.seeds.iter().chain(extra_seeds) {
+        if let Ok(it) = tokio::net::lookup_host(s.as_str()).await {
+            for a in it {
+                if a.is_ipv4() && !addrs.contains(&a) {
+                    addrs.push(a);
+                }
+            }
+        }
+    }
+    if addrs.is_empty() {
+        bail!("aucun seed joignable dans l'invitation");
+    }
+    let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
+    let mut buf = vec![0u8; 65536];
+    let mut last_err = String::from("pas de réponse de l'autorité");
+    for _attempt in 0..3 {
+        let pkt = mesh_proto::encode_join_request(&identity, cfg.node_id, mesh_core::now_millis(), &online)
+            .map_err(|e| anyhow!("{e}"))?;
+        for a in &addrs {
+            let _ = sock.send_to(&pkt, a).await;
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let r = tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await;
+            let Ok(Ok((n, _src))) = r else { break };
+            if mesh_proto::peek_kind(&buf[..n]) != Some(mesh_proto::Kind::JoinResponse) {
+                continue;
+            }
+            let Ok(res) = mesh_proto::open_join_response(&buf[..n], &authority_key, mesh_core::now_millis())
+            else {
+                continue; // signature invalide : on ignore (usurpation)
+            };
+            if let Some(e) = res.error {
+                bail!("invitation refusée par l'autorité : {e}");
+            }
+            let Some(bundle) = res.bundle else { continue };
+            if bundle.mesh != inv.mesh {
+                last_err = "paramètres du mesh incohérents avec l'invitation".into();
+                continue;
+            }
+            let cert = apply_bundle(dir, &bundle)?;
+            add_seeds(dir, extra_seeds)?;
+            return Ok(cert);
+        }
+    }
+    bail!("{last_err}")
+}
+
+// ---------------------------------------------------------------------------
 // load
 // ---------------------------------------------------------------------------
 
@@ -434,6 +692,7 @@ pub struct LoadedNode {
     pub wg: WgKeys,
     pub cert: SignedCert,
     pub cert_body: MemberCert,
+    dir: PathBuf,
 }
 
 /// Charge l'état complet et revérifie le certificat.
@@ -455,7 +714,7 @@ pub fn load(dir: &Path) -> Result<LoadedNode> {
     if cert_body.identity_key != pk || cert_body.wg_key != wg.public() {
         bail!("le certificat ne correspond pas aux clés locales");
     }
-    Ok(LoadedNode { config, mesh, identity: Arc::new(identity), wg, cert, cert_body })
+    Ok(LoadedNode { config, mesh, identity: Arc::new(identity), wg, cert, cert_body, dir: dir.to_path_buf() })
 }
 
 impl LoadedNode {
@@ -469,6 +728,11 @@ impl LoadedNode {
             seeds: self.config.seeds.clone(),
             persistent_keepalive: self.config.persistent_keepalive,
             status_file,
+            admission: if self.mesh.authority_key == self.identity.public() {
+                Some(Arc::new(NodeAdmission::new(self.dir.clone())))
+            } else {
+                None
+            },
         }
     }
 }
@@ -576,5 +840,47 @@ mod tests {
         let n = badreq.len();
         badreq.replace_range(n - 3.., "AAA");
         assert!(admit(&a, &badreq, &AdmitOptions::default()).is_err());
+    }
+
+    fn online(dir: &Path, invite: &str, name: &str) -> (JoinRequestBody, mesh_proto::OnlineJoin) {
+        let req = create_join_request(dir, name, 51820).unwrap();
+        let request: JoinRequest = mesh_core::decode_token(JOIN_REQUEST_PREFIX, &req).unwrap();
+        let body = mesh_crypto::verify_join_request(&request).unwrap();
+        let invite: Invite = mesh_core::decode_token(INVITE_PREFIX, invite).unwrap();
+        (body, mesh_proto::OnlineJoin { request, invite })
+    }
+
+    #[test]
+    fn invites_admission_rules() {
+        use mesh_dataplane::Admission;
+        let (a, other, b, c) = (tmp(), tmp(), tmp(), tmp());
+        init(&a, "m");
+        init(&other, "m");
+        let o = InviteOptions { ttl_secs: 60, max_uses: 1, roles: vec!["x".into()], routes: vec![], seeds: vec!["1.2.3.4:5".into()] };
+        let inv = create_invite(&a, &o).unwrap();
+        assert!(inv.starts_with("rminv1."));
+        let adm = NodeAdmission::new(a.clone());
+
+        let (body, j) = online(&b, &inv, "b");
+        let bundle = adm.admit_online(&body, &j).unwrap();
+        assert_eq!(bundle.cert.decode_unverified().unwrap().roles, vec!["x".to_string()]);
+        // même nœud (réponse perdue) : accepté sans consommer un nouvel usage
+        assert!(adm.admit_online(&body, &j).is_ok());
+        // épuisée pour un autre nœud
+        let (body_c, j_c) = online(&c, &inv, "c");
+        assert!(adm.admit_online(&body_c, &j_c).unwrap_err().contains("épuisée"));
+        // invitation d'une AUTRE autorité (même nom de mesh) : refusée
+        let foreign = create_invite(&other, &o).unwrap();
+        let (body_c, j_c) = online(&c, &foreign, "c");
+        assert!(adm.admit_online(&body_c, &j_c).is_err());
+        // invitation expirée
+        let mut j_exp = j_c.clone();
+        let mut ib = j_exp.invite.decode_unverified().unwrap();
+        let ident = load_identity(&a).unwrap();
+        ib = InviteBody { mesh: read_toml(&a.join(MESH_FILE)).unwrap(), expires_at: 1, ..ib };
+        j_exp.invite = mesh_crypto::sign_invite(&ident, &ib).unwrap();
+        assert!(adm.admit_online(&body_c, &j_exp).is_err());
+        // non-autorité ne peut pas créer d'invitation
+        assert!(create_invite(&b, &o).is_err());
     }
 }

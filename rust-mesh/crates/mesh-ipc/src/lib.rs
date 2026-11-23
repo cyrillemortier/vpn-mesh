@@ -1,0 +1,284 @@
+//! IPC entre le démon et ses clients (CLI, tray, …).
+//!
+//! Protocole : une connexion = une requête JSON sur une ligne, une réponse JSON sur une ligne.
+//! Unix : socket `/run/rust-mesh/meshd.sock` ; Windows : named pipe `\\.\pipe\rust-mesh`.
+//! Surchargeable par `MESH_SOCKET`.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use anyhow::{Context, Result, anyhow};
+use ipnet::Ipv4Net;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::watch;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "cmd", rename_all = "kebab-case")]
+pub enum Request {
+    Status,
+    Up,
+    Down,
+    Join { invite: String, name: Option<String> },
+    Leave,
+    InviteCreate { ttl_secs: u64, max_uses: u32, routes: Vec<Ipv4Net>, roles: Vec<String> },
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Response {
+    pub ok: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub status: Option<DaemonStatus>,
+    #[serde(default)]
+    pub token: Option<String>,
+}
+
+impl Response {
+    pub fn ok() -> Self {
+        Self { ok: true, ..Default::default() }
+    }
+    pub fn err(msg: impl Into<String>) -> Self {
+        Self { ok: false, error: Some(msg.into()), ..Default::default() }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct DaemonStatus {
+    /// "needs-join" | "stopped" | "starting" | "running" | "error"
+    pub state: String,
+    #[serde(default)]
+    pub error: Option<String>,
+    pub is_authority: bool,
+    #[serde(default)]
+    pub mesh: Option<mesh_dataplane::Status>,
+}
+
+pub fn default_endpoint() -> String {
+    if let Some(s) = std::env::var_os("MESH_SOCKET").filter(|s| !s.is_empty()) {
+        return s.to_string_lossy().into_owned();
+    }
+    #[cfg(unix)]
+    {
+        "/run/rust-mesh/meshd.sock".to_string()
+    }
+    #[cfg(windows)]
+    {
+        r"\\.\pipe\rust-mesh".to_string()
+    }
+}
+
+#[cfg(unix)]
+const NOT_RUNNING: &str = "le démon ne tourne pas : sudo systemctl start rust-mesh";
+#[cfg(not(unix))]
+const NOT_RUNNING: &str = "le démon ne tourne pas : démarrez le service « RustMesh » (net start RustMesh)";
+
+fn friendly(e: std::io::Error, endpoint: &str) -> anyhow::Error {
+    use std::io::ErrorKind::*;
+    match e.kind() {
+        NotFound | ConnectionRefused => anyhow!("{NOT_RUNNING}"),
+        PermissionDenied => anyhow!(
+            "accès refusé à {endpoint} : ajoutez-vous au groupe rust-mesh (sudo usermod -aG rust-mesh $USER) puis reconnectez-vous"
+        ),
+        _ => anyhow!("connexion au démon ({endpoint}) : {e}"),
+    }
+}
+
+async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(stream: S, req: &Request) -> Result<Response> {
+    let (r, mut w) = tokio::io::split(stream);
+    let mut line = serde_json::to_vec(req)?;
+    line.push(b'\n');
+    w.write_all(&line).await?;
+    w.flush().await?;
+    let mut reader = BufReader::new(r);
+    let mut resp = String::new();
+    let n = reader.read_line(&mut resp).await?;
+    if n == 0 {
+        return Err(anyhow!("le démon a fermé la connexion sans répondre"));
+    }
+    serde_json::from_str(resp.trim()).context("réponse du démon invalide")
+}
+
+#[cfg(unix)]
+pub async fn call(endpoint: &str, req: &Request) -> Result<Response> {
+    let s = tokio::net::UnixStream::connect(endpoint).await.map_err(|e| friendly(e, endpoint))?;
+    exchange(s, req).await
+}
+
+#[cfg(windows)]
+pub async fn call(endpoint: &str, req: &Request) -> Result<Response> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+    let mut tries = 0;
+    let client = loop {
+        match ClientOptions::new().open(endpoint) {
+            Ok(c) => break c,
+            // ERROR_PIPE_BUSY
+            Err(e) if e.raw_os_error() == Some(231) && tries < 20 => {
+                tries += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            Err(e) => return Err(friendly(e, endpoint)),
+        }
+    };
+    exchange(client, req).await
+}
+
+/// Version bloquante pour les interfaces graphiques (runtime current-thread interne).
+pub fn call_blocking(endpoint: &str, req: &Request) -> Result<Response> {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    rt.block_on(call(endpoint, req))
+}
+
+type Handler = Arc<dyn Fn(Request) -> Pin<Box<dyn Future<Output = Response> + Send>> + Send + Sync>;
+
+async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin>(stream: S, handler: Handler) {
+    let (r, mut w) = tokio::io::split(stream);
+    let mut reader = BufReader::new(r.take(64 * 1024));
+    let mut line = String::new();
+    let read = tokio::time::timeout(std::time::Duration::from_secs(10), reader.read_line(&mut line)).await;
+    let resp = match read {
+        Ok(Ok(n)) if n > 0 => match serde_json::from_str::<Request>(line.trim()) {
+            Ok(req) => handler(req).await,
+            Err(e) => Response::err(format!("requête invalide : {e}")),
+        },
+        _ => return,
+    };
+    if let Ok(mut out) = serde_json::to_vec(&resp) {
+        out.push(b'\n');
+        let _ = w.write_all(&out).await;
+        let _ = w.flush().await;
+    }
+}
+
+#[cfg(unix)]
+fn set_socket_perms(path: &str) {
+    use std::ffi::CString;
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660));
+    let (Ok(grp), Ok(cpath)) = (CString::new("rust-mesh"), CString::new(path)) else { return };
+    // SAFETY : getgrnam renvoie un pointeur sur une structure statique (lu immédiatement) ;
+    // chown reçoit une chaîne C valide.
+    unsafe {
+        let g = libc::getgrnam(grp.as_ptr());
+        if !g.is_null() {
+            let gid = (*g).gr_gid;
+            if libc::chown(cpath.as_ptr(), u32::MAX as libc::uid_t, gid) != 0 {
+                tracing::warn!("chown du socket vers le groupe rust-mesh impossible");
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+pub async fn serve<H>(endpoint: &str, handler: H, mut shutdown: watch::Receiver<bool>) -> Result<()>
+where
+    H: Fn(Request) -> Pin<Box<dyn Future<Output = Response> + Send>> + Send + Sync + 'static,
+{
+    let handler: Handler = Arc::new(handler);
+    let path = std::path::Path::new(endpoint);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).with_context(|| format!("création de {}", parent.display()))?;
+    }
+    let _ = std::fs::remove_file(path);
+    let listener = tokio::net::UnixListener::bind(path).with_context(|| format!("bind de {endpoint}"))?;
+    set_socket_perms(endpoint);
+    tracing::info!(socket = endpoint, "IPC prête");
+    loop {
+        tokio::select! {
+            r = listener.accept() => match r {
+                Ok((stream, _)) => { tokio::spawn(handle_conn(stream, handler.clone())); }
+                Err(e) => tracing::debug!(error = %e, "accept IPC"),
+            },
+            r = shutdown.changed() => {
+                if r.is_err() || *shutdown.borrow() { break; }
+            }
+        }
+    }
+    let _ = std::fs::remove_file(path);
+    Ok(())
+}
+
+#[cfg(windows)]
+pub async fn serve<H>(endpoint: &str, handler: H, mut shutdown: watch::Receiver<bool>) -> Result<()>
+where
+    H: Fn(Request) -> Pin<Box<dyn Future<Output = Response> + Send>> + Send + Sync + 'static,
+{
+    use tokio::net::windows::named_pipe::ServerOptions;
+    let handler: Handler = Arc::new(handler);
+    let mut server = ServerOptions::new()
+        .first_pipe_instance(true)
+        .create(endpoint)
+        .with_context(|| format!("création du pipe {endpoint}"))?;
+    tracing::info!(pipe = endpoint, "IPC prête");
+    loop {
+        tokio::select! {
+            r = server.connect() => {
+                if let Err(e) = r {
+                    tracing::debug!(error = %e, "connexion pipe");
+                    continue;
+                }
+                let next = ServerOptions::new().create(endpoint)?;
+                let conn = std::mem::replace(&mut server, next);
+                tokio::spawn(handle_conn(conn, handler.clone()));
+            }
+            r = shutdown.changed() => {
+                if r.is_err() || *shutdown.borrow() { break; }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn roundtrip() {
+        let path = std::env::temp_dir().join(format!("mesh-ipc-test-{}.sock", std::process::id()));
+        let ep = path.to_string_lossy().into_owned();
+        let (tx, rx) = watch::channel(false);
+        let ep2 = ep.clone();
+        let srv = tokio::spawn(async move {
+            serve(
+                &ep2,
+                |req| {
+                    Box::pin(async move {
+                        match req {
+                            Request::Join { invite, .. } => Response { ok: true, token: Some(invite), ..Default::default() },
+                            Request::Status => Response {
+                                ok: true,
+                                status: Some(DaemonStatus { state: "stopped".into(), ..Default::default() }),
+                                ..Default::default()
+                            },
+                            _ => Response::err("non"),
+                        }
+                    })
+                },
+                rx,
+            )
+            .await
+        });
+        for _ in 0..50 {
+            if path.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let r = call(&ep, &Request::Join { invite: "abc".into(), name: None }).await.unwrap();
+        assert!(r.ok);
+        assert_eq!(r.token.as_deref(), Some("abc"));
+        let r = call(&ep, &Request::Status).await.unwrap();
+        assert_eq!(r.status.unwrap().state, "stopped");
+        let r = call(&ep, &Request::Down).await.unwrap();
+        assert!(!r.ok);
+        tx.send(true).unwrap();
+        srv.await.unwrap().unwrap();
+        let e = call(&ep, &Request::Up).await.unwrap_err();
+        assert!(e.to_string().contains("le démon ne tourne pas"));
+        let j = serde_json::to_string(&Request::InviteCreate { ttl_secs: 1, max_uses: 1, routes: vec![], roles: vec![] }).unwrap();
+        assert!(j.contains("\"cmd\":\"invite-create\""));
+    }
+}

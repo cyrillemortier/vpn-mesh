@@ -1,2 +1,3 @@
 rust-mesh/target/
 rust-mesh/dist/
+rust-mesh/.cache/

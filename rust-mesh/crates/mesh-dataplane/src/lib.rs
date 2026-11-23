@@ -22,6 +22,18 @@ pub struct EngineConfig {
     pub seeds: Vec<String>,
     pub persistent_keepalive: u16,
     pub status_file: Option<PathBuf>,
+    /// Présent uniquement sur l'autorité : traite les JoinRequest en ligne.
+    pub admission: Option<Arc<dyn Admission>>,
+}
+
+pub trait Admission: Send + Sync + 'static {
+    /// Appelé par le moteur de l'AUTORITÉ sur réception d'un JoinRequest valide
+    /// (enveloppe et preuve de possession vérifiées ; l'invitation reste à vérifier).
+    fn admit_online(
+        &self,
+        body: &mesh_core::JoinRequestBody,
+        join: &mesh_proto::OnlineJoin,
+    ) -> Result<mesh_core::AdmissionBundle, String>;
 }
 
 pub trait RouteSink: Send + Sync + 'static {

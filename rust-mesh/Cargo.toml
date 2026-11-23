@@ -7,8 +7,12 @@ members = [
     "crates/mesh-dataplane",
     "crates/mesh-platform",
     "crates/mesh-node",
+    "crates/mesh-ipc",
+    "crates/mesh-daemon",
     "crates/mesh-agent",
     "crates/mesh-android",
+    "crates/mesh-winsvc",
+    "crates/mesh-tray",
 ]
 
 [workspace.package]
@@ -24,6 +28,12 @@ mesh-proto = { path = "crates/mesh-proto" }
 mesh-dataplane = { path = "crates/mesh-dataplane" }
 mesh-platform = { path = "crates/mesh-platform" }
 mesh-node = { path = "crates/mesh-node" }
+mesh-ipc = { path = "crates/mesh-ipc" }
+mesh-daemon = { path = "crates/mesh-daemon" }
+
+windows-service = "0.8"
+tray-icon = { version = "0.26", default-features = false }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_WindowsAndMessaging"] }
 
 anyhow = "1"
 thiserror = "2"
@@ -37,7 +47,7 @@ getrandom = "0.4"
 ed25519-dalek = "3"
 boringtun = { version = "0.7", default-features = false }
 tun-rs = { version = "2.8", features = ["async_tokio"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util", "fs"] }
 ipnet = { version = "2", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 tracing = "0.1"

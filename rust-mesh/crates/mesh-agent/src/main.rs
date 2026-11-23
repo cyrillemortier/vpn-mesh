@@ -2,12 +2,11 @@
 
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use ipnet::Ipv4Net;
-use mesh_dataplane::{Engine, Status};
+use mesh_ipc::{Request, Response};
 use mesh_node::{AdmitOptions, InitOptions};
 
 #[derive(Parser)]
@@ -59,10 +58,35 @@ enum Cmd {
         #[arg(long)]
         ttl_days: Option<u64>,
     },
-    /// Applique un token d'admission
-    Join { token: String },
-    /// Démarre le démon (root/administrateur requis)
+    /// Applique un token d'admission (hors ligne)
+    Apply { token: String },
+    /// Rejoint un mesh avec une invitation en ligne (via le démon)
+    Join {
+        /// Invitation `rminv1.…` (ou token `rmadmit1.…` : appliqué hors ligne)
+        invite: String,
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Quitte le mesh (oublie mesh.toml/cert.toml, garde les clés)
+    Leave,
+    /// Démarre le mesh (via le démon)
     Up,
+    /// Arrête le mesh (via le démon)
+    Down,
+    /// Crée une invitation (autorité uniquement, via le démon)
+    Invite {
+        /// Durée de validité : 30m, 1h, 2d…
+        #[arg(long, default_value = "1h")]
+        ttl: String,
+        #[arg(long, default_value_t = 1)]
+        uses: u32,
+        #[arg(long = "route")]
+        routes: Vec<Ipv4Net>,
+        #[arg(long = "role")]
+        roles: Vec<String>,
+    },
+    /// Exécute le démon au premier plan (systemd, container)
+    Daemon,
     /// Affiche l'état du démon
     Status {
         #[arg(long)]
@@ -96,26 +120,20 @@ fn init_logging(verbose: u8) {
     let _ = tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).try_init();
 }
 
-fn hostname() -> String {
-    std::env::var("HOSTNAME")
-        .or_else(|_| std::env::var("COMPUTERNAME"))
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| std::fs::read_to_string("/etc/hostname").ok().map(|s| s.trim().to_string()))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "node".to_string())
-}
-
 fn run(cli: Cli) -> Result<()> {
-    let dir = cli.state_dir.unwrap_or_else(mesh_platform::default_state_dir);
+    let dir = cli
+        .state_dir
+        .or_else(|| std::env::var_os("MESH_STATE_DIR").filter(|s| !s.is_empty()).map(PathBuf::from))
+        .unwrap_or_else(mesh_platform::default_state_dir);
+    let ep = mesh_ipc::default_endpoint();
     match cli.cmd {
         Cmd::Init { mesh_name, cidr, name, port, routes } => {
-            let node_name = name.unwrap_or_else(hostname);
+            let node_name = name.unwrap_or_else(mesh_daemon::hostname);
             let cert = mesh_node::init_mesh(&dir, &InitOptions { mesh_name: mesh_name.clone(), cidr, node_name, listen_port: port, routes })?;
             eprintln!("Mesh « {mesh_name} » créé dans {}", dir.display());
             eprintln!("Nœud : {} ({})", cert.name, cert.node_id);
             eprintln!("IP mesh : {}", cert.mesh_ip);
-            eprintln!("Prochaine étape : `mesh up` (root), puis `mesh admit <token>` pour ajouter des nœuds.");
+            eprintln!("Prochaine étape : `mesh daemon` (root) puis `mesh up`, et `mesh invite` pour ajouter des nœuds.");
             Ok(())
         }
         Cmd::Request { name, port } => {
@@ -131,16 +149,70 @@ fn run(cli: Cli) -> Result<()> {
             println!("{bundle}");
             Ok(())
         }
-        Cmd::Join { token } => {
+        Cmd::Apply { token } => {
             let cert = mesh_node::join(&dir, &token)?;
             eprintln!("Mesh rejoint : {} -> {}", cert.name, cert.mesh_ip);
-            eprintln!("Lancez `mesh up` (root) pour démarrer le démon.");
+            eprintln!("Lancez `mesh up` pour démarrer le mesh.");
+            Ok(())
+        }
+        Cmd::Join { invite, name } => {
+            if invite.trim().starts_with(mesh_core::ADMISSION_PREFIX) {
+                let cert = mesh_node::join(&dir, &invite)?;
+                eprintln!("Mesh rejoint : {} -> {}", cert.name, cert.mesh_ip);
+                return Ok(());
+            }
+            ipc(&ep, Request::Join { invite: invite.trim().to_string(), name })?;
+            eprintln!("Mesh rejoint et démarré.");
+            Ok(())
+        }
+        Cmd::Leave => {
+            ipc(&ep, Request::Leave)?;
+            eprintln!("Mesh quitté.");
+            Ok(())
+        }
+        Cmd::Up => {
+            ipc(&ep, Request::Up)?;
+            eprintln!("Mesh démarré.");
+            Ok(())
+        }
+        Cmd::Down => {
+            ipc(&ep, Request::Down)?;
+            eprintln!("Mesh arrêté.");
+            Ok(())
+        }
+        Cmd::Invite { ttl, uses, routes, roles } => {
+            let ttl_secs = parse_ttl(&ttl)?;
+            let r = ipc(&ep, Request::InviteCreate { ttl_secs, max_uses: uses, routes, roles })?;
+            eprintln!("Invitation valable {ttl}, {uses} utilisation(s). Sur l'autre nœud : `mesh join <invitation>`");
+            println!("{}", r.token.unwrap_or_default());
             Ok(())
         }
         Cmd::Show => show(&dir),
-        Cmd::Status { json } => status(&dir, json),
-        Cmd::Up => up(dir),
+        Cmd::Status { json } => status(&ep, json),
+        Cmd::Daemon => daemon(dir, ep),
     }
+}
+
+fn parse_ttl(s: &str) -> Result<u64> {
+    let s = s.trim();
+    let (num, mult) = match s.chars().last() {
+        Some('s') => (&s[..s.len() - 1], 1),
+        Some('m') => (&s[..s.len() - 1], 60),
+        Some('h') => (&s[..s.len() - 1], 3600),
+        Some('d') => (&s[..s.len() - 1], 86_400),
+        _ => (s, 1),
+    };
+    let n: u64 = num.parse().with_context(|| format!("durée invalide : {s} (ex. 30m, 1h, 2d)"))?;
+    Ok(n * mult)
+}
+
+/// Appel IPC ; une réponse `ok: false` devient une erreur.
+fn ipc(endpoint: &str, req: Request) -> Result<Response> {
+    let r = mesh_ipc::call_blocking(endpoint, &req)?;
+    if !r.ok {
+        bail!("{}", r.error.unwrap_or_else(|| "échec".into()));
+    }
+    Ok(r)
 }
 
 fn show(dir: &std::path::Path) -> Result<()> {
@@ -191,15 +263,25 @@ fn human_age(secs: u64) -> String {
     }
 }
 
-fn status(dir: &std::path::Path, json: bool) -> Result<()> {
-    let path = mesh_node::status_file(dir);
-    let raw = std::fs::read_to_string(&path)
-        .with_context(|| format!("lecture de {} (le démon `mesh up` tourne-t-il ?)", path.display()))?;
+fn status(endpoint: &str, json: bool) -> Result<()> {
+    let r = ipc(endpoint, Request::Status)?;
+    let ds = r.status.context("réponse sans statut")?;
     if json {
-        println!("{}", raw.trim_end());
+        println!("{}", serde_json::to_string_pretty(&ds)?);
         return Ok(());
     }
-    let st: Status = serde_json::from_str(&raw).context("status.json invalide")?;
+    let label = match ds.state.as_str() {
+        "needs-join" => "aucun mesh : `mesh join <invitation>`",
+        "stopped" => "arrêté (`mesh up`)",
+        "starting" => "démarrage",
+        "running" => "actif",
+        _ => "erreur",
+    };
+    println!("Démon : {label}{}", if ds.is_authority { " [autorité]" } else { "" });
+    if let Some(e) = &ds.error {
+        println!("Erreur : {e}");
+    }
+    let Some(st) = ds.mesh else { return Ok(()) };
     let now = mesh_core::now_secs();
     let age = now.saturating_sub(st.updated_at);
     if age > 10 {
@@ -231,12 +313,21 @@ fn status(dir: &std::path::Path, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn up(dir: PathBuf) -> Result<()> {
-    if !mesh_platform::is_privileged() {
-        bail!("`mesh up` nécessite les droits root/administrateur (création de l'interface TUN)");
-    }
+fn daemon(dir: PathBuf, endpoint: String) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-    rt.block_on(up_async(dir))
+    rt.block_on(async move {
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            wait_signal().await;
+            tracing::info!("arrêt demandé");
+            let _ = stop_tx.send(true);
+        });
+        mesh_daemon::run(
+            mesh_daemon::DaemonOptions { state_dir: dir, endpoint, env: mesh_daemon::EnvConfig::from_env() },
+            stop_rx,
+        )
+        .await
+    })
 }
 
 async fn wait_signal() {
@@ -259,45 +350,4 @@ async fn wait_signal() {
     {
         let _ = tokio::signal::ctrl_c().await;
     }
-}
-
-async fn up_async(dir: PathBuf) -> Result<()> {
-    let node = mesh_node::load(&dir)?;
-    let cert = &node.cert_body;
-    let name = node.config.interface.clone().or_else(mesh_platform::default_interface_name);
-    let tun = mesh_platform::create_tun(&mesh_platform::TunParams {
-        name,
-        address: cert.mesh_ip,
-        prefix_len: node.mesh.address_space.prefix_len(),
-        mtu: node.config.mtu,
-    })
-    .context("création de l'interface TUN")?;
-    let ifname = tun.name().context("nom de l'interface")?;
-    let if_index = tun.if_index().unwrap_or(0);
-    tracing::info!("interface {ifname} ({}), IP {}", node.config.mtu, cert.mesh_ip);
-
-    let std_udp = mesh_platform::bind_udp(node.config.listen_port)
-        .with_context(|| format!("ouverture du port UDP {}", node.config.listen_port))?;
-    let udp = tokio::net::UdpSocket::from_std(std_udp)?;
-
-    // Les gardes sont libérées à la sortie de cette fonction.
-    let routes = Arc::new(mesh_platform::SystemRoutes::new(ifname.clone(), if_index));
-    let _fwd = if cert.routes.is_empty() {
-        None
-    } else {
-        Some(mesh_platform::enable_subnet_router(&ifname, node.mesh.address_space, &cert.routes)?)
-    };
-
-    let cfg = node.engine_config(Some(mesh_node::status_file(&dir)));
-    let (status_tx, _status_rx) = tokio::sync::watch::channel(Status::default());
-    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    tokio::spawn(async move {
-        wait_signal().await;
-        tracing::info!("arrêt demandé");
-        let _ = stop_tx.send(true);
-    });
-
-    let res = Engine::run(cfg, tun, udp, routes.clone(), status_tx, stop_rx).await;
-    drop(routes);
-    res
 }

@@ -12,7 +12,7 @@
 use std::net::SocketAddr;
 
 use mesh_core::{
-    ByteBuf, MemberCert, MeshParams, NodeId, Sig64, SignedCert, from_cbor, sig_context, to_cbor,
+    AdmissionBundle, ByteBuf, Invite, JoinRequest, JoinRequestBody, Key32, MemberCert, MeshParams, NodeId, Sig64, SignedCert, from_cbor, sig_context, to_cbor,
 };
 use mesh_crypto::DeviceIdentity;
 use serde::{Deserialize, Serialize};
@@ -64,6 +64,43 @@ pub struct Envelope {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Message {
     Hello(Hello),
+    JoinRequest(OnlineJoin),
+    JoinResponse(JoinResult),
+}
+
+/// Demande d'adhésion en ligne : demande signée (preuve de possession) + invitation.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OnlineJoin {
+    pub request: JoinRequest,
+    pub invite: Invite,
+}
+
+/// Réponse de l'autorité : bundle d'admission ou message d'erreur.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JoinResult {
+    pub bundle: Option<AdmissionBundle>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Hello,
+    JoinRequest,
+    JoinResponse,
+}
+
+/// Type du message d'un paquet de contrôle, SANS aucune vérification
+/// (sert uniquement à aiguiller vers la bonne fonction `open_*`).
+pub fn peek_kind(packet: &[u8]) -> Option<Kind> {
+    if !is_control(packet) {
+        return None;
+    }
+    let env: Envelope = from_cbor(&packet[MAGIC.len()..]).ok()?;
+    match from_cbor::<Message>(&env.payload.0).ok()? {
+        Message::Hello(_) => Some(Kind::Hello),
+        Message::JoinRequest(_) => Some(Kind::JoinRequest),
+        Message::JoinResponse(_) => Some(Kind::JoinResponse),
+    }
 }
 
 /// Message unique de la phase 1 : présentation + rendez-vous.
@@ -144,7 +181,10 @@ pub fn open(packet: &[u8], mesh: &MeshParams, now_ms: u64) -> Result<VerifiedHel
         return Err(ProtoError::Stale);
     }
     let Message::Hello(hello) =
-        from_cbor(&env.payload.0).map_err(|e| ProtoError::Decode(e.to_string()))?;
+        from_cbor(&env.payload.0).map_err(|e| ProtoError::Decode(e.to_string()))?
+    else {
+        return Err(ProtoError::Decode("message inattendu (Hello attendu)".into()));
+    };
     let cert = mesh_crypto::verify_cert(
         &mesh.authority_key,
         &mesh.mesh_id,
@@ -163,6 +203,93 @@ pub fn open(packet: &[u8], mesh: &MeshParams, now_ms: u64) -> Result<VerifiedHel
     )
     .map_err(|_| ProtoError::BadSignature)?;
     Ok(VerifiedHello { sender: env.sender, timestamp_ms: env.timestamp_ms, cert, hello })
+}
+
+fn encode_with(
+    identity: &DeviceIdentity,
+    ctx: &[u8],
+    sender: NodeId,
+    timestamp_ms: u64,
+    message: &Message,
+) -> Result<Vec<u8>> {
+    let payload = to_cbor(message).map_err(|e| ProtoError::Encode(e.to_string()))?;
+    let signature = identity.sign(ctx, &signed_bytes(&sender, timestamp_ms, &payload));
+    let env = Envelope { sender, timestamp_ms, payload: ByteBuf(payload), signature };
+    let mut out = MAGIC.to_vec();
+    out.extend(to_cbor(&env).map_err(|e| ProtoError::Encode(e.to_string()))?);
+    Ok(out)
+}
+
+fn open_envelope(packet: &[u8], now_ms: u64) -> Result<(Envelope, Message)> {
+    if !is_control(packet) {
+        return Err(ProtoError::NotControl);
+    }
+    let env: Envelope =
+        from_cbor(&packet[MAGIC.len()..]).map_err(|e| ProtoError::Decode(e.to_string()))?;
+    if env.timestamp_ms.abs_diff(now_ms) > MAX_CLOCK_SKEW_MS {
+        return Err(ProtoError::Stale);
+    }
+    let msg: Message =
+        from_cbor(&env.payload.0).map_err(|e| ProtoError::Decode(e.to_string()))?;
+    Ok((env, msg))
+}
+
+/// Encode une demande d'adhésion en ligne, signée par la clé d'identité du demandeur.
+pub fn encode_join_request(
+    identity: &DeviceIdentity,
+    node_id: NodeId,
+    ts_ms: u64,
+    j: &OnlineJoin,
+) -> Result<Vec<u8>> {
+    encode_with(identity, sig_context::JOIN_ONLINE, node_id, ts_ms, &Message::JoinRequest(j.clone()))
+}
+
+/// Vérifie : enveloppe signée par la clé d'identité de la demande, demande
+/// signée (preuve de possession), émetteur = node_id de la demande, horodatage.
+/// L'invitation n'est PAS vérifiée ici (c'est le rôle de l'autorité).
+pub fn open_join_request(packet: &[u8], now_ms: u64) -> Result<(JoinRequestBody, OnlineJoin)> {
+    let (env, msg) = open_envelope(packet, now_ms)?;
+    let Message::JoinRequest(join) = msg else {
+        return Err(ProtoError::Decode("JoinRequest attendu".into()));
+    };
+    let body = mesh_crypto::verify_join_request(&join.request).map_err(|_| ProtoError::BadSignature)?;
+    if body.node_id != env.sender {
+        return Err(ProtoError::SenderMismatch);
+    }
+    mesh_crypto::verify(
+        &body.identity_key,
+        sig_context::JOIN_ONLINE,
+        &signed_bytes(&env.sender, env.timestamp_ms, &env.payload.0),
+        &env.signature,
+    )
+    .map_err(|_| ProtoError::BadSignature)?;
+    Ok((body, join))
+}
+
+/// Encode la réponse de l'autorité, signée par sa clé d'identité.
+pub fn encode_join_response(
+    authority: &DeviceIdentity,
+    authority_node: NodeId,
+    ts_ms: u64,
+    r: &JoinResult,
+) -> Result<Vec<u8>> {
+    encode_with(authority, sig_context::JOIN_ONLINE, authority_node, ts_ms, &Message::JoinResponse(r.clone()))
+}
+
+/// Vérifie la signature de l'enveloppe avec `authority_key`.
+pub fn open_join_response(packet: &[u8], authority_key: &Key32, now_ms: u64) -> Result<JoinResult> {
+    let (env, msg) = open_envelope(packet, now_ms)?;
+    let Message::JoinResponse(r) = msg else {
+        return Err(ProtoError::Decode("JoinResponse attendu".into()));
+    };
+    mesh_crypto::verify(
+        authority_key,
+        sig_context::JOIN_ONLINE,
+        &signed_bytes(&env.sender, env.timestamp_ms, &env.payload.0),
+        &env.signature,
+    )
+    .map_err(|_| ProtoError::BadSignature)?;
+    Ok(r)
 }
 
 #[cfg(test)]
@@ -236,5 +363,77 @@ mod tests {
         // Trop vieux.
         let pkt = encode(&node, id, 1_000_000, &hello(cert)).unwrap();
         assert!(matches!(open(&pkt, &mesh, 1_000_000 + MAX_CLOCK_SKEW_MS + 1), Err(ProtoError::Stale)));
+    }
+
+    fn online_join(node: &DeviceIdentity, id: NodeId, auth: &DeviceIdentity, mesh: &MeshParams) -> OnlineJoin {
+        let body = JoinRequestBody {
+            version: 1,
+            node_id: id,
+            name: "x".into(),
+            identity_key: node.public(),
+            wg_key: Key32([1; 32]),
+            created_at: 0,
+        };
+        let request = mesh_crypto::sign_join_request(node, &body).unwrap();
+        let ib = mesh_core::InviteBody {
+            version: 1,
+            mesh: mesh.clone(),
+            invite_id: mesh_core::InviteId([3; 16]),
+            issuer: NodeId([1; 16]),
+            seeds: vec![],
+            roles: vec![],
+            routes: vec![],
+            max_uses: 1,
+            created_at: 0,
+            expires_at: u64::MAX,
+        };
+        OnlineJoin { request, invite: mesh_crypto::sign_invite(auth, &ib).unwrap() }
+    }
+
+    #[test]
+    fn join_request_roundtrip_and_forgery() {
+        let (auth, mesh, node, _cert, _id) = setup();
+        let nid = NodeId([6; 16]);
+        let j = online_join(&node, nid, &auth, &mesh);
+        let pkt = encode_join_request(&node, nid, 1_000, &j).unwrap();
+        assert_eq!(peek_kind(&pkt), Some(Kind::JoinRequest));
+        assert!(open(&pkt, &mesh, 1_000).is_err(), "open n'accepte que Hello");
+        let (body, _) = open_join_request(&pkt, 1_000).unwrap();
+        assert_eq!(body.node_id, nid);
+        // enveloppe signée par un tiers
+        let thief = DeviceIdentity::generate().unwrap();
+        let pkt = encode_join_request(&thief, nid, 1_000, &j).unwrap();
+        assert!(matches!(open_join_request(&pkt, 1_000), Err(ProtoError::BadSignature)));
+        // sender != node_id de la demande
+        let pkt = encode_join_request(&node, NodeId([7; 16]), 1_000, &j).unwrap();
+        assert!(matches!(open_join_request(&pkt, 1_000), Err(ProtoError::SenderMismatch)));
+        // demande dont la preuve de possession est volée (signée par un autre)
+        let mut j2 = j.clone();
+        j2.request = mesh_crypto::sign_join_request(
+            &thief,
+            &mesh_core::from_cbor::<JoinRequestBody>(&j.request.body.0).unwrap(),
+        )
+        .unwrap();
+        let pkt = encode_join_request(&node, nid, 1_000, &j2).unwrap();
+        assert!(open_join_request(&pkt, 1_000).is_err());
+        // périmé
+        let pkt = encode_join_request(&node, nid, 1_000, &j).unwrap();
+        assert!(matches!(open_join_request(&pkt, 1_000 + MAX_CLOCK_SKEW_MS + 1), Err(ProtoError::Stale)));
+    }
+
+    #[test]
+    fn join_response_roundtrip_and_forgery() {
+        let (auth, _mesh, _node, _c, _id) = setup();
+        let r = JoinResult { bundle: None, error: Some("non".into()) };
+        let nid = NodeId([1; 16]);
+        let pkt = encode_join_response(&auth, nid, 5_000, &r).unwrap();
+        assert_eq!(peek_kind(&pkt), Some(Kind::JoinResponse));
+        let got = open_join_response(&pkt, &auth.public(), 5_000).unwrap();
+        assert_eq!(got.error.as_deref(), Some("non"));
+        let fake = DeviceIdentity::generate().unwrap();
+        let pkt = encode_join_response(&fake, nid, 5_000, &r).unwrap();
+        assert!(matches!(open_join_response(&pkt, &auth.public(), 5_000), Err(ProtoError::BadSignature)));
+        // un Hello n'est pas une réponse
+        assert!(open_join_response(&[0xFF, b'R', b'M', 1, 0], &auth.public(), 0).is_err());
     }
 }
