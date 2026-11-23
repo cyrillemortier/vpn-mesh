@@ -37,7 +37,7 @@ REQ=$("$M" --state-dir $W/B request --name b --port 51821 2>/dev/null)
 ADM=$("$M" --state-dir $W/A admit "$REQ" --seed 192.168.77.1:51820 2>/dev/null)
 "$M" --state-dir $W/B apply "$ADM" >/dev/null 2>&1
 MESH_STATE_DIR=$W/A MESH_SOCKET=$W/a.sock MESH_AUTO_UP=true "$M" daemon >$W/a.log 2>&1 & PA=$!
-inb env MESH_STATE_DIR=$W/B MESH_SOCKET=$W/b.sock MESH_AUTO_UP=true "$M" daemon >$W/b.log 2>&1 & PB=$!
+nsenter -t $NB -n env MESH_STATE_DIR=$W/B MESH_SOCKET=$W/b.sock MESH_AUTO_UP=true "$M" daemon >$W/b.log 2>&1 & PB=$!
 for i in $(seq 40); do ping -c1 -W1 10.73.0.2 >/dev/null 2>&1 && break; sleep 0.25; done
 for P in 1 4; do
   t0=$(cpu_ticks $PA); s0=$(date +%s.%N)

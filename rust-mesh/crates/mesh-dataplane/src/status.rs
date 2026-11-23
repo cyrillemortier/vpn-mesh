@@ -17,6 +17,14 @@ pub struct Status {
     pub local_endpoints: Vec<SocketAddr>,
     pub peers: Vec<PeerStatus>,
     pub updated_at: u64,
+    /// Version de la liste de révocation appliquée (0 = aucune).
+    #[serde(default)]
+    pub crl_version: u64,
+    /// Série et expiration du certificat de CE nœud (suit les renouvellements).
+    #[serde(default)]
+    pub cert_serial: u64,
+    #[serde(default)]
+    pub cert_expires_at: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

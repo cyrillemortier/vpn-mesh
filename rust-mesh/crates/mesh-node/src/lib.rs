@@ -10,7 +10,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use ipnet::Ipv4Net;
 use mesh_core::{
     AdmissionBundle, Invite, InviteBody, InviteId, JoinRequest, JoinRequestBody, Key32, MemberCert, MeshId, MeshParams, NodeId,
-    SignedCert, ADMISSION_PREFIX, INVITE_PREFIX, JOIN_REQUEST_PREFIX,
+    MAX_CRL_ENTRIES, MAX_REVOCATION_REASON, RevocationList, RevokedEntry, SignedCert, SignedRevocationList, ADMISSION_PREFIX, INVITE_PREFIX, JOIN_REQUEST_PREFIX,
 };
 use mesh_crypto::{DeviceIdentity, WgKeys};
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,7 @@ const NODE_FILE: &str = "node.toml";
 const MESH_FILE: &str = "mesh.toml";
 const CERT_FILE: &str = "cert.toml";
 const IPAM_FILE: &str = "authority/ipam.toml";
+const REVOCATIONS_FILE: &str = "revocations.toml";
 
 fn default_port() -> u16 {
     51820
@@ -46,6 +47,10 @@ pub struct NodeConfig {
     pub seeds: Vec<String>,
     #[serde(default = "default_keepalive")]
     pub persistent_keepalive: u16,
+    /// Autorité : durée de vie par défaut (secondes) des certificats émis. Absent : pas d'expiration
+    /// (rétro-compatible ; 30 jours = 2 592 000 est recommandé, le renouvellement est automatique).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_ttl_secs: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -54,6 +59,45 @@ struct Ipam {
     next_serial: u64,
     #[serde(default)]
     assigned: BTreeMap<String, Ipv4Addr>,
+    /// Dernier certificat émis par nœud (clé : node_id hex) : sert au renouvellement et à `mesh nodes`.
+    #[serde(default)]
+    nodes: BTreeMap<String, IssuedNode>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct IssuedNode {
+    name: String,
+    mesh_ip: Ipv4Addr,
+    identity_key: Key32,
+    wg_key: Key32,
+    #[serde(default)]
+    routes: Vec<Ipv4Net>,
+    #[serde(default)]
+    roles: Vec<String>,
+    serial: u64,
+    issued_at: u64,
+    #[serde(default)]
+    expires_at: Option<u64>,
+    /// Politique de durée de vie appliquée à l'émission, reprise à chaque renouvellement.
+    #[serde(default)]
+    ttl_secs: Option<u64>,
+}
+
+impl IssuedNode {
+    fn from_cert(c: &MemberCert, ttl_secs: Option<u64>) -> Self {
+        Self {
+            name: c.name.clone(),
+            mesh_ip: c.mesh_ip,
+            identity_key: c.identity_key,
+            wg_key: c.wg_key,
+            routes: c.routes.clone(),
+            roles: c.roles.clone(),
+            serial: c.serial,
+            issued_at: c.issued_at,
+            expires_at: c.expires_at,
+            ttl_secs,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -162,6 +206,7 @@ fn ensure_node_config(dir: &Path, name: &str, port: u16) -> Result<NodeConfig> {
             mtu: default_mtu(),
             seeds: vec![],
             persistent_keepalive: default_keepalive(),
+            cert_ttl_secs: None,
         }
     };
     write_toml(&path, &cfg)?;
@@ -177,7 +222,7 @@ fn load_ipam(dir: &Path) -> Result<Ipam> {
         }
         Ok(i)
     } else {
-        Ok(Ipam { next_serial: 1, assigned: BTreeMap::new() })
+        Ok(Ipam { next_serial: 1, ..Default::default() })
     }
 }
 
@@ -242,6 +287,7 @@ pub fn init_mesh(dir: &Path, o: &InitOptions) -> Result<MemberCert> {
         expires_at: None,
     };
     let signed = sign_member(&identity, &cert)?;
+    ipam.nodes.insert(cfg.node_id.to_string(), IssuedNode::from_cert(&cert, None));
     write_toml(&dir.join(IPAM_FILE), &ipam)?;
     write_toml(&dir.join(CERT_FILE), &signed)?;
     write_toml(&dir.join(MESH_FILE), &mesh)?;
@@ -279,6 +325,8 @@ pub struct AdmitOptions {
     pub roles: Vec<String>,
     pub seeds: Vec<String>,
     pub ttl_days: Option<u64>,
+    /// Durée de vie en secondes (prioritaire sur `ttl_days`) ; sinon `node.toml: cert_ttl_secs`.
+    pub ttl_secs: Option<u64>,
 }
 
 /// Admet un nœud : doit tourner sur l'autorité du mesh.
@@ -310,6 +358,10 @@ fn admit_body(authority_dir: &Path, body: &JoinRequestBody, o: &AdmitOptions) ->
     }
     let node_cfg: NodeConfig = read_toml(&authority_dir.join(NODE_FILE))?;
     let body = body.clone();
+    let (crl, _) = load_revocations(authority_dir, &mesh);
+    if let Some(e) = crl.get(&body.node_id) {
+        bail!("nœud révoqué (motif : {})", e.reason);
+    }
 
     let mut ipam = load_ipam(authority_dir)?;
     let key = body.node_id.to_string();
@@ -345,6 +397,7 @@ fn admit_body(authority_dir: &Path, body: &JoinRequestBody, o: &AdmitOptions) ->
     ipam.next_serial += 1;
     ipam.assigned.insert(key, ip);
     let roles = if o.roles.is_empty() { vec!["member".to_string()] } else { o.roles.clone() };
+    let ttl = o.ttl_secs.or(o.ttl_days.map(|d| d * 86_400)).or(node_cfg.cert_ttl_secs).filter(|t| *t > 0);
     let cert = MemberCert {
         version: 1,
         mesh_id: mesh.mesh_id,
@@ -357,9 +410,10 @@ fn admit_body(authority_dir: &Path, body: &JoinRequestBody, o: &AdmitOptions) ->
         roles,
         serial,
         issued_at: now,
-        expires_at: o.ttl_days.map(|d| now + d * 86_400),
+        expires_at: ttl.map(|t| now.saturating_add(t)),
     };
     let signed = sign_member(&identity, &cert)?;
+    ipam.nodes.insert(cert.node_id.to_string(), IssuedNode::from_cert(&cert, ttl));
 
     let seeds = if o.seeds.is_empty() {
         let mut s: Vec<String> = mesh_dataplane::local_endpoints(node_cfg.listen_port)
@@ -451,6 +505,8 @@ pub struct InviteOptions {
     pub roles: Vec<String>,
     pub routes: Vec<Ipv4Net>,
     pub seeds: Vec<String>,
+    /// Durée de vie des certificats émis via cette invitation (secondes).
+    pub cert_ttl_secs: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -505,6 +561,7 @@ pub fn create_invite(authority_dir: &Path, o: &InviteOptions) -> Result<String> 
         max_uses: o.max_uses,
         created_at: now,
         expires_at: now.saturating_add(o.ttl_secs),
+        cert_ttl_secs: o.cert_ttl_secs.filter(|t| *t > 0),
     };
     let invite = mesh_crypto::sign_invite(&identity, &body)?;
     Ok(mesh_core::encode_token(INVITE_PREFIX, &invite)?)
@@ -554,6 +611,7 @@ impl NodeAdmission {
             roles: inv.roles.clone(),
             seeds: inv.seeds.clone(),
             ttl_days: None,
+            ttl_secs: inv.cert_ttl_secs,
         };
         let bundle = admit_body(&self.dir, body, &opts)?;
         if !already {
@@ -571,6 +629,10 @@ impl mesh_dataplane::Admission for NodeAdmission {
         join: &mesh_proto::OnlineJoin,
     ) -> std::result::Result<AdmissionBundle, String> {
         self.admit(body, join).map_err(|e| e.to_string())
+    }
+
+    fn renew(&self, cert: &MemberCert) -> std::result::Result<SignedCert, String> {
+        renew_cert(&self.dir, cert).map_err(|e| format!("{e:#}"))
     }
 }
 
@@ -692,6 +754,10 @@ pub struct LoadedNode {
     pub wg: WgKeys,
     pub cert: SignedCert,
     pub cert_body: MemberCert,
+    /// Dernière liste de révocation valide connue localement (revocations.toml).
+    pub revocations: Option<SignedRevocationList>,
+    /// Présent si CE nœud figure dans la liste de révocation.
+    pub revoked: Option<RevokedEntry>,
     dir: PathBuf,
 }
 
@@ -714,7 +780,9 @@ pub fn load(dir: &Path) -> Result<LoadedNode> {
     if cert_body.identity_key != pk || cert_body.wg_key != wg.public() {
         bail!("le certificat ne correspond pas aux clés locales");
     }
-    Ok(LoadedNode { config, mesh, identity: Arc::new(identity), wg, cert, cert_body, dir: dir.to_path_buf() })
+    let (crl, revocations) = load_revocations(dir, &mesh);
+    let revoked = crl.get(&config.node_id).cloned();
+    Ok(LoadedNode { config, mesh, identity: Arc::new(identity), wg, cert, cert_body, revocations, revoked, dir: dir.to_path_buf() })
 }
 
 impl LoadedNode {
@@ -733,8 +801,207 @@ impl LoadedNode {
             } else {
                 None
             },
+            revocations: self.revocations.clone(),
+            persist: Some(Arc::new(NodeStore::new(self.dir.clone()))),
+            commands: None,
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Révocation / renouvellement (Contrats v3)
+// ---------------------------------------------------------------------------
+
+/// Charge `revocations.toml` ; liste vide (version 0) si absent ou invalide pour ce mesh.
+pub fn load_revocations(dir: &Path, mesh: &MeshParams) -> (RevocationList, Option<SignedRevocationList>) {
+    let path = dir.join(REVOCATIONS_FILE);
+    if let Ok(signed) = read_toml::<SignedRevocationList>(&path)
+        && let Ok(list) = mesh_crypto::verify_revocations(&mesh.authority_key, &mesh.mesh_id, &signed)
+    {
+        return (list, Some(signed));
+    }
+    (RevocationList::empty(mesh.mesh_id), None)
+}
+
+/// Persistance côté nœud (implémente `mesh_dataplane::Persist`) : n'écrit une liste que si elle est
+/// valide (autorité du mesh) et STRICTEMENT plus récente ; remplace le certificat local après renouvellement.
+pub struct NodeStore {
+    dir: PathBuf,
+}
+
+impl NodeStore {
+    pub fn new(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+}
+
+impl mesh_dataplane::Persist for NodeStore {
+    fn save_revocations(&self, crl: &SignedRevocationList) -> std::result::Result<(), String> {
+        save_revocations(&self.dir, crl).map(|_| ()).map_err(|e| format!("{e:#}"))
+    }
+    fn save_cert(&self, cert: &SignedCert) -> std::result::Result<(), String> {
+        write_toml(&self.dir.join(CERT_FILE), cert).map_err(|e| format!("{e:#}"))
+    }
+}
+
+/// Vérifie puis écrit une liste ; retourne `false` si elle n'est pas plus récente que la courante.
+pub fn save_revocations(dir: &Path, crl: &SignedRevocationList) -> Result<bool> {
+    let mesh: MeshParams = read_toml(&dir.join(MESH_FILE))?;
+    let list = mesh_crypto::verify_revocations(&mesh.authority_key, &mesh.mesh_id, crl)
+        .map_err(|e| anyhow!("liste de révocation invalide : {e}"))?;
+    let (cur, _) = load_revocations(dir, &mesh);
+    if list.version <= cur.version {
+        return Ok(false);
+    }
+    write_toml(&dir.join(REVOCATIONS_FILE), crl)?;
+    Ok(true)
+}
+
+fn authority_identity(dir: &Path) -> Result<(MeshParams, DeviceIdentity)> {
+    let mesh: MeshParams = read_toml(&dir.join(MESH_FILE)).map_err(|_| anyhow!("aucun mesh dans {}", dir.display()))?;
+    let identity = load_identity(dir)?;
+    if identity.public() != mesh.authority_key {
+        bail!("ce nœud n'est pas l'autorité du mesh « {} »", mesh.name);
+    }
+    Ok((mesh, identity))
+}
+
+/// Résout une cible (node_id complet, préfixe hex d'au moins 4 caractères, ou nom) vers un NodeId connu de l'IPAM.
+fn resolve_target(ipam: &Ipam, target: &str) -> Result<NodeId> {
+    let t = target.trim();
+    if let Ok(id) = t.parse::<NodeId>() {
+        return Ok(id);
+    }
+    let mut hits: Vec<NodeId> = Vec::new();
+    let lower = t.to_ascii_lowercase();
+    for (k, rec) in &ipam.nodes {
+        let by_name = rec.name == t;
+        let by_prefix = lower.len() >= 4 && k.starts_with(&lower);
+        if (by_name || by_prefix) && let Ok(id) = k.parse::<NodeId>() {
+            hits.push(id);
+        }
+    }
+    hits.dedup();
+    match hits.len() {
+        0 => bail!("nœud inconnu : {t}"),
+        1 => Ok(hits[0]),
+        n => bail!("{t} est ambigu ({n} nœuds) : utilisez le node_id complet"),
+    }
+}
+
+/// Révoque un nœud (autorité uniquement) : nouvelle liste signée (version + 1), écrite sur disque.
+/// Le moteur en marche doit ensuite la diffuser (`EngineCmd::Revocations`).
+pub fn revoke(dir: &Path, target: &str, reason: &str) -> Result<(RevokedEntry, SignedRevocationList)> {
+    let (mesh, identity) = authority_identity(dir)?;
+    let ipam = load_ipam(dir)?;
+    let id = resolve_target(&ipam, target)?;
+    let cfg: NodeConfig = read_toml(&dir.join(NODE_FILE))?;
+    if id == cfg.node_id {
+        bail!("l'autorité ne peut pas se révoquer elle-même");
+    }
+    if !ipam.assigned.contains_key(&id.to_string()) {
+        bail!("nœud inconnu : {target}");
+    }
+    let (cur, _) = load_revocations(dir, &mesh);
+    if cur.is_revoked(&id) {
+        bail!("nœud déjà révoqué");
+    }
+    if cur.entries.len() >= MAX_CRL_ENTRIES {
+        bail!("liste de révocation pleine ({MAX_CRL_ENTRIES} entrées, limite de la phase 1)");
+    }
+    let now = mesh_core::now_secs();
+    let entry = RevokedEntry {
+        node_id: id,
+        reason: reason.chars().take(MAX_REVOCATION_REASON).collect(),
+        revoked_at: now,
+    };
+    let mut entries = cur.entries.clone();
+    entries.push(entry.clone());
+    let list = RevocationList { mesh_id: mesh.mesh_id, version: cur.version + 1, entries, issued_at: now };
+    let signed = mesh_crypto::sign_revocations(&identity, &list)?;
+    write_toml(&dir.join(REVOCATIONS_FILE), &signed)?;
+    Ok((entry, signed))
+}
+
+#[derive(Clone, Debug)]
+pub struct NodeRecord {
+    pub name: String,
+    pub node_id: NodeId,
+    pub mesh_ip: Ipv4Addr,
+    pub serial: u64,
+    pub expires_at: Option<u64>,
+    pub revoked: bool,
+}
+
+/// Certificats émis par l'autorité (`mesh nodes`).
+pub fn list_nodes(dir: &Path) -> Result<Vec<NodeRecord>> {
+    let (mesh, _) = authority_identity(dir)?;
+    let ipam = load_ipam(dir)?;
+    let (crl, _) = load_revocations(dir, &mesh);
+    let mut v: Vec<NodeRecord> = ipam
+        .nodes
+        .iter()
+        .filter_map(|(k, r)| {
+            let node_id = k.parse::<NodeId>().ok()?;
+            Some(NodeRecord {
+                name: r.name.clone(),
+                node_id,
+                mesh_ip: r.mesh_ip,
+                serial: r.serial,
+                expires_at: r.expires_at,
+                revoked: crl.is_revoked(&node_id),
+            })
+        })
+        .collect();
+    v.sort_by_key(|a| a.mesh_ip);
+    Ok(v)
+}
+
+/// Renouvellement côté autorité pour un certificat courant DÉJÀ vérifié (signature, mesh, non
+/// expiré, preuve de possession). Même node_id / IP / clés / routes / rôles (ceux de l'IPAM, pas ceux
+/// du certificat présenté), nouvelle série, nouvelle échéance (même politique de durée qu'à l'émission).
+/// Refuse les nœuds révoqués ou inconnus.
+pub fn renew_cert(dir: &Path, presented: &MemberCert) -> Result<SignedCert> {
+    let (mesh, identity) = authority_identity(dir)?;
+    let (crl, _) = load_revocations(dir, &mesh);
+    if let Some(e) = crl.get(&presented.node_id) {
+        bail!("nœud révoqué (motif : {})", e.reason);
+    }
+    let mut ipam = load_ipam(dir)?;
+    let key = presented.node_id.to_string();
+    if ipam.assigned.get(&key) != Some(&presented.mesh_ip) {
+        bail!("nœud inconnu de l'autorité");
+    }
+    // Les certificats antérieurs à la v3 n'ont pas d'enregistrement : on le reconstruit depuis le
+    // certificat présenté (signé par nous), avec la durée de vie qu'il avait.
+    let rec = ipam.nodes.get(&key).cloned().unwrap_or_else(|| {
+        let ttl = presented.expires_at.map(|e| e.saturating_sub(presented.issued_at));
+        IssuedNode::from_cert(presented, ttl)
+    });
+    if rec.identity_key != presented.identity_key || rec.wg_key != presented.wg_key {
+        bail!("clés différentes de celles enregistrées");
+    }
+    let now = mesh_core::now_secs();
+    let serial = ipam.next_serial;
+    ipam.next_serial += 1;
+    let cert = MemberCert {
+        version: 1,
+        mesh_id: mesh.mesh_id,
+        node_id: presented.node_id,
+        name: rec.name.clone(),
+        identity_key: rec.identity_key,
+        wg_key: rec.wg_key,
+        mesh_ip: rec.mesh_ip,
+        routes: rec.routes.clone(),
+        roles: rec.roles.clone(),
+        serial,
+        issued_at: now,
+        expires_at: rec.ttl_secs.filter(|t| *t > 0).map(|t| now.saturating_add(t)),
+    };
+    let signed = sign_member(&identity, &cert)?;
+    ipam.nodes.insert(key, IssuedNode::from_cert(&cert, rec.ttl_secs));
+    write_toml(&dir.join(IPAM_FILE), &ipam)?;
+    Ok(signed)
 }
 
 pub fn status_file(dir: &Path) -> PathBuf {
@@ -856,7 +1123,7 @@ mod tests {
         let (a, other, b, c) = (tmp(), tmp(), tmp(), tmp());
         init(&a, "m");
         init(&other, "m");
-        let o = InviteOptions { ttl_secs: 60, max_uses: 1, roles: vec!["x".into()], routes: vec![], seeds: vec!["1.2.3.4:5".into()] };
+        let o = InviteOptions { ttl_secs: 60, max_uses: 1, roles: vec!["x".into()], routes: vec![], seeds: vec!["1.2.3.4:5".into()], cert_ttl_secs: None };
         let inv = create_invite(&a, &o).unwrap();
         assert!(inv.starts_with("rminv1."));
         let adm = NodeAdmission::new(a.clone());
@@ -882,5 +1149,91 @@ mod tests {
         assert!(adm.admit_online(&body_c, &j_exp).is_err());
         // non-autorité ne peut pas créer d'invitation
         assert!(create_invite(&b, &o).is_err());
+    }
+
+    fn enroll(a: &Path, b: &Path, name: &str, ttl_secs: Option<u64>) -> MemberCert {
+        let req = create_join_request(b, name, 51820).unwrap();
+        let (cert, tok) = admit(a, &req, &AdmitOptions { ttl_secs, ..Default::default() }).unwrap();
+        join(b, &tok).unwrap();
+        cert
+    }
+
+    #[test]
+    fn revoke_flow_persistence_and_refusals() {
+        use mesh_dataplane::{Admission, Persist};
+        let (a, b, c) = (tmp(), tmp(), tmp());
+        init(&a, "m");
+        let cb = enroll(&a, &b, "bob", None);
+        let cc = enroll(&a, &c, "carol", None);
+        assert!(load(&b).unwrap().revoked.is_none());
+
+        // nom, préfixe, inconnu, soi-même
+        assert!(revoke(&a, "nobody", "x").is_err());
+        let self_id = load(&a).unwrap().config.node_id.to_string();
+        assert!(revoke(&a, &self_id, "x").unwrap_err().to_string().contains("elle-même"));
+        let (e, signed) = revoke(&a, "bob", "téléphone perdu").unwrap();
+        assert_eq!(e.node_id, cb.node_id);
+        assert!(revoke(&a, &cb.node_id.to_string(), "x").unwrap_err().to_string().contains("déjà"));
+        let (e2, signed2) = revoke(&a, &cc.node_id.to_string()[..8], &"r".repeat(200)).unwrap();
+        assert_eq!(e2.reason.chars().count(), MAX_REVOCATION_REASON);
+        let na = load(&a).unwrap();
+        let list = na.revocations.as_ref().unwrap().decode_unverified().unwrap();
+        assert_eq!((list.version, list.entries.len()), (2, 2));
+
+        // l'autorité refuse admission et renouvellement d'un révoqué
+        let req = create_join_request(&b, "bob", 51820).unwrap();
+        assert!(admit(&a, &req, &AdmitOptions::default()).unwrap_err().to_string().contains("révoqué"));
+        assert!(NodeAdmission::new(a.clone()).renew(&cb).unwrap_err().contains("révoqué"));
+
+        // côté B : persistance monotone, rejet d'une liste d'une autre autorité, détection de l'auto-révocation
+        let store = NodeStore::new(b.clone());
+        assert!(load(&b).unwrap().revoked.is_none());
+        store.save_revocations(&signed2).unwrap(); // v2 : contient B
+        let nb = load(&b).unwrap();
+        assert_eq!(nb.revoked.as_ref().map(|e| e.node_id), Some(cb.node_id));
+        store.save_revocations(&signed).unwrap(); // version inférieure : ignorée sans erreur
+        assert_eq!(load(&b).unwrap().revocations.unwrap().decode_unverified().unwrap().version, 2);
+        let other = tmp();
+        init(&other, "m");
+        enroll(&other, &tmp(), "z", None);
+        let (_, foreign) = revoke(&other, "z", "x").unwrap();
+        assert!(store.save_revocations(&foreign).is_err());
+    }
+
+    #[test]
+    fn renewal_policy() {
+        use mesh_dataplane::Admission;
+        let (a, b) = (tmp(), tmp());
+        init(&a, "m");
+        let c1 = enroll(&a, &b, "bob", Some(60));
+        assert_eq!(c1.expires_at, Some(c1.issued_at + 60));
+        let adm = NodeAdmission::new(a.clone());
+        let tok = adm.renew(&c1).unwrap();
+        let c2 = tok.decode_unverified().unwrap();
+        assert!(c2.serial > c1.serial);
+        assert_eq!((c2.node_id, c2.mesh_ip, c2.identity_key, c2.wg_key), (c1.node_id, c1.mesh_ip, c1.identity_key, c1.wg_key));
+        assert_eq!(c2.expires_at.unwrap() - c2.issued_at, 60, "même politique de durée");
+        // l'ancien certificat peut encore renouveler mais NE ressuscite pas de privilèges : champs pris dans l'IPAM
+        assert!(adm.renew(&c1).is_ok());
+        // inconnu : refusé
+        let fake = MemberCert { node_id: NodeId::random().unwrap(), ..c1.clone() };
+        assert!(adm.renew(&fake).unwrap_err().contains("inconnu"));
+        // clés différentes : refusé
+        let wrong = MemberCert { wg_key: Key32([1; 32]), ..c1.clone() };
+        assert!(adm.renew(&wrong).is_err());
+        // nœud non autorité
+        assert!(renew_cert(&b, &c1).is_err());
+        // TTL par défaut de l'autorité (node.toml) et via invitation
+        let mut cfg: NodeConfig = read_toml(&a.join(NODE_FILE)).unwrap();
+        cfg.cert_ttl_secs = Some(3600);
+        write_toml(&a.join(NODE_FILE), &cfg).unwrap();
+        let e = tmp();
+        let c3 = enroll(&a, &e, "eve", None);
+        assert_eq!(c3.expires_at, Some(c3.issued_at + 3600));
+        // liste des nœuds
+        let nodes = list_nodes(&a).unwrap();
+        assert_eq!(nodes.len(), 3);
+        assert!(nodes.iter().any(|n| n.name == "bob" && n.serial >= c2.serial));
+        assert!(nodes.iter().all(|n| !n.revoked));
     }
 }

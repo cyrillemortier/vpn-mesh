@@ -22,7 +22,31 @@ pub enum Request {
     Down,
     Join { invite: String, name: Option<String> },
     Leave,
-    InviteCreate { ttl_secs: u64, max_uses: u32, routes: Vec<Ipv4Net>, roles: Vec<String> },
+    InviteCreate {
+        ttl_secs: u64,
+        max_uses: u32,
+        routes: Vec<Ipv4Net>,
+        roles: Vec<String>,
+        /// Durée de vie (secondes) des certificats émis via l'invitation ; absent : politique de l'autorité.
+        #[serde(default)]
+        cert_ttl_secs: Option<u64>,
+    },
+    /// Autorité : révoque un nœud (node_id complet/préfixe ou nom).
+    Revoke { target: String, #[serde(default)] reason: Option<String> },
+    /// Autorité : liste des certificats émis.
+    Nodes,
+}
+
+/// Une ligne de `mesh nodes`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct NodeInfo {
+    pub name: String,
+    pub node_id: String,
+    pub mesh_ip: std::net::Ipv4Addr,
+    pub serial: u64,
+    #[serde(default)]
+    pub expires_at: Option<u64>,
+    pub revoked: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -34,6 +58,8 @@ pub struct Response {
     pub status: Option<DaemonStatus>,
     #[serde(default)]
     pub token: Option<String>,
+    #[serde(default)]
+    pub nodes: Option<Vec<NodeInfo>>,
 }
 
 impl Response {
@@ -47,7 +73,7 @@ impl Response {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DaemonStatus {
-    /// "needs-join" | "stopped" | "starting" | "running" | "error"
+    /// "needs-join" | "stopped" | "starting" | "running" | "revoked" | "error"
     pub state: String,
     #[serde(default)]
     pub error: Option<String>,
@@ -278,7 +304,13 @@ mod tests {
         srv.await.unwrap().unwrap();
         let e = call(&ep, &Request::Up).await.unwrap_err();
         assert!(e.to_string().contains("le démon ne tourne pas"));
-        let j = serde_json::to_string(&Request::InviteCreate { ttl_secs: 1, max_uses: 1, routes: vec![], roles: vec![] }).unwrap();
+        let j = serde_json::to_string(&Request::InviteCreate { ttl_secs: 1, max_uses: 1, routes: vec![], roles: vec![], cert_ttl_secs: None }).unwrap();
         assert!(j.contains("\"cmd\":\"invite-create\""));
+        // compatibilité : un ancien client n'envoie pas cert_ttl_secs / reason
+        let old: Request = serde_json::from_str(r#"{"cmd":"invite-create","ttl_secs":1,"max_uses":1,"routes":[],"roles":[]}"#).unwrap();
+        assert!(matches!(old, Request::InviteCreate { cert_ttl_secs: None, .. }));
+        let r: Request = serde_json::from_str(r#"{"cmd":"revoke","target":"bob"}"#).unwrap();
+        assert_eq!(r, Request::Revoke { target: "bob".into(), reason: None });
+        assert_eq!(serde_json::to_string(&Request::Nodes).unwrap(), r#"{"cmd":"nodes"}"#);
     }
 }

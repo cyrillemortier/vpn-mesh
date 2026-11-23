@@ -9,7 +9,7 @@
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use mesh_core::{
-    Invite, InviteBody, JoinRequest, JoinRequestBody, Key32, MeshParams, MemberCert, MeshId, Sig64, SignedCert, ByteBuf,
+    Invite, InviteBody, JoinRequest, RevocationList, SignedRevocationList, MAX_CRL_ENTRIES, JoinRequestBody, Key32, MeshParams, MemberCert, MeshId, Sig64, SignedCert, ByteBuf,
     from_cbor, random_bytes, sig_context, to_cbor,
 };
 
@@ -213,6 +213,34 @@ pub fn verify_invite_for(invite: &Invite, mesh: &MeshParams, now_secs: u64) -> R
     Ok(body)
 }
 
+// ---------------------------------------------------------------------------
+// Listes de révocation
+// ---------------------------------------------------------------------------
+
+pub fn sign_revocations(authority: &DeviceIdentity, list: &RevocationList) -> Result<SignedRevocationList> {
+    let body = to_cbor(list)?;
+    let signature = authority.sign(sig_context::REVOCATION_LIST, &body);
+    Ok(SignedRevocationList { body: ByteBuf(body), signature })
+}
+
+/// Vérifie signature (clé d'autorité du mesh), mesh_id et taille ; retourne la liste décodée.
+/// La monotonie de `version` est vérifiée par l'appelant, qui connaît la version courante.
+pub fn verify_revocations(
+    authority_key: &Key32,
+    mesh_id: &MeshId,
+    signed: &SignedRevocationList,
+) -> Result<RevocationList> {
+    verify(authority_key, sig_context::REVOCATION_LIST, &signed.body.0, &signed.signature)?;
+    let list: RevocationList = from_cbor(&signed.body.0)?;
+    if &list.mesh_id != mesh_id {
+        return Err(CryptoError::WrongMesh);
+    }
+    if list.entries.len() > MAX_CRL_ENTRIES {
+        return Err(CryptoError::Format(format!("plus de {MAX_CRL_ENTRIES} entrées")));
+    }
+    Ok(list)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,6 +282,53 @@ mod tests {
         let last = tampered.body.0.len() - 1;
         tampered.body.0[last] ^= 1;
         assert!(verify_cert(&auth.public(), &mesh, &tampered, 10).is_err());
+    }
+
+    #[test]
+    fn revocation_list_sign_verify() {
+        use mesh_core::RevokedEntry;
+        let auth = DeviceIdentity::generate().unwrap();
+        let mesh = MeshId([1; 16]);
+        let list = RevocationList {
+            mesh_id: mesh,
+            version: 3,
+            entries: vec![RevokedEntry { node_id: NodeId([9; 16]), reason: "volé".into(), revoked_at: 5 }],
+            issued_at: 5,
+        };
+        let signed = sign_revocations(&auth, &list).unwrap();
+        let got = verify_revocations(&auth.public(), &mesh, &signed).unwrap();
+        assert_eq!(got, list);
+        assert!(got.is_revoked(&NodeId([9; 16])) && !got.is_revoked(&NodeId([8; 16])));
+        // autorité étrangère
+        let other = DeviceIdentity::generate().unwrap();
+        assert!(verify_revocations(&other.public(), &mesh, &signed).is_err());
+        let foreign = sign_revocations(&other, &list).unwrap();
+        assert!(verify_revocations(&auth.public(), &mesh, &foreign).is_err());
+        // autre mesh
+        assert!(matches!(
+            verify_revocations(&auth.public(), &MeshId([2; 16]), &signed),
+            Err(CryptoError::WrongMesh)
+        ));
+        // altération
+        let mut t = signed.clone();
+        let last = t.body.0.len() - 1;
+        t.body.0[last] ^= 1;
+        assert!(verify_revocations(&auth.public(), &mesh, &t).is_err());
+        // séparation de domaine : un certificat ne vaut pas une liste
+        let as_cert_sig = SignedRevocationList {
+            body: signed.body.clone(),
+            signature: auth.sign(sig_context::MEMBER_CERT, &signed.body.0),
+        };
+        assert!(verify_revocations(&auth.public(), &mesh, &as_cert_sig).is_err());
+        // trop d'entrées
+        let big = RevocationList {
+            entries: (0..=MAX_CRL_ENTRIES)
+                .map(|i| RevokedEntry { node_id: NodeId([i as u8; 16]), reason: String::new(), revoked_at: 0 })
+                .collect(),
+            ..list
+        };
+        let signed_big = sign_revocations(&auth, &big).unwrap();
+        assert!(verify_revocations(&auth.public(), &mesh, &signed_big).is_err());
     }
 
     #[test]
@@ -305,6 +380,7 @@ mod tests {
             max_uses: 1,
             created_at: 0,
             expires_at,
+            cert_ttl_secs: None,
         }
     }
 

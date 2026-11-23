@@ -57,6 +57,9 @@ enum Cmd {
         seeds: Vec<String>,
         #[arg(long)]
         ttl_days: Option<u64>,
+        /// Durée de vie en secondes (prioritaire sur --ttl-days)
+        #[arg(long)]
+        ttl_secs: Option<u64>,
     },
     /// Applique un token d'admission (hors ligne)
     Apply { token: String },
@@ -84,6 +87,23 @@ enum Cmd {
         routes: Vec<Ipv4Net>,
         #[arg(long = "role")]
         roles: Vec<String>,
+        /// Durée de vie des certificats émis (30d, 12h, 60s…), renouvelés automatiquement.
+        /// Défaut : politique de l'autorité (`cert_ttl_secs` de node.toml), sinon sans expiration
+        /// (30d recommandé).
+        #[arg(long)]
+        cert_ttl: Option<String>,
+    },
+    /// Révoque un nœud (autorité uniquement, via le démon)
+    Revoke {
+        /// node_id (complet ou préfixe d'au moins 4 caractères) ou nom du nœud
+        target: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Liste les certificats émis par l'autorité (via le démon)
+    Nodes {
+        #[arg(long)]
+        json: bool,
     },
     /// Exécute le démon au premier plan (systemd, container)
     Daemon,
@@ -142,8 +162,8 @@ fn run(cli: Cli) -> Result<()> {
             println!("{token}");
             Ok(())
         }
-        Cmd::Admit { token, ip, routes, seeds, ttl_days } => {
-            let (cert, bundle) = mesh_node::admit(&dir, &token, &AdmitOptions { ip, routes, roles: vec![], seeds, ttl_days })?;
+        Cmd::Admit { token, ip, routes, seeds, ttl_days, ttl_secs } => {
+            let (cert, bundle) = mesh_node::admit(&dir, &token, &AdmitOptions { ip, routes, roles: vec![], seeds, ttl_days, ttl_secs })?;
             eprintln!("Nœud admis : {} ({}) -> {} (série {})", cert.name, cert.node_id.short(), cert.mesh_ip, cert.serial);
             eprintln!("Transmettez ce token au nœud (`mesh join`) :");
             println!("{bundle}");
@@ -180,13 +200,20 @@ fn run(cli: Cli) -> Result<()> {
             eprintln!("Mesh arrêté.");
             Ok(())
         }
-        Cmd::Invite { ttl, uses, routes, roles } => {
+        Cmd::Invite { ttl, uses, routes, roles, cert_ttl } => {
             let ttl_secs = parse_ttl(&ttl)?;
-            let r = ipc(&ep, Request::InviteCreate { ttl_secs, max_uses: uses, routes, roles })?;
+            let cert_ttl_secs = cert_ttl.as_deref().map(parse_ttl).transpose()?;
+            let r = ipc(&ep, Request::InviteCreate { ttl_secs, max_uses: uses, routes, roles, cert_ttl_secs })?;
             eprintln!("Invitation valable {ttl}, {uses} utilisation(s). Sur l'autre nœud : `mesh join <invitation>`");
             println!("{}", r.token.unwrap_or_default());
             Ok(())
         }
+        Cmd::Revoke { target, reason } => {
+            ipc(&ep, Request::Revoke { target: target.clone(), reason })?;
+            eprintln!("Nœud « {target} » révoqué : la liste est diffusée aux pairs connectés.");
+            Ok(())
+        }
+        Cmd::Nodes { json } => nodes(&ep, json),
         Cmd::Show => show(&dir),
         Cmd::Status { json } => status(&ep, json),
         Cmd::Daemon => daemon(dir, ep),
@@ -215,6 +242,38 @@ fn ipc(endpoint: &str, req: Request) -> Result<Response> {
     Ok(r)
 }
 
+fn nodes(endpoint: &str, json: bool) -> Result<()> {
+    let r = ipc(endpoint, Request::Nodes)?;
+    let list = r.nodes.unwrap_or_default();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&list)?);
+        return Ok(());
+    }
+    let now = mesh_core::now_secs();
+    println!("{:<16} {:<15} {:<34} {:>6} {:<22} ÉTAT", "NOM", "IP MESH", "NODE_ID", "SÉRIE", "EXPIRE");
+    for n in &list {
+        let exp = match n.expires_at {
+            None => "jamais".to_string(),
+            Some(e) if e <= now => "expiré".to_string(),
+            Some(e) => format!("dans {}", human_span(e - now)),
+        };
+        println!("{:<16} {:<15} {:<34} {:>6} {:<22} {}", n.name, n.mesh_ip, n.node_id, n.serial, exp, if n.revoked { "RÉVOQUÉ" } else { "actif" });
+    }
+    Ok(())
+}
+
+fn human_span(secs: u64) -> String {
+    if secs < 120 {
+        format!("{secs}s")
+    } else if secs < 7200 {
+        format!("{}m", secs / 60)
+    } else if secs < 172_800 {
+        format!("{}h", secs / 3600)
+    } else {
+        format!("{}j", secs / 86_400)
+    }
+}
+
 fn show(dir: &std::path::Path) -> Result<()> {
     let n = mesh_node::load(dir)?;
     let c = &n.cert_body;
@@ -236,6 +295,9 @@ fn show(dir: &std::path::Path) -> Result<()> {
     println!("Clé WG    : {}", c.wg_key);
     println!("Port UDP  : {}", n.config.listen_port);
     println!("Autorité  : {}", if n.mesh.authority_key == c.identity_key { "oui" } else { "non" });
+    if let Some(r) = &n.revoked {
+        println!("RÉVOQUÉ   : {}", if r.reason.is_empty() { "(motif non précisé)" } else { &r.reason });
+    }
     if !n.config.seeds.is_empty() {
         println!("Seeds     : {}", n.config.seeds.join(", "));
     }
@@ -275,6 +337,7 @@ fn status(endpoint: &str, json: bool) -> Result<()> {
         "stopped" => "arrêté (`mesh up`)",
         "starting" => "démarrage",
         "running" => "actif",
+        "revoked" => "RÉVOQUÉ par l'autorité",
         _ => "erreur",
     };
     println!("Démon : {label}{}", if ds.is_authority { " [autorité]" } else { "" });

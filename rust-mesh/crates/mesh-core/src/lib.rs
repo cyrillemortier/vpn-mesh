@@ -38,6 +38,8 @@ pub mod sig_context {
     pub const CONTROL: &[u8] = b"rust-mesh/control/v1\0";
     pub const INVITE: &[u8] = b"rust-mesh/invite/v1\0";
     pub const JOIN_ONLINE: &[u8] = b"rust-mesh/join-online/v1\0";
+    pub const REVOCATION_LIST: &[u8] = b"rust-mesh/revocation-list/v1\0";
+    pub const RENEW: &[u8] = b"rust-mesh/renew/v1\0";
 }
 
 // ---------------------------------------------------------------------------
@@ -395,6 +397,10 @@ pub struct InviteBody {
     pub max_uses: u32,
     pub created_at: u64,
     pub expires_at: u64,
+    /// Durée de vie (secondes) des certificats émis via cette invitation
+    /// (absent : politique par défaut de l'autorité, sinon pas d'expiration).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_ttl_secs: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -411,6 +417,60 @@ impl Invite {
 }
 
 pub const INVITE_PREFIX: &str = "rminv1.";
+
+// ---------------------------------------------------------------------------
+// Révocation (Contrats v3)
+// ---------------------------------------------------------------------------
+
+/// Nombre maximal d'entrées d'une liste de révocation (tient dans un datagramme UDP).
+pub const MAX_CRL_ENTRIES: usize = 200;
+/// Longueur maximale (caractères) du motif d'une révocation.
+pub const MAX_REVOCATION_REASON: usize = 64;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RevokedEntry {
+    pub node_id: NodeId,
+    pub reason: String,
+    pub revoked_at: u64,
+}
+
+/// Liste de révocation : instantané COMPLET et versionné (la version la plus
+/// haute remplace les précédentes).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RevocationList {
+    pub mesh_id: MeshId,
+    /// Strictement croissante : une liste n'est acceptée que si sa version dépasse la courante.
+    pub version: u64,
+    pub entries: Vec<RevokedEntry>,
+    pub issued_at: u64,
+}
+
+impl RevocationList {
+    /// Liste vide (version 0), état initial de tout nœud.
+    pub fn empty(mesh_id: MeshId) -> Self {
+        Self { mesh_id, version: 0, entries: Vec::new(), issued_at: 0 }
+    }
+    pub fn get(&self, id: &NodeId) -> Option<&RevokedEntry> {
+        self.entries.iter().find(|e| &e.node_id == id)
+    }
+    pub fn is_revoked(&self, id: &NodeId) -> bool {
+        self.get(id).is_some()
+    }
+}
+
+/// Liste signée par l'autorité (contexte REVOCATION_LIST), sur les octets CBOR exacts.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SignedRevocationList {
+    pub body: ByteBuf,
+    pub signature: Sig64,
+}
+
+impl SignedRevocationList {
+    /// Décode le corps SANS vérifier la signature.
+    pub fn decode_unverified(&self) -> Result<RevocationList> {
+        from_cbor(&self.body.0)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Tokens texte (copier/coller, QR code, lien…)

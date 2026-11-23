@@ -12,7 +12,7 @@ use tun_rs::AsyncDevice;
 use crate::pump::Event;
 use crate::state::{PacketIo, State};
 use crate::status::{Status, write_status_file};
-use crate::{EngineConfig, RouteSink};
+use crate::{EngineCmd, EngineConfig, RouteSink};
 
 struct NetIo<'a> {
     udp: &'a UdpSocket,
@@ -65,6 +65,16 @@ async fn resolve_seeds(seeds: &[String], ipv4_only: bool) -> Vec<SocketAddr> {
     v
 }
 
+async fn next_cmd(rx: &mut Option<mpsc::UnboundedReceiver<EngineCmd>>) -> EngineCmd {
+    match rx {
+        Some(r) => match r.recv().await {
+            Some(c) => c,
+            None => std::future::pending().await,
+        },
+        None => std::future::pending().await,
+    }
+}
+
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -74,7 +84,7 @@ impl Drop for AbortOnDrop {
 
 impl Engine {
     pub async fn run(
-        cfg: EngineConfig,
+        mut cfg: EngineConfig,
         tun: AsyncDevice,
         udp: UdpSocket,
         routes: Arc<dyn RouteSink>,
@@ -88,6 +98,7 @@ impl Engine {
         let ipv4_only = local.is_ipv4();
         let seeds = cfg.seeds.clone();
         let status_file = cfg.status_file.clone();
+        let mut cmd_rx = cfg.commands.take();
         let mut state = State::new(cfg, routes, port, crate::local_endpoints(port))?;
 
         let (seed_tx, mut seed_rx) = mpsc::channel::<Vec<SocketAddr>>(2);
@@ -132,8 +143,9 @@ impl Engine {
 
         info!(port, "moteur démarré");
         let mut io_err: Option<anyhow::Error> = None;
+        let mut revoked: Option<String> = state.self_revoked().map(str::to_string);
 
-        if !*shutdown.borrow() {
+        if !*shutdown.borrow() && revoked.is_none() {
             loop {
                 tokio::select! {
                     r = tun.recv(&mut tun_buf), if !fast => match r {
@@ -184,9 +196,19 @@ impl Engine {
                         }
                     },
                     Some(a) = seed_rx.recv() => state.set_seed_addrs(a),
+                    cmd = next_cmd(&mut cmd_rx) => match cmd {
+                        EngineCmd::Revocations(crl) => {
+                            let mut io = NetIo { udp: &udp, tun: &tun, offload: fast };
+                            state.apply_crl(crl, None, &mut io);
+                        }
+                    },
                     r = shutdown.changed() => {
                         if r.is_err() || *shutdown.borrow() { break; }
                     },
+                }
+                if let Some(r) = state.self_revoked() {
+                    revoked = Some(r.to_string());
+                    break;
                 }
             }
         }
@@ -202,9 +224,10 @@ impl Engine {
         }
         status.send_replace(s);
         info!("moteur arrêté");
-        match io_err {
-            Some(e) => Err(e),
-            None => Ok(()),
+        match (io_err, revoked) {
+            (Some(e), _) => Err(e),
+            (None, Some(reason)) => Err(anyhow::Error::new(crate::Revoked { reason })),
+            (None, None) => Ok(()),
         }
     }
 }

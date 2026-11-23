@@ -9,7 +9,7 @@ use std::time::Instant;
 use boringtun::noise::handshake::parse_handshake_anon;
 use boringtun::noise::{Packet, Tunn, TunnResult};
 use ipnet::Ipv4Net;
-use mesh_core::{MemberCert, MeshParams, NodeId, SignedCert};
+use mesh_core::{MemberCert, MeshParams, NodeId, RevocationList, SignedCert, SignedRevocationList};
 use mesh_crypto::DeviceIdentity;
 use mesh_crypto::x25519::{PublicKey, StaticSecret};
 use mesh_proto::{Hello, MAX_ENDPOINTS, MAX_HINTS, Message, PeerHint, VerifiedHello};
@@ -63,7 +63,18 @@ pub struct State {
     sink_routes: Option<Vec<Ipv4Net>>,
     admission: Option<Arc<dyn crate::Admission>>,
     join_limits: HashMap<std::net::IpAddr, (Instant, u32)>,
+    /// Liste de révocation appliquée (vide = version 0) et sa forme signée (à relayer).
+    crl: RevocationList,
+    crl_signed: Option<SignedRevocationList>,
+    crl_sent: HashMap<NodeId, Instant>,
+    persist: Option<Arc<dyn crate::Persist>>,
+    self_revoked: Option<String>,
+    renew_next: Instant,
+    renew_backoff: u64,
 }
+
+const RENEW_BACKOFF_MIN: u64 = 5;
+const RENEW_BACKOFF_MAX: u64 = 300;
 
 fn is_cookie_reply(d: &[u8]) -> bool {
     d.len() == 64 && d[0] == 3
@@ -80,6 +91,15 @@ impl State {
             .cert
             .decode_unverified()
             .map_err(|e| anyhow::anyhow!("certificat local illisible : {e}"))?;
+        let mut crl = RevocationList::empty(cfg.mesh.mesh_id);
+        let mut crl_signed = None;
+        if let Some(sc) = cfg.revocations
+            && let Ok(l) = mesh_crypto::verify_revocations(&cfg.mesh.authority_key, &cfg.mesh.mesh_id, &sc)
+        {
+            crl = l;
+            crl_signed = Some(sc);
+        }
+        let self_revoked = crl.get(&cfg.node_id).map(|e| e.reason.clone());
         let wg_secret = cfg.wg.static_secret();
         let wg_public = PublicKey::from(&wg_secret);
         Ok(Self {
@@ -108,7 +128,24 @@ impl State {
             sink_routes: None,
             admission: cfg.admission,
             join_limits: HashMap::new(),
+            crl,
+            crl_signed,
+            crl_sent: HashMap::new(),
+            persist: cfg.persist,
+            self_revoked,
+            renew_next: Instant::now(),
+            renew_backoff: RENEW_BACKOFF_MIN,
         })
+    }
+
+    /// Motif si ce nœud a appris qu'il est révoqué (le moteur doit alors s'arrêter).
+    pub fn self_revoked(&self) -> Option<&str> {
+        self.self_revoked.as_deref()
+    }
+
+    #[cfg(test)]
+    pub fn crl_version(&self) -> u64 {
+        self.crl.version
     }
 
     pub fn publish(&self) -> Arc<Publish> {
@@ -134,6 +171,11 @@ impl State {
     pub fn any_connected(&self) -> bool {
         let now = Instant::now();
         self.peers.values().any(|p| p.is_connected(now))
+    }
+
+    #[cfg(test)]
+    pub fn own_serial(&self) -> u64 {
+        self.own.serial
     }
 
     #[cfg(test)]
@@ -299,6 +341,21 @@ impl State {
                 self.on_join_request(src, data, io);
                 return;
             }
+            Some(mesh_proto::Kind::Revocations) => {
+                match mesh_proto::open_revocations(data, &self.mesh, mesh_core::now_millis()) {
+                    Ok((_, signed)) => self.apply_crl(signed, Some(src), io),
+                    Err(e) => debug!(%src, error = %e, "Revocations rejeté"),
+                }
+                return;
+            }
+            Some(mesh_proto::Kind::RenewRequest) => {
+                self.on_renew_request(src, data, io);
+                return;
+            }
+            Some(mesh_proto::Kind::RenewResponse) => {
+                self.on_renew_response(data);
+                return;
+            }
             _ => return,
         }
         let v = match mesh_proto::open(data, &self.mesh, mesh_core::now_millis()) {
@@ -318,6 +375,203 @@ impl State {
         self.handle_hello(src, v, out, io);
     }
 
+    // ----------------------------------------------------------- révocation
+
+    fn remove_peer(&mut self, id: &NodeId) -> bool {
+        match self.peers.remove(id) {
+            Some(p) => {
+                self.by_index.remove(&p.index);
+                self.by_wg.remove(&p.cert.wg_key.0);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn send_crl<I: PacketIo>(&mut self, dst: SocketAddr, to: NodeId, io: &mut I) {
+        let Some(crl) = self.crl_signed.clone() else { return };
+        let now = Instant::now();
+        if self.crl_sent.len() > 1024 {
+            self.crl_sent.retain(|_, t| now.duration_since(*t).as_secs() < 3);
+        }
+        if self.crl_sent.get(&to).is_some_and(|t| now.duration_since(*t).as_secs() < 3) {
+            return;
+        }
+        self.crl_sent.insert(to, now);
+        let ts = self.next_ts();
+        match mesh_proto::encode_revocations(&self.identity, self.node_id, ts, &crl) {
+            Ok(pkt) => io.udp(dst, &pkt),
+            Err(e) => debug!(error = %e, "encode revocations"),
+        }
+    }
+
+    /// Applique une liste de révocation signée si elle est valide ET strictement plus récente :
+    /// persiste, relaie aux pairs, puis applique (pairs révoqués retirés, ou arrêt si c'est nous).
+    pub fn apply_crl<I: PacketIo>(&mut self, signed: SignedRevocationList, from: Option<SocketAddr>, io: &mut I) {
+        let list = match mesh_crypto::verify_revocations(&self.mesh.authority_key, &self.mesh.mesh_id, &signed) {
+            Ok(l) => l,
+            Err(e) => {
+                debug!(error = %e, "liste de révocation rejetée");
+                return;
+            }
+        };
+        if list.version <= self.crl.version {
+            return;
+        }
+        if let Some(p) = &self.persist
+            && let Err(e) = p.save_revocations(&signed)
+        {
+            tracing::warn!(error = %e, "écriture de revocations.toml");
+        }
+        info!(version = list.version, entries = list.entries.len(), "liste de révocation mise à jour");
+        self.crl = list;
+        self.crl_signed = Some(signed.clone());
+        // Diffusion d'abord (le révoqué doit apprendre sa révocation), puis application.
+        let ts = self.next_ts();
+        if let Ok(pkt) = mesh_proto::encode_revocations(&self.identity, self.node_id, ts, &signed) {
+            let targets: Vec<SocketAddr> =
+                self.peers.values().filter_map(|p| p.endpoint()).filter(|e| Some(*e) != from).collect();
+            for t in targets {
+                io.udp(t, &pkt);
+            }
+        }
+        if let Some(e) = self.crl.get(&self.node_id) {
+            tracing::error!(reason = %e.reason, "ce nœud est révoqué");
+            self.self_revoked = Some(e.reason.clone());
+        }
+        let revoked: Vec<NodeId> =
+            self.peers.keys().filter(|id| self.crl.is_revoked(id)).copied().collect();
+        if !revoked.is_empty() {
+            for id in revoked {
+                if self.remove_peer(&id) {
+                    info!(peer = %id.short(), "pair révoqué retiré");
+                }
+            }
+            self.refresh_routes();
+        }
+    }
+
+    // ----------------------------------------------------------- renouvellement
+
+    fn needs_renewal(&self, now_s: u64) -> bool {
+        let Some(exp) = self.own.expires_at else { return false };
+        if self.identity.public() == self.mesh.authority_key {
+            return false;
+        }
+        let life = exp.saturating_sub(self.own.issued_at).max(1);
+        exp.saturating_sub(now_s).saturating_mul(3) < life
+    }
+
+    fn maybe_renew<I: PacketIo>(&mut self, io: &mut I) {
+        let now = Instant::now();
+        if now < self.renew_next || !self.needs_renewal(mesh_core::now_secs()) {
+            return;
+        }
+        self.renew_next = now + std::time::Duration::from_secs(self.renew_backoff);
+        self.renew_backoff = (self.renew_backoff * 2).min(RENEW_BACKOFF_MAX);
+        let mut targets: Vec<SocketAddr> = Vec::new();
+        for p in self.peers.values().filter(|p| p.cert.identity_key == self.mesh.authority_key) {
+            targets.extend(p.endpoint());
+            targets.extend(p.candidates.iter().copied());
+        }
+        targets.extend(self.seed_addrs.iter().copied());
+        targets.retain(|a| !self.local_eps.contains(a));
+        targets.dedup();
+        if targets.is_empty() {
+            return;
+        }
+        let ts = self.next_ts();
+        match mesh_proto::encode_renew_request(&self.identity, self.node_id, ts, &self.own_cert) {
+            Ok(pkt) => {
+                info!("certificat bientôt expiré : demande de renouvellement");
+                for t in targets {
+                    io.udp(t, &pkt);
+                }
+            }
+            Err(e) => debug!(error = %e, "encode renew"),
+        }
+    }
+
+    fn on_renew_request<I: PacketIo>(&mut self, src: SocketAddr, data: &[u8], io: &mut I) {
+        let Some(adm) = self.admission.clone() else { return };
+        if !self.join_allowed(src.ip()) {
+            debug!(%src, "RenewRequest : limite de débit");
+            return;
+        }
+        let now = mesh_core::now_millis();
+        let cert = match mesh_proto::open_renew_request(data, &self.mesh, now) {
+            Ok(c) => c,
+            Err(e) => {
+                debug!(%src, error = %e, "RenewRequest rejeté");
+                return;
+            }
+        };
+        let result = if self.crl.is_revoked(&cert.node_id) {
+            Err("nœud révoqué".to_string())
+        } else {
+            adm.renew(&cert)
+        };
+        let result = match result {
+            Ok(c) => {
+                info!(node = %cert.node_id.short(), name = %cert.name, "certificat renouvelé");
+                mesh_proto::RenewResult { cert: Some(c), error: None }
+            }
+            Err(e) => {
+                info!(node = %cert.node_id.short(), error = %e, "renouvellement refusé");
+                mesh_proto::RenewResult { cert: None, error: Some(e) }
+            }
+        };
+        match mesh_proto::encode_renew_response(&self.identity, self.node_id, now, &result) {
+            Ok(pkt) => io.udp(src, &pkt),
+            Err(e) => debug!(error = %e, "RenewResponse"),
+        }
+    }
+
+    fn on_renew_response(&mut self, data: &[u8]) {
+        let r = match mesh_proto::open_renew_response(data, &self.mesh.authority_key, mesh_core::now_millis()) {
+            Ok(r) => r,
+            Err(e) => {
+                debug!(error = %e, "RenewResponse rejeté");
+                return;
+            }
+        };
+        let Some(signed) = r.cert else {
+            tracing::warn!(error = r.error.as_deref().unwrap_or("?"), "renouvellement refusé par l'autorité");
+            return;
+        };
+        let m = match mesh_crypto::verify_cert(
+            &self.mesh.authority_key,
+            &self.mesh.mesh_id,
+            &signed,
+            mesh_core::now_secs(),
+        ) {
+            Ok(m) => m,
+            Err(e) => {
+                debug!(error = %e, "certificat renouvelé invalide");
+                return;
+            }
+        };
+        if m.node_id != self.node_id
+            || m.identity_key != self.identity.public()
+            || m.wg_key != self.own.wg_key
+            || m.mesh_ip != self.own.mesh_ip
+            || m.serial <= self.own.serial
+        {
+            debug!("certificat renouvelé incohérent ou ancien : ignoré");
+            return;
+        }
+        if let Some(p) = &self.persist
+            && let Err(e) = p.save_cert(&signed)
+        {
+            tracing::warn!(error = %e, "écriture de cert.toml");
+        }
+        info!(serial = m.serial, expires_at = ?m.expires_at, "nouveau certificat en service");
+        self.own_cert = signed;
+        self.own = m;
+        self.renew_backoff = RENEW_BACKOFF_MIN;
+        self.renew_next = Instant::now();
+    }
+
     fn note_observed(&mut self, a: SocketAddr) {
         if !valid_endpoint(&a) || self.observed.contains(&a) {
             return;
@@ -333,6 +587,18 @@ impl State {
     fn handle_hello<I: PacketIo>(&mut self, src: SocketAddr, v: VerifiedHello, out: &mut [u8], io: &mut I) {
         let now = Instant::now();
         let VerifiedHello { sender, cert, hello, .. } = v;
+        // Le pair a une liste plus ancienne : on lui envoie la nôtre (même s'il est révoqué :
+        // c'est ainsi qu'il apprend sa révocation).
+        if hello.crl_version < self.crl.version {
+            self.send_crl(src, sender, io);
+        }
+        if self.crl.is_revoked(&sender) {
+            debug!(peer = %sender.short(), "Hello d'un pair révoqué rejeté");
+            if self.remove_peer(&sender) {
+                self.refresh_routes();
+            }
+            return;
+        }
         if !self.mesh.address_space.contains(&cert.mesh_ip) || cert.mesh_ip == self.own.mesh_ip {
             debug!(peer = %sender.short(), "mesh_ip invalide");
             return;
@@ -506,6 +772,7 @@ impl State {
             observed_addr: observed,
             local_endpoints: local,
             hints,
+            crl_version: self.crl.version,
         });
         let ts = self.next_ts();
         match mesh_proto::encode(&self.identity, self.node_id, ts, &msg) {
@@ -577,6 +844,7 @@ impl State {
                 }
             }
         }
+        self.maybe_renew(io);
         // Certificats expirés
         let nows = mesh_core::now_secs();
         let expired: Vec<NodeId> =
@@ -634,6 +902,9 @@ impl State {
             local_endpoints: self.local_eps.clone(),
             peers,
             updated_at: mesh_core::now_secs(),
+            crl_version: self.crl.version,
+            cert_serial: self.own.serial,
+            cert_expires_at: self.own.expires_at,
         }
     }
 
@@ -672,8 +943,35 @@ mod tests {
         addr: SocketAddr,
     }
 
-    fn mk_nodes() -> (Node, Node) {
-        let authority = DeviceIdentity::generate().unwrap();
+    const SEED: [u8; 32] = [42; 32];
+
+    /// Autorité de test : renouvelle en re-signant avec la clé d'autorité.
+    struct TestAdm {
+        mesh: MeshParams,
+        revoked: Vec<NodeId>,
+    }
+    impl crate::Admission for TestAdm {
+        fn admit_online(
+            &self,
+            _: &mesh_core::JoinRequestBody,
+            _: &mesh_proto::OnlineJoin,
+        ) -> Result<mesh_core::AdmissionBundle, String> {
+            Err("non".into())
+        }
+        fn renew(&self, c: &MemberCert) -> Result<SignedCert, String> {
+            if self.revoked.contains(&c.node_id) {
+                return Err("révoqué".into());
+            }
+            let now = mesh_core::now_secs();
+            let n = MemberCert { serial: c.serial + 1, issued_at: now, expires_at: Some(now + 3600), ..c.clone() };
+            let _ = &self.mesh;
+            Ok(mesh_crypto::sign_cert(&DeviceIdentity::from_seed(SEED), &n).unwrap())
+        }
+    }
+
+    /// Nœud 1 = autorité (clé SEED), nœud 2 = membre ; `validity` = (issued_at, expires_at) du nœud 2.
+    fn mk_full(validity: Option<(u64, u64)>) -> (Node, Node, DeviceIdentity, MeshParams) {
+        let authority = DeviceIdentity::from_seed(SEED);
         let mesh = MeshParams {
             version: 1,
             mesh_id: MeshId([1; 16]),
@@ -684,9 +982,13 @@ mod tests {
             created_at: 0,
         };
         let mk = |n: u8, ip: Ipv4Addr, port: u16| {
-            let id = DeviceIdentity::generate().unwrap();
+            let id = if n == 1 { DeviceIdentity::from_seed(SEED) } else { DeviceIdentity::generate().unwrap() };
             let wg = WgKeys::generate().unwrap();
             let node_id = NodeId([n; 16]);
+            let (issued_at, expires_at) = match (n, validity) {
+                (2, Some((i, e))) => (i, Some(e)),
+                _ => (0, None),
+            };
             let cert = MemberCert {
                 version: 1,
                 mesh_id: mesh.mesh_id,
@@ -698,8 +1000,8 @@ mod tests {
                 routes: vec![],
                 roles: vec![],
                 serial: 1,
-                issued_at: 0,
-                expires_at: None,
+                issued_at,
+                expires_at,
             };
             let signed = mesh_crypto::sign_cert(&authority, &cert).unwrap();
             let addr: SocketAddr = format!("192.0.2.{n}:{port}").parse().unwrap();
@@ -712,13 +1014,22 @@ mod tests {
                 seeds: vec![],
                 persistent_keepalive: 25,
                 status_file: None,
-                admission: None,
+                admission: (n == 1)
+                    .then(|| Arc::new(TestAdm { mesh: mesh.clone(), revoked: vec![] }) as Arc<dyn crate::Admission>),
+                revocations: None,
+                persist: None,
+                commands: None,
             };
             let st = State::new(cfg, Arc::new(NoRoutes), port, vec![addr]).unwrap();
             Node { st, io: TestIo::default(), addr }
         };
         let _ = Key32([0; 32]);
-        (mk(1, Ipv4Addr::new(10, 73, 0, 1), 1000), mk(2, Ipv4Addr::new(10, 73, 0, 2), 1000))
+        (mk(1, Ipv4Addr::new(10, 73, 0, 1), 1000), mk(2, Ipv4Addr::new(10, 73, 0, 2), 1000), authority, mesh)
+    }
+
+    fn mk_nodes() -> (Node, Node) {
+        let (a, b, _, _) = mk_full(None);
+        (a, b)
     }
 
     fn pump(a: &mut Node, b: &mut Node) {
@@ -795,5 +1106,150 @@ mod tests {
         b.io.udp.clear();
         b.st.on_udp(a.addr, &hello, &mut out, &mut b.io);
         assert!(b.io.udp.is_empty());
+    }
+
+    fn crl(auth: &DeviceIdentity, mesh: &MeshParams, version: u64, ids: &[NodeId]) -> SignedRevocationList {
+        let list = RevocationList {
+            mesh_id: mesh.mesh_id,
+            version,
+            entries: ids
+                .iter()
+                .map(|n| mesh_core::RevokedEntry { node_id: *n, reason: "test".into(), revoked_at: 1 })
+                .collect(),
+            issued_at: 1,
+        };
+        mesh_crypto::sign_revocations(auth, &list).unwrap()
+    }
+
+    fn connect(a: &mut Node, b: &mut Node) {
+        let hello = a.st.build_hello(false, None).unwrap();
+        a.io.udp.push((b.addr, hello));
+        pump(a, b);
+        assert_eq!((a.st.peer_count(), b.st.peer_count()), (1, 1));
+    }
+
+    #[test]
+    fn revoked_peer_removed_and_hello_rejected() {
+        let (mut a, mut b, auth, mesh) = mk_full(None);
+        connect(&mut a, &mut b);
+        assert_eq!(a.st.publish().snapshot().peers.len(), 1);
+        let b_id = NodeId([2; 16]);
+
+        // forgée par un tiers / version non croissante : sans effet
+        let thief = DeviceIdentity::generate().unwrap();
+        let mut out = vec![0u8; 65536];
+        a.st.apply_crl(crl(&thief, &mesh, 1, &[b_id]), None, &mut a.io);
+        assert_eq!(a.st.peer_count(), 1);
+        assert_eq!(a.st.crl_version(), 0);
+
+        // liste valide : B retiré de la table, table de données republiée, B prévenu
+        let signed = crl(&auth, &mesh, 1, &[b_id]);
+        a.st.apply_crl(signed.clone(), None, &mut a.io);
+        assert_eq!(a.st.peer_count(), 0);
+        assert!(a.st.publish().snapshot().peers.is_empty());
+        assert!(a.st.publish().snapshot().lookup(Ipv4Addr::new(10, 73, 0, 2)).is_none());
+        assert!(a.io.udp.iter().any(|(d, p)| *d == b.addr && mesh_proto::peek_kind(p) == Some(mesh_proto::Kind::Revocations)));
+        // monotonie : une liste de version égale ou inférieure est ignorée
+        a.st.apply_crl(crl(&auth, &mesh, 1, &[]), None, &mut a.io);
+        a.st.apply_crl(crl(&auth, &mesh, 0, &[]), None, &mut a.io);
+        assert_eq!(a.st.crl_version(), 1);
+
+        // le Hello de B (version 0) est rejeté, mais B reçoit la liste et apprend sa révocation
+        a.io.udp.clear();
+        let hello = b.st.build_hello(false, None).unwrap();
+        a.st.on_udp(b.addr, &hello, &mut out, &mut a.io);
+        assert_eq!(a.st.peer_count(), 0);
+        assert_eq!(a.io.udp.len(), 1, "seule la liste est renvoyée, pas de Hello de réponse");
+        let (dst, pkt) = a.io.udp.remove(0);
+        assert_eq!(dst, b.addr);
+        assert!(b.st.self_revoked().is_none());
+        b.st.on_udp(a.addr, &pkt, &mut out, &mut b.io);
+        assert_eq!(b.st.self_revoked(), Some("test"));
+        assert_eq!(b.st.crl_version(), 1);
+    }
+
+    #[test]
+    fn crl_pulled_via_hello_version() {
+        // A connaît la liste, B (membre sain C) non : le Hello de B déclenche l'envoi.
+        let (mut a, mut b, auth, mesh) = mk_full(None);
+        a.st.apply_crl(crl(&auth, &mesh, 4, &[NodeId([9; 16])]), None, &mut a.io);
+        a.io.udp.clear();
+        connect(&mut a, &mut b);
+        assert_eq!(b.st.crl_version(), 4, "B a reçu la liste par le Hello");
+        assert_eq!(b.st.peer_count(), 1);
+    }
+
+    #[test]
+    fn startup_with_own_revocation_is_revoked() {
+        let (a, _b, auth, mesh) = mk_full(None);
+        drop(a);
+        let id = DeviceIdentity::generate().unwrap();
+        let wg = WgKeys::generate().unwrap();
+        let nid = NodeId([7; 16]);
+        let cert = MemberCert {
+            version: 1, mesh_id: mesh.mesh_id, node_id: nid, name: "x".into(), identity_key: id.public(),
+            wg_key: wg.public(), mesh_ip: Ipv4Addr::new(10, 73, 0, 9), routes: vec![], roles: vec![],
+            serial: 1, issued_at: 0, expires_at: None,
+        };
+        let cfg = EngineConfig {
+            mesh: mesh.clone(), node_id: nid, identity: Arc::new(id), wg,
+            cert: mesh_crypto::sign_cert(&auth, &cert).unwrap(), seeds: vec![], persistent_keepalive: 0,
+            status_file: None, admission: None, revocations: Some(crl(&auth, &mesh, 1, &[nid])),
+            persist: None, commands: None,
+        };
+        let st = State::new(cfg, Arc::new(NoRoutes), 1, vec![]).unwrap();
+        assert_eq!(st.self_revoked(), Some("test"));
+    }
+
+    #[test]
+    fn renewal_swaps_cert_and_peers_follow() {
+        let now = mesh_core::now_secs();
+        // cert de B : durée 100 s, il lui en reste 10 -> renouvellement dû
+        let (mut a, mut b, _auth, _mesh) = mk_full(Some((now - 90, now + 10)));
+        connect(&mut a, &mut b);
+        assert_eq!(b.st.own_serial(), 1);
+        let mut out = vec![0u8; 65536];
+        b.io.udp.clear();
+        b.st.on_timer(&mut out, &mut b.io);
+        assert!(
+            b.io.udp.iter().any(|(d, p)| *d == a.addr && mesh_proto::peek_kind(p) == Some(mesh_proto::Kind::RenewRequest)),
+            "demande de renouvellement envoyée à l'autorité"
+        );
+        pump(&mut a, &mut b);
+        assert_eq!(b.st.own_serial(), 2, "nouveau certificat en service");
+        assert_eq!(b.st.status().cert_serial, 2);
+        assert!(b.st.status().cert_expires_at.unwrap() > now + 3000);
+        // les pairs suivent via le Hello (serial supérieur)
+        let h = b.st.build_hello(false, None).unwrap();
+        a.st.on_udp(b.addr, &h, &mut out, &mut a.io);
+        assert_eq!(a.st.peers.get(&NodeId([2; 16])).unwrap().cert.serial, 2);
+        // plus de demande tant que la nouvelle échéance est lointaine
+        b.io.udp.clear();
+        b.st.renew_next = Instant::now();
+        b.st.on_timer(&mut out, &mut b.io);
+        assert!(!b.io.udp.iter().any(|(_, p)| mesh_proto::peek_kind(p) == Some(mesh_proto::Kind::RenewRequest)));
+    }
+
+    #[test]
+    fn renewal_refused_for_revoked_and_forged_response_ignored() {
+        let now = mesh_core::now_secs();
+        let (mut a, mut b, auth, mesh) = mk_full(Some((now - 90, now + 10)));
+        connect(&mut a, &mut b);
+        let b_id = NodeId([2; 16]);
+        // l'autorité révoque B sans que B le sache : la demande est refusée
+        a.st.apply_crl(crl(&auth, &mesh, 1, &[b_id]), None, &mut a.io);
+        a.io.udp.clear();
+        let mut out = vec![0u8; 65536];
+        b.io.udp.clear();
+        b.st.on_timer(&mut out, &mut b.io);
+        pump(&mut b, &mut a);
+        assert_eq!(b.st.own_serial(), 1, "pas de nouveau certificat pour un révoqué");
+        // réponse forgée (signée par un tiers) : ignorée
+        let thief = DeviceIdentity::generate().unwrap();
+        let fake = MemberCert { serial: 9, expires_at: Some(now + 99_999), ..b.st.own.clone() };
+        let r = mesh_proto::RenewResult { cert: Some(mesh_crypto::sign_cert(&thief, &fake).unwrap()), error: None };
+        let pkt = mesh_proto::encode_renew_response(&thief, NodeId([1; 16]), mesh_core::now_millis(), &r).unwrap();
+        b.st.on_udp(a.addr, &pkt, &mut out, &mut b.io);
+        assert_eq!(b.st.own_serial(), 1);
     }
 }

@@ -26,7 +26,38 @@ pub struct EngineConfig {
     pub status_file: Option<PathBuf>,
     /// Présent uniquement sur l'autorité : traite les JoinRequest en ligne.
     pub admission: Option<Arc<dyn Admission>>,
+    /// Liste de révocation persistée au démarrage (déjà vérifiée par l'appelant ; revérifiée ici).
+    pub revocations: Option<mesh_core::SignedRevocationList>,
+    /// Persistance des listes de révocation / certificats renouvelés reçus à chaud.
+    pub persist: Option<Arc<dyn Persist>>,
+    /// Commandes du démon vers le moteur (poussée d'une nouvelle liste sur l'autorité).
+    pub commands: Option<tokio::sync::mpsc::UnboundedReceiver<EngineCmd>>,
 }
+
+pub enum EngineCmd {
+    /// Nouvelle liste (déjà signée et persistée par l'autorité) : l'appliquer et la pousser à tous les pairs.
+    Revocations(mesh_core::SignedRevocationList),
+}
+
+/// Stockage durable côté nœud (écrit avant d'appliquer, pour survivre à un redémarrage).
+pub trait Persist: Send + Sync + 'static {
+    fn save_revocations(&self, crl: &mesh_core::SignedRevocationList) -> Result<(), String>;
+    fn save_cert(&self, cert: &mesh_core::SignedCert) -> Result<(), String>;
+}
+
+/// Erreur renvoyée par `Engine::run` quand ce nœud apprend qu'il est lui-même révoqué.
+#[derive(Debug)]
+pub struct Revoked {
+    pub reason: String,
+}
+
+impl std::fmt::Display for Revoked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ce nœud a été révoqué par l'autorité (motif : {})", self.reason)
+    }
+}
+
+impl std::error::Error for Revoked {}
 
 pub trait Admission: Send + Sync + 'static {
     /// Appelé par le moteur de l'AUTORITÉ sur réception d'un JoinRequest valide
@@ -36,6 +67,12 @@ pub trait Admission: Send + Sync + 'static {
         body: &mesh_core::JoinRequestBody,
         join: &mesh_proto::OnlineJoin,
     ) -> Result<mesh_core::AdmissionBundle, String>;
+
+    /// Renouvellement : `cert` est le certificat courant, déjà vérifié (signature, mesh,
+    /// non expiré, preuve de possession de la clé d'identité). Refuse les nœuds révoqués ou inconnus.
+    fn renew(&self, _cert: &mesh_core::MemberCert) -> Result<mesh_core::SignedCert, String> {
+        Err("renouvellement non supporté".into())
+    }
 }
 
 pub trait RouteSink: Send + Sync + 'static {

@@ -12,7 +12,8 @@
 use std::net::SocketAddr;
 
 use mesh_core::{
-    AdmissionBundle, ByteBuf, Invite, JoinRequest, JoinRequestBody, Key32, MemberCert, MeshParams, NodeId, Sig64, SignedCert, from_cbor, sig_context, to_cbor,
+    AdmissionBundle, ByteBuf, Invite, JoinRequest, JoinRequestBody, Key32, MemberCert, MeshParams, NodeId, RevocationList,
+    Sig64, SignedCert, SignedRevocationList, from_cbor, sig_context, to_cbor,
 };
 use mesh_crypto::DeviceIdentity;
 use serde::{Deserialize, Serialize};
@@ -66,6 +67,24 @@ pub enum Message {
     Hello(Hello),
     JoinRequest(OnlineJoin),
     JoinResponse(JoinResult),
+    /// Liste de révocation signée par l'autorité (Contrats v3).
+    Revocations(SignedRevocationList),
+    RenewRequest(RenewRequest),
+    RenewResponse(RenewResult),
+}
+
+/// Demande de renouvellement : le certificat COURANT du nœud ; l'enveloppe est signée
+/// par sa clé d'identité (contexte RENEW).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RenewRequest {
+    pub cert: SignedCert,
+}
+
+/// Réponse de l'autorité : nouveau certificat ou erreur ; enveloppe signée par la clé d'autorité.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RenewResult {
+    pub cert: Option<SignedCert>,
+    pub error: Option<String>,
 }
 
 /// Demande d'adhésion en ligne : demande signée (preuve de possession) + invitation.
@@ -87,6 +106,9 @@ pub enum Kind {
     Hello,
     JoinRequest,
     JoinResponse,
+    Revocations,
+    RenewRequest,
+    RenewResponse,
 }
 
 /// Type du message d'un paquet de contrôle, SANS aucune vérification
@@ -100,6 +122,9 @@ pub fn peek_kind(packet: &[u8]) -> Option<Kind> {
         Message::Hello(_) => Some(Kind::Hello),
         Message::JoinRequest(_) => Some(Kind::JoinRequest),
         Message::JoinResponse(_) => Some(Kind::JoinResponse),
+        Message::Revocations(_) => Some(Kind::Revocations),
+        Message::RenewRequest(_) => Some(Kind::RenewRequest),
+        Message::RenewResponse(_) => Some(Kind::RenewResponse),
     }
 }
 
@@ -120,6 +145,9 @@ pub struct Hello {
     pub observed_addr: Option<SocketAddr>,
     pub local_endpoints: Vec<SocketAddr>,
     pub hints: Vec<PeerHint>,
+    /// Version de la liste de révocation connue de l'émetteur (0 si inconnue / ancien pair).
+    #[serde(default)]
+    pub crl_version: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -292,6 +320,97 @@ pub fn open_join_response(packet: &[u8], authority_key: &Key32, now_ms: u64) -> 
     Ok(r)
 }
 
+/// Encode une liste de révocation (diffusion). L'enveloppe est signée par la clé d'identité de
+/// l'émetteur, mais l'authenticité repose UNIQUEMENT sur la signature de l'autorité dans la
+/// liste : n'importe quel pair peut relayer.
+pub fn encode_revocations(
+    identity: &DeviceIdentity,
+    sender: NodeId,
+    ts_ms: u64,
+    crl: &SignedRevocationList,
+) -> Result<Vec<u8>> {
+    encode_with(identity, sig_context::CONTROL, sender, ts_ms, &Message::Revocations(crl.clone()))
+}
+
+/// Vérifie la liste (signature de l'autorité, mesh_id, taille). Ne vérifie PAS la monotonie.
+pub fn open_revocations(
+    packet: &[u8],
+    mesh: &MeshParams,
+    now_ms: u64,
+) -> Result<(RevocationList, SignedRevocationList)> {
+    let (_env, msg) = open_envelope(packet, now_ms)?;
+    let Message::Revocations(signed) = msg else {
+        return Err(ProtoError::Decode("Revocations attendu".into()));
+    };
+    let list = mesh_crypto::verify_revocations(&mesh.authority_key, &mesh.mesh_id, &signed)
+        .map_err(|_| ProtoError::BadSignature)?;
+    Ok((list, signed))
+}
+
+/// Demande de renouvellement, signée par la clé d'identité du nœud (contexte RENEW).
+pub fn encode_renew_request(
+    identity: &DeviceIdentity,
+    node_id: NodeId,
+    ts_ms: u64,
+    cert: &SignedCert,
+) -> Result<Vec<u8>> {
+    encode_with(
+        identity,
+        sig_context::RENEW,
+        node_id,
+        ts_ms,
+        &Message::RenewRequest(RenewRequest { cert: cert.clone() }),
+    )
+}
+
+/// Vérifie : certificat courant valide (autorité, mesh, non expiré), émetteur = node_id du
+/// certificat, enveloppe signée par la clé d'identité du certificat.
+pub fn open_renew_request(packet: &[u8], mesh: &MeshParams, now_ms: u64) -> Result<MemberCert> {
+    let (env, msg) = open_envelope(packet, now_ms)?;
+    let Message::RenewRequest(req) = msg else {
+        return Err(ProtoError::Decode("RenewRequest attendu".into()));
+    };
+    let cert = mesh_crypto::verify_cert(&mesh.authority_key, &mesh.mesh_id, &req.cert, now_ms / 1000)
+        .map_err(ProtoError::Cert)?;
+    if cert.node_id != env.sender {
+        return Err(ProtoError::SenderMismatch);
+    }
+    mesh_crypto::verify(
+        &cert.identity_key,
+        sig_context::RENEW,
+        &signed_bytes(&env.sender, env.timestamp_ms, &env.payload.0),
+        &env.signature,
+    )
+    .map_err(|_| ProtoError::BadSignature)?;
+    Ok(cert)
+}
+
+/// Réponse de l'autorité au renouvellement, signée par sa clé d'identité (contexte RENEW).
+pub fn encode_renew_response(
+    authority: &DeviceIdentity,
+    authority_node: NodeId,
+    ts_ms: u64,
+    r: &RenewResult,
+) -> Result<Vec<u8>> {
+    encode_with(authority, sig_context::RENEW, authority_node, ts_ms, &Message::RenewResponse(r.clone()))
+}
+
+/// Vérifie la signature de l'enveloppe avec `authority_key`.
+pub fn open_renew_response(packet: &[u8], authority_key: &Key32, now_ms: u64) -> Result<RenewResult> {
+    let (env, msg) = open_envelope(packet, now_ms)?;
+    let Message::RenewResponse(r) = msg else {
+        return Err(ProtoError::Decode("RenewResponse attendu".into()));
+    };
+    mesh_crypto::verify(
+        authority_key,
+        sig_context::RENEW,
+        &signed_bytes(&env.sender, env.timestamp_ms, &env.payload.0),
+        &env.signature,
+    )
+    .map_err(|_| ProtoError::BadSignature)?;
+    Ok(r)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,6 +455,7 @@ mod tests {
             observed_addr: Some("1.2.3.4:5".parse().unwrap()),
             local_endpoints: vec!["192.168.1.2:51820".parse().unwrap()],
             hints: vec![PeerHint { node_id: NodeId([7; 16]), endpoints: vec![] }],
+            crl_version: 0,
         })
     }
 
@@ -386,6 +506,7 @@ mod tests {
             max_uses: 1,
             created_at: 0,
             expires_at: u64::MAX,
+            cert_ttl_secs: None,
         };
         OnlineJoin { request, invite: mesh_crypto::sign_invite(auth, &ib).unwrap() }
     }
@@ -435,5 +556,69 @@ mod tests {
         assert!(matches!(open_join_response(&pkt, &auth.public(), 5_000), Err(ProtoError::BadSignature)));
         // un Hello n'est pas une réponse
         assert!(open_join_response(&[0xFF, b'R', b'M', 1, 0], &auth.public(), 0).is_err());
+    }
+
+    #[test]
+    fn revocations_roundtrip_and_forgery() {
+        let (auth, mesh, node, _c, id) = setup();
+        let list = RevocationList {
+            mesh_id: mesh.mesh_id,
+            version: 2,
+            entries: vec![mesh_core::RevokedEntry { node_id: NodeId([4; 16]), reason: "x".into(), revoked_at: 1 }],
+            issued_at: 1,
+        };
+        let signed = mesh_crypto::sign_revocations(&auth, &list).unwrap();
+        let pkt = encode_revocations(&node, id, 1_000, &signed).unwrap();
+        assert_eq!(peek_kind(&pkt), Some(Kind::Revocations));
+        assert!(open(&pkt, &mesh, 1_000).is_err());
+        let (got, _) = open_revocations(&pkt, &mesh, 1_000).unwrap();
+        assert_eq!(got, list);
+        // liste signée par un tiers
+        let thief = DeviceIdentity::generate().unwrap();
+        let forged = mesh_crypto::sign_revocations(&thief, &list).unwrap();
+        let pkt = encode_revocations(&node, id, 1_000, &forged).unwrap();
+        assert!(matches!(open_revocations(&pkt, &mesh, 1_000), Err(ProtoError::BadSignature)));
+        // périmé
+        let pkt = encode_revocations(&node, id, 1_000, &signed).unwrap();
+        assert!(matches!(open_revocations(&pkt, &mesh, 1_000 + MAX_CLOCK_SKEW_MS + 1), Err(ProtoError::Stale)));
+        // une réponse Hello n'est pas une liste
+        assert!(open_revocations(&[0xFF, b'R', b'M', 1, 0], &mesh, 0).is_err());
+    }
+
+    #[test]
+    fn renew_roundtrip_and_forgery() {
+        let (auth, mesh, node, cert, id) = setup();
+        let pkt = encode_renew_request(&node, id, 10_000, &cert).unwrap();
+        assert_eq!(peek_kind(&pkt), Some(Kind::RenewRequest));
+        assert!(open(&pkt, &mesh, 10_000).is_err());
+        assert_eq!(open_renew_request(&pkt, &mesh, 10_000).unwrap().node_id, id);
+        // signé par un tiers qui rejoue le certificat
+        let thief = DeviceIdentity::generate().unwrap();
+        let pkt = encode_renew_request(&thief, id, 10_000, &cert).unwrap();
+        assert!(matches!(open_renew_request(&pkt, &mesh, 10_000), Err(ProtoError::BadSignature)));
+        // émetteur différent du certificat
+        let pkt = encode_renew_request(&node, NodeId([9; 16]), 10_000, &cert).unwrap();
+        assert!(matches!(open_renew_request(&pkt, &mesh, 10_000), Err(ProtoError::SenderMismatch)));
+        // une signature de Hello (ctx CONTROL) ne vaut pas demande de renouvellement
+        let pkt = encode(&node, id, 10_000, &hello(cert.clone())).unwrap();
+        assert!(open_renew_request(&pkt, &mesh, 10_000).is_err());
+        // certificat expiré
+        let expired = MemberCert { expires_at: Some(5), ..cert.decode_unverified().unwrap() };
+        let expired = mesh_crypto::sign_cert(&auth, &expired).unwrap();
+        let pkt = encode_renew_request(&node, id, 10_000, &expired).unwrap();
+        assert!(matches!(open_renew_request(&pkt, &mesh, 10_000), Err(ProtoError::Cert(_))));
+
+        // réponse de l'autorité
+        let r = RenewResult { cert: Some(cert), error: None };
+        let anode = NodeId([1; 16]);
+        let pkt = encode_renew_response(&auth, anode, 10_000, &r).unwrap();
+        assert_eq!(peek_kind(&pkt), Some(Kind::RenewResponse));
+        assert!(open_renew_response(&pkt, &auth.public(), 10_000).unwrap().cert.is_some());
+        let fake = encode_renew_response(&thief, anode, 10_000, &r).unwrap();
+        assert!(matches!(open_renew_response(&fake, &auth.public(), 10_000), Err(ProtoError::BadSignature)));
+        // contexte de JoinResponse non rejouable
+        let jr = encode_join_response(&auth, anode, 10_000, &JoinResult { bundle: None, error: None }).unwrap();
+        assert!(open_renew_response(&jr, &auth.public(), 10_000).is_err());
+        assert!(matches!(open_renew_response(&pkt, &auth.public(), 10_000 + MAX_CLOCK_SKEW_MS + 1), Err(ProtoError::Stale)));
     }
 }

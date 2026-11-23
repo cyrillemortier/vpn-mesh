@@ -15,7 +15,7 @@ Légende : ✅ fait et testé · 🟢 fait, pas encore testé en conditions rée
 | 0 | Spikes techniques | `████░░░░░░` 45 % | 🟡 | WireGuard depuis Rust, TUN et nftables sont validés. Le NAT 4G/CGNAT n'a pas encore été testé, alors que c'est le risque n°1. |
 | 1 | Mesh minimal Linux | `██████████` 100 % | ✅ | 2 puis 3 nœuds, ping via le tunnel et découverte par rendez-vous, validés en namespaces réseau. |
 | 2 | Bootstrap / admission | `█████░░░░░` 50 % | 🟡 | Invitation en ligne et démon « à la Tailscale » validés en e2e. Keycloak, Cloudflare et le QR code ne sont pas faits. |
-| 3 | Résilience distribuée | `░░░░░░░░░░` 0 % | ⬜ | L'autorité est le seul fondateur. Il n'y a ni Raft ni révocation. |
+| 3 | Résilience distribuée | `███░░░░░░░` 30 % | 🟡 | Révocation et renouvellement des certificats faits, testés en e2e. Pas encore de Raft : l'autorité reste le fondateur. |
 | 4 | NAT traversal | `██░░░░░░░░` 20 % | 🟡 | Mécanismes de base en place (≈ STUN via les pairs, hints). Pas de punch coordonné. |
 | 5 | Routage avancé | `██░░░░░░░░` 25 % | 🟡 | Le subnet router Linux est fait. Exit node, DNS et IPv6 restent à faire. |
 | 6 | Clients desktop / mobile | `█████░░░░░` 50 % | 🟡 | Linux est OK. Windows est compilé, en test en VM. Android est en build. macOS n'est pas compilé. |
@@ -28,7 +28,7 @@ xychart-beta
     title "Avancement par phase (%)"
     x-axis ["P0 Spikes", "P1 Mesh", "P2 Admission", "P3 Résilience", "P4 NAT", "P5 Routage", "P6 Clients", "P7 Durcis.", "CI/CD"]
     y-axis "%" 0 --> 100
-    bar [45, 100, 50, 0, 20, 25, 50, 10, 30]
+    bar [45, 100, 50, 30, 20, 25, 55, 15, 30]
 ```
 
 ---
@@ -85,7 +85,8 @@ xychart-beta
 | Voters / consensus (Raft) | ⬜ | |
 | Élection de leader | ⬜ | |
 | Snapshots / deltas d'état | ⬜ | |
-| Révocation | ⬜ | Un membre ne peut aujourd'hui être exclu qu'à l'expiration de son certificat. |
+| Révocation | ✅ | `mesh revoke` : liste de révocation signée et versionnée, propagée par les Hello. Le pair est coupé en quelques secondes, et un nœud révoqué s'arrête. Testé en e2e. |
+| Renouvellement des certificats | ✅ | Certificats à durée limitée (`--cert-ttl`), renouvelés automatiquement à 2/3 de leur vie. Testé en e2e avec un TTL de 60 s. |
 | Gossip de l'état éphémère | 🟢 | Hints d'endpoints dans les Hello (base du gossip). |
 
 ### Phase 4 — NAT traversal
@@ -115,7 +116,7 @@ xychart-beta
 
 | Plateforme | Cœur | Service / démon | Interface | Build | Test réel |
 |---|:---:|:---:|:---:|:---:|:---:|
-| **Linux** | ✅ | 🟢 systemd + `install.sh` | ✅ CLI · ⬜ module waybar | ✅ | ✅ namespaces |
+| **Linux** | ✅ | 🟢 systemd + `install.sh` | ✅ CLI · 🟢 module waybar/polybar (`~/git/homelab/polybar-rust-mesh`) | ✅ | ✅ namespaces |
 | **Docker (GitOps)** | ✅ | ✅ variables `MESH_*` (e2e) | ✅ CLI | 🟢 Dockerfile | ⬜ |
 | **Windows** | ✅ | 🟢 service `RustMesh` | 🟢 systray | ✅ 3 exe cross-compilés | ✅ VM : ping + TCP via le tunnel ([note](rust-mesh/docs/test-windows.md)) |
 | **Android** | ✅ | 🟢 VpnService | 🟡 UI | 🟡 APK via Docker | ⬜ |
@@ -175,10 +176,10 @@ Décision : **le tunnel ne compresse pas** (comme WireGuard, Tailscale et NetBir
 | 9 | L'invitation fonctionne via l'inviteur ou un autre seed | ✅ multi-seeds |
 | 10 | Accès à un subnet privé | 🟢 |
 | 11 | Utilisation d'un exit node homelab | ⬜ |
-| 12 | La révocation coupe effectivement le membre | ⬜ |
+| 12 | La révocation coupe effectivement le membre | ✅ testé en e2e |
 | 13 | Une perte de Cloudflare n'interrompt pas le mesh formé | ✅ par construction |
 
-**Score : 4 critères atteints sur 13, 2 en cours.**
+**Score : 5 critères atteints sur 13, 2 en cours.**
 
 ---
 
@@ -192,7 +193,7 @@ Décision : **le tunnel ne compresse pas** (comme WireGuard, Tailscale et NetBir
 
 1. **Le risque n°1 n'est pas encore levé.** La note le dit explicitement (§50) : le point à valider en premier est le P2P à travers de vrais NAT 4G/5G/CGNAT. Tous nos tests se sont faits sur un réseau simulé sans NAT. **Prochaine étape recommandée : téléphone en 4G vers le homelab, sans port ouvert.**
 2. **Le critère « aucun port entrant » n'est pas atteint.** Il faut aujourd'hui un pair joignable en UDP. Il dépend du bootstrap Cloudflare (phase 2) et du hole punching coordonné (phase 4).
-3. **Sécurité opérationnelle.** Sans révocation (phase 3), un appareil perdu reste membre jusqu'à l'expiration de son certificat. Tant que la révocation n'existe pas, il faut **émettre des certificats à durée limitée** (`--ttl-days`).
+3. **Sécurité opérationnelle.** ✅ La révocation et le renouvellement automatique sont en place. Recommandation : des certificats de 30 jours (`mesh invite --cert-ttl 30d`).
 
 **Ordre proposé pour les prochaines sessions :**
 

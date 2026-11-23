@@ -38,10 +38,18 @@ Référence : `../mesh-rust-note-cadrage.md`. Contrats d'API : `docs/CONTRACTS.m
 - Binaire release : 3,0 Mo. RSS au repos : 5,7 Mio.
 - Scripts : `scripts/netns-test.sh` et `scripts/netns-3nodes.sh` (`E2E_DIR=... unshare -rn scripts/netns-test.sh`, après enrôlement des state dirs A/B/C).
 
+## Révocation et renouvellement (2026-11-23, Contrats v3)
+
+- Liste de révocation signée par l'autorité (`revocations.toml`, version monotone), diffusée via `crl_version` dans le Hello + message `Revocations` (poussée immédiate de l'autorité, relais pair à pair).
+- Application : pair retiré, `DataTable` republiée, routes recalculées, Hello/invitations/renouvellements refusés ; auto-révocation → démon `revoked`.
+- CLI : `mesh revoke <id|nom> [--reason]`, `mesh nodes [--json]`, `mesh invite --cert-ttl 30d`. `mesh status --json` inchangé (état `revoked` en plus, champs `crl_version`, `cert_serial`, `cert_expires_at` ajoutés).
+- Renouvellement automatique (< 1/3 de vie restante) par `RenewRequest`/`RenewResponse` ; défaut conservé : sans expiration (30 jours recommandé).
+- Tests : 39 tests unitaires ; `scripts/e2e-revoke.sh` (révocation + renouvellement), `scripts/e2e-invite.sh` OK ; bench 3,65 Gbit/s (pas de régression).
+
 ## Limites connues
 
 - `parse_handshake_anon` fait un DH avant la vérification mac1 du rate limiter : risque CPU en cas de flood d'initiations.
-- Pas de suppression des pairs inactifs (seulement à l'expiration du cert). Pas de révocation.
+- Pas de suppression des pairs inactifs (seulement à l'expiration du cert). Révocation : liste de 200 entrées max, autorité unique (voir Contrats v3).
 - Hello signé mais non chiffré : métadonnées visibles sur le réseau.
 - IPv6 ignoré. Pas de punch coordonné (les deux côtés envoient périodiquement, ce qui suffit pour un NAT « cone »).
 - Windows : pas encore de gestionnaire de service SCM. macOS et Windows : le subnet router n'est pas implémenté.
@@ -66,5 +74,5 @@ Point de départ : 0,62 Gbit/s, 1 cœur saturé (WireGuard kernel : 2,81 Gbit/s)
 2. Test réel sur 2 machines Linux du LAN, puis 4G vers homelab avec un pair public servant de rendez-vous.
 3. Contrôler le coût du flood de handshakes (mac1 avant DH).
 4. Phase 2 : Bootstrap API + Keycloak OIDC + Cloudflare Tunnel, JoinTicket multi-seeds.
-5. Phase 3 : voters/Raft (openraft), révocation.
+5. Phase 3 : voters/Raft (openraft), révocation répliquée, rotation de la clé d'autorité.
 6. Phase 4 : NAT traversal avancé (punch coordonné, keepalive adaptatif, diagnostics).

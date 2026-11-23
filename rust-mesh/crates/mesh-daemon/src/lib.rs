@@ -71,6 +71,8 @@ struct DaemonFile {
 enum St {
     Stopped,
     Running,
+    /// Ce nœud figure dans la liste de révocation de l'autorité (message explicatif).
+    Revoked(String),
     Error(String),
 }
 
@@ -78,6 +80,7 @@ struct RunningEngine {
     stop: watch::Sender<bool>,
     done: tokio::task::JoinHandle<()>,
     status: watch::Receiver<Status>,
+    cmd: tokio::sync::mpsc::UnboundedSender<mesh_dataplane::EngineCmd>,
 }
 
 struct Inner {
@@ -92,6 +95,14 @@ struct Daemon {
     inner: Mutex<Inner>,
     /// Sérialise les commandes de changement d'état.
     cmd: Mutex<()>,
+}
+
+fn revoked_message(e: &mesh_core::RevokedEntry) -> String {
+    let reason = if e.reason.is_empty() { "non précisé" } else { e.reason.as_str() };
+    format!(
+        "ce nœud a été révoqué par l'autorité du mesh (motif : {reason}) : il ne peut plus rejoindre ce mesh. \
+         `mesh leave` (efface aussi l'identité locale d'un nœud révoqué) puis une nouvelle invitation pour le réintégrer"
+    )
 }
 
 fn has_mesh(dir: &Path) -> bool {
@@ -122,13 +133,16 @@ impl Daemon {
 
     async fn status(&self) -> DaemonStatus {
         let inner = self.inner.lock().await;
-        let is_authority = mesh_node::load(&self.dir)
-            .map(|n| n.mesh.authority_key == n.identity.public())
-            .unwrap_or(false);
+        let loaded = mesh_node::load(&self.dir).ok();
+        let is_authority = loaded.as_ref().is_some_and(|n| n.mesh.authority_key == n.identity.public());
+        // Révocation persistée (revocations.toml) : état « revoked » même démon arrêté.
+        let persisted_revoked = loaded.as_ref().and_then(|n| n.revoked.as_ref()).map(revoked_message);
         let (state, err) = if !has_mesh(&self.dir) {
             ("needs-join", None)
         } else {
             match &inner.st {
+                St::Revoked(m) => ("revoked", Some(m.clone())),
+                _ if persisted_revoked.is_some() => ("revoked", persisted_revoked),
                 St::Stopped => ("stopped", None),
                 St::Running => ("running", None),
                 St::Error(e) => ("error", Some(e.clone())),
@@ -148,7 +162,10 @@ impl Daemon {
         }
         let res = self.start_inner().await;
         if let Err(e) = &res {
-            self.inner.lock().await.st = St::Error(format!("{e:#}"));
+            let mut inner = self.inner.lock().await;
+            if !matches!(inner.st, St::Revoked(_)) {
+                inner.st = St::Error(format!("{e:#}"));
+            }
         }
         res
     }
@@ -162,6 +179,11 @@ impl Daemon {
         }
         mesh_node::add_seeds(&self.dir, &self.env.extra_seeds)?;
         let node = mesh_node::load(&self.dir)?;
+        if let Some(e) = &node.revoked {
+            let m = revoked_message(e);
+            self.inner.lock().await.st = St::Revoked(m.clone());
+            bail!("{m}");
+        }
         let cert = node.cert_body.clone();
         let name = node.config.interface.clone().or_else(mesh_platform::default_interface_name);
         let tun = mesh_platform::create_tun(&mesh_platform::TunParams {
@@ -183,7 +205,9 @@ impl Daemon {
         } else {
             Some(mesh_platform::enable_subnet_router(&ifname, node.mesh.address_space, &cert.routes)?)
         };
-        let cfg = node.engine_config(Some(mesh_node::status_file(&self.dir)));
+        let mut cfg = node.engine_config(Some(mesh_node::status_file(&self.dir)));
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        cfg.commands = Some(cmd_rx);
         let (status_tx, status_rx) = watch::channel(Status::default());
         let (stop_tx, stop_rx) = watch::channel(false);
 
@@ -203,6 +227,10 @@ impl Daemon {
                             inner.st = St::Stopped;
                         }
                     }
+                    Err(e) if e.downcast_ref::<mesh_dataplane::Revoked>().is_some() => {
+                        error!("{e}");
+                        inner.st = St::Revoked(e.to_string());
+                    }
                     Err(e) => {
                         error!(error = %e, "le moteur s'est arrêté");
                         inner.st = St::Error(format!("{e:#}"));
@@ -210,7 +238,7 @@ impl Daemon {
                 }
             }
         });
-        inner.engine = Some(RunningEngine { stop: stop_tx, done, status: status_rx });
+        inner.engine = Some(RunningEngine { stop: stop_tx, done, status: status_rx, cmd: cmd_tx });
         inner.st = St::Running;
         Ok(())
     }
@@ -246,7 +274,13 @@ impl Daemon {
     async fn leave(&self) -> Result<()> {
         self.stop().await;
         write_want_up(&self.dir, false);
-        for f in ["mesh.toml", "cert.toml", "status.json"] {
+        // Un nœud révoqué ne peut pas se réinscrire avec le même NodeId : on efface son identité.
+        let revoked = mesh_node::load(&self.dir).is_ok_and(|n| n.revoked.is_some());
+        let mut files = vec!["mesh.toml", "cert.toml", "status.json", "revocations.toml"];
+        if revoked {
+            files.extend(["node.toml", "identity.key", "wireguard.key"]);
+        }
+        for f in files {
             match std::fs::remove_file(self.dir.join(f)) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -285,12 +319,36 @@ impl Daemon {
                     self.leave().await?;
                     Ok(Response::ok())
                 }
-                Request::InviteCreate { ttl_secs, max_uses, routes, roles } => {
+                Request::InviteCreate { ttl_secs, max_uses, routes, roles, cert_ttl_secs } => {
                     let token = mesh_node::create_invite(
                         &self.dir,
-                        &mesh_node::InviteOptions { ttl_secs, max_uses, roles, routes, seeds: vec![] },
+                        &mesh_node::InviteOptions { ttl_secs, max_uses, roles, routes, seeds: vec![], cert_ttl_secs },
                     )?;
                     Ok(Response { ok: true, token: Some(token), ..Default::default() })
+                }
+                Request::Revoke { target, reason } => {
+                    let reason = reason.unwrap_or_default();
+                    let (entry, signed) = mesh_node::revoke(&self.dir, &target, &reason)?;
+                    info!(node = %entry.node_id.short(), %reason, "nœud révoqué");
+                    // Moteur actif : application immédiate + poussée de la liste à tous les pairs.
+                    if let Some(e) = &self.inner.lock().await.engine {
+                        let _ = e.cmd.send(mesh_dataplane::EngineCmd::Revocations(signed));
+                    }
+                    Ok(Response::ok())
+                }
+                Request::Nodes => {
+                    let nodes = mesh_node::list_nodes(&self.dir)?
+                        .into_iter()
+                        .map(|n| mesh_ipc::NodeInfo {
+                            name: n.name,
+                            node_id: n.node_id.to_string(),
+                            mesh_ip: n.mesh_ip,
+                            serial: n.serial,
+                            expires_at: n.expires_at,
+                            revoked: n.revoked,
+                        })
+                        .collect();
+                    Ok(Response { ok: true, nodes: Some(nodes), ..Default::default() })
                 }
             }
         }

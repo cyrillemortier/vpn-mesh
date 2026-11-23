@@ -315,3 +315,108 @@ Variables d'environnement (container / GitOps) : `MESH_STATE_DIR`, `MESH_SOCKET`
 `mesh-service.exe` : service Windows (crate `windows-service`) qui appelle `mesh_daemon::run` ; sous-commandes
 `install` / `uninstall` / `run`. `mesh-tray.exe` : icône de notification (crate `tray-icon`), menu
 Connecter / Déconnecter / Rejoindre (coller invitation) / Statut / Quitter, via `mesh_ipc::call_blocking`.
+
+---
+
+# Contrats v3 — révocation et renouvellement de certificats (note de cadrage §21, §33, §34)
+
+Autorité phase 1 = nœud fondateur : sa clé d'identité (`mesh.authority_key`) signe certificats, invitations
+et listes de révocation. Tous les ajouts sont rétro-compatibles (champs `serde(default)`).
+
+## Liste de révocation (mesh-core, mesh-crypto)
+```rust
+pub mod sig_context { pub const REVOCATION_LIST: &[u8] = b"rust-mesh/revocation-list/v1\0"; pub const RENEW: &[u8] = b"rust-mesh/renew/v1\0"; }
+pub struct RevokedEntry { pub node_id: NodeId, pub reason: String /* <= 64 car. */, pub revoked_at: u64 }
+pub struct RevocationList { pub mesh_id: MeshId, pub version: u64 /* strictement croissante */, pub entries: Vec<RevokedEntry>, pub issued_at: u64 }
+pub struct SignedRevocationList { pub body: ByteBuf /* CBOR exact */, pub signature: Sig64 }   // ctx REVOCATION_LIST
+pub const MAX_CRL_ENTRIES: usize = 200;
+// mesh-crypto
+pub fn sign_revocations(&DeviceIdentity, &RevocationList) -> Result<SignedRevocationList>;
+pub fn verify_revocations(authority_key: &Key32, mesh_id: &MeshId, &SignedRevocationList) -> Result<RevocationList>; // signature, mesh_id, <= 200 entrées
+```
+La liste est un instantané COMPLET : la plus haute version remplace les précédentes. Un nœud ne l'accepte que
+si elle est valide (clé d'autorité du mesh) ET `version` > version locale. Stockage : `revocations.toml`
+(`SignedRevocationList` en TOML : `body` base64 + `signature`), dans le dossier d'état de chaque nœud, écrit
+atomiquement AVANT application. `InviteBody` gagne `cert_ttl_secs: Option<u64>` (durée des certificats émis).
+
+## Protocole (mesh-proto)
+- `Hello.crl_version: u64` (`#[serde(default)]` = 0 pour les anciens pairs).
+- `Message::Revocations(SignedRevocationList)` — `encode_revocations(identity, sender, ts, &crl)` /
+  `open_revocations(packet, &mesh, now) -> (RevocationList, SignedRevocationList)`. L'enveloppe est signée par
+  l'émetteur mais seule la signature de l'AUTORITÉ dans la liste fait foi (n'importe quel pair peut relayer ;
+  rejeu inoffensif : monotonie).
+- `Message::RenewRequest { cert: SignedCert }` — enveloppe signée par la clé d'identité du nœud, contexte `RENEW` ;
+  `open_renew_request(packet, &mesh, now) -> MemberCert` vérifie : certificat courant valide (autorité, mesh, non
+  expiré), émetteur = node_id, preuve de possession. Un certificat expiré ne peut plus être renouvelé (re-`join`).
+- `Message::RenewResponse(RenewResult { cert: Option<SignedCert>, error: Option<String> })` — enveloppe signée par
+  l'autorité (ctx `RENEW`) : `open_renew_response(packet, &authority_key, now)`.
+- `Kind` gagne `Revocations`, `RenewRequest`, `RenewResponse`.
+
+## Moteur (mesh-dataplane)
+```rust
+EngineConfig { …, revocations: Option<SignedRevocationList>, persist: Option<Arc<dyn Persist>>,
+               commands: Option<UnboundedReceiver<EngineCmd>> }
+pub enum EngineCmd { Revocations(SignedRevocationList) }          // autorité : poussée immédiate
+pub trait Persist { fn save_revocations(&self, &SignedRevocationList) -> Result<(), String>; fn save_cert(&self, &SignedCert) -> Result<(), String>; }
+Admission::renew(&self, &MemberCert) -> Result<SignedCert, String>   // défaut : refus
+pub struct Revoked { pub reason: String }                           // erreur de Engine::run si CE nœud est révoqué
+Status { …, crl_version: u64, cert_serial: u64, cert_expires_at: Option<u64> }   // champs ajoutés (defaults serde)
+```
+- **Distribution** : si le Hello d'un pair annonce `crl_version` < la nôtre, on lui envoie notre liste
+  (au plus une fois / 3 s / pair), y compris à un pair révoqué (c'est ainsi qu'il l'apprend). À réception d'une
+  liste valide et plus récente : persistance, RELAIS à tous les pairs connus (sauf la source), puis application.
+  Le relais est sûr (boucle impossible : seule une version strictement supérieure est appliquée).
+- **Application** : pairs listés retirés de la table (`by_index`, `by_wg`) → `refresh_routes` republie la `DataTable`
+  (les threads de données cessent d'accepter/émettre pour ce pair : plus d'index ni de route ; la session WG est
+  détruite avec le `Tunn`) et les routes du `RouteSink` sont recalculées ; leurs Hello sont rejetés ; leurs
+  invitations/admissions/renouvellements refusés par l'autorité (`NodeAdmission`, par NodeId).
+- **Auto-révocation** : liste contenant notre NodeId → `Engine::run` rend `Err(Revoked)` ; démon : état `revoked`.
+  Au redémarrage, `mesh_node::load().revoked` empêche le démarrage. `mesh leave` sur un nœud révoqué efface aussi
+  son identité (NodeId révoqué à vie) : nouvelle invitation requise.
+- **Renouvellement (côté nœud, dans le moteur)** : tous les ~250 ms (peu coûteux) on teste `restant < durée/3` ;
+  si oui `RenewRequest` vers l'autorité (endpoint du pair dont la clé d'identité = `authority_key`, sinon seeds), avec
+  backoff 5 s → 300 s. La réponse est vérifiée (signature d'autorité, même node_id/clés/IP, serial strictement
+  supérieur), persistée (`cert.toml`), puis le certificat des Hello est remplacé ; les pairs mettent à jour par serial.
+  Le fondateur (sans expiration) ne se renouvelle pas.
+
+## mesh-node
+```rust
+NodeConfig.cert_ttl_secs: Option<u64>      // node.toml de l'autorité : durée par défaut des certificats (absent = sans expiration)
+InviteOptions.cert_ttl_secs, AdmitOptions.ttl_secs                      // priorité : option > ttl_days > node.toml
+pub fn revoke(dir, target /* node_id, préfixe ≥ 4 hex, ou nom */, reason) -> Result<(RevokedEntry, SignedRevocationList)>;  // version + 1, écrit revocations.toml
+pub fn list_nodes(dir) -> Result<Vec<NodeRecord>>;       // certificats émis (authority/ipam.toml, table `nodes`)
+pub fn renew_cert(dir, &MemberCert) -> Result<SignedCert>;
+pub struct NodeStore; impl mesh_dataplane::Persist for NodeStore;
+LoadedNode { revocations: Option<SignedRevocationList>, revoked: Option<RevokedEntry>, … }
+```
+`authority/ipam.toml` mémorise par nœud : nom, IP, clés, routes, rôles, serial, expiration et `ttl_secs` (politique réappliquée au
+renouvellement). Le renouvellement reconstruit le certificat depuis l'IPAM (pas depuis le certificat présenté : un vieux
+certificat ne ressuscite pas d'anciens privilèges) ; refus si révoqué, inconnu (hors `ipam.assigned`) ou clés différentes.
+Les nœuds admis avant la v3 (sans enregistrement) sont reconstruits depuis leur certificat présenté.
+`revoke` refuse : l'autorité elle-même, un nœud inconnu/déjà révoqué, une liste pleine (200).
+
+## IPC / démon / CLI
+```rust
+Request::InviteCreate { …, #[serde(default)] cert_ttl_secs: Option<u64> }
+Request::Revoke { target: String, #[serde(default)] reason: Option<String> }   // autorité
+Request::Nodes                                                                  // autorité
+Response.nodes: Option<Vec<NodeInfo { name, node_id, mesh_ip, serial, expires_at: Option<u64>, revoked }>>
+DaemonStatus.state: …| "revoked"   // `error` contient l'explication ; `mesh status --json` reste inchangé sinon
+```
+CLI : `mesh revoke <node-id|nom> [--reason R]`, `mesh nodes [--json]`, `mesh invite … [--cert-ttl 30d|60s]`,
+`mesh admit … [--ttl-days N | --ttl-secs N]`. `mesh status` affiche « RÉVOQUÉ par l'autorité » + motif.
+Sur `Revoke` le démon écrit la liste puis envoie `EngineCmd::Revocations` au moteur, qui la pousse immédiatement
+à tous les pairs connectés.
+
+**Recommandation** : émettre des certificats courts (`node.toml` : `cert_ttl_secs = 2592000`, soit 30 jours, ou
+`mesh invite --cert-ttl 30d`) : le renouvellement est automatique tant que le nœud joint l'autorité dans le dernier tiers de
+vie, et un nœud perdu cesse d'être accepté à l'expiration même si la liste n'a pas pu lui parvenir. Défaut conservé : sans expiration.
+
+## Limites (phase 1)
+- 200 entrées maximum ; au-delà de ~10 entrées le datagramme dépasse 1200 o et repose sur la fragmentation IP (pas de découpage applicatif).
+- Pas de révocation de l'autorité elle-même (rotation de clé d'autorité = phase 3). L'autorité doit être joignable pour révoquer ; un pair
+  hors ligne reçoit la liste à sa reconnexion (via `crl_version` dans le Hello), au pire il expire avec son certificat.
+- Un nœud révoqué n'ayant jamais vu la liste (isolé) reste accepté par les pairs qui ne l'ont pas non plus.
+- Un certificat expiré ne se renouvelle pas (nœud éteint plus longtemps que sa durée de vie : re-`join`).
+- Les rôles/routes ne sont pas modifiables par renouvellement (identiques à l'émission initiale).
+- Tests : `scripts/e2e-revoke.sh` (`unshare -rn bash scripts/e2e-revoke.sh`, ~70 s : révocation de C + renouvellement de B avec certificat de 60 s).
