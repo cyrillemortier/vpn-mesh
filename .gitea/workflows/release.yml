@@ -2,12 +2,9 @@
 #  - binaires Linux / Windows / APK Android attachés à une release Gitea ;
 #  - image Docker poussée sur Harbor.
 #
-# Variables du dépôt (Settings > Actions > Variables) :
-#   HARBOR_REGISTRY   ex. harbor.nuc.mortier.live
-#   HARBOR_PROJECT    ex. homelab
-# Secrets :
-#   HARBOR_USERNAME / HARBOR_PASSWORD   (compte robot Harbor, droit push)
-#   RELEASE_TOKEN                       (token Gitea, scope write:repository)
+#    harbor.nuc.mortier.live/homelab/rust-mesh:X.Y.Z et :stable
+# Secret HARBOR_PASSWORD (compte admin, synchronisé depuis Vaultwarden, voir ci.yml).
+# La release Gitea utilise le jeton automatique du job (github.token).
 name: release
 on:
   push:
@@ -20,6 +17,8 @@ defaults:
 env:
   WINTUN_VERSION: 0.14.1
   WINTUN_SHA256: 07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51
+  HARBOR: harbor.nuc.mortier.live
+  HARBOR_PROJET: homelab
 
 jobs:
   linux:
@@ -62,13 +61,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build APK (image docker/android-build.Dockerfile)
-        run: |
-          set -e
-          cd rust-mesh
-          bash scripts/build-android.sh
-          mkdir -p ../out
-          cp dist/android/rust-mesh-debug.apk ../out/rust-mesh-${GITHUB_REF_NAME}-android.apk
+      - run: rust-mesh/scripts/ci-docker-cli.sh
+      - name: Build APK (docker build, sans montage)
+        run: APK_NAME=rust-mesh-${GITHUB_REF_NAME}-android.apk rust-mesh/scripts/ci-build-apk.sh out
       - uses: actions/upload-artifact@v3
         with: { name: android, path: out/ }
 
@@ -76,30 +71,29 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - run: rust-mesh/scripts/ci-docker-cli.sh
       - name: Build & push vers Harbor
         env:
-          REG: ${{ vars.HARBOR_REGISTRY }}
-          PROJ: ${{ vars.HARBOR_PROJECT }}
-          HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
+          HARBOR_USERNAME: admin
           HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
         run: |
           set -e
-          IMG="$REG/$PROJ/rust-mesh"
+          IMG="$HARBOR/$HARBOR_PROJET/rust-mesh"
           V="${GITHUB_REF_NAME#v}"
-          echo "$HARBOR_PASSWORD" | docker login "$REG" -u "$HARBOR_USERNAME" --password-stdin
-          docker build -f rust-mesh/docker/Dockerfile -t "$IMG:$V" -t "$IMG:latest" rust-mesh
+          echo "$HARBOR_PASSWORD" | docker login "$HARBOR" -u "$HARBOR_USERNAME" --password-stdin
+          docker build -f rust-mesh/docker/Dockerfile -t "$IMG:$V" -t "$IMG:stable" rust-mesh
           docker push "$IMG:$V"
-          docker push "$IMG:latest"
+          docker push "$IMG:stable"
 
   publish:
-    needs: [linux, windows, android]
+    needs: [linux, windows, android, docker]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v3
         with: { path: artifacts }
       - name: Release Gitea + assets
         env:
-          TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          TOKEN: ${{ github.token }}
           API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
         run: |
           set -e

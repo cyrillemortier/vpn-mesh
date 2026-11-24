@@ -1,9 +1,23 @@
-# CI : tests + clippy à chaque push / PR (runner Gitea act_runner).
+# CI/CD rust-mesh (Gitea Actions, runner gmktec « ubuntu-latest », socket Docker du runner monté).
+#  - CI (push main + pull_request) : clippy + tests, build Windows (mingw), APK Android, image Docker.
+#  - CD (push main uniquement, tout vert) : image poussée sur Harbor
+#      harbor.nuc.mortier.live/homelab/rust-mesh:latest et :main-<sha7>
+# Secret HARBOR_PASSWORD : synchronisé depuis Vaultwarden, comme les autres dépôts du homelab
+# (ligne sync-targets « gitea:admin/homelab-vpn:HARBOR_PASSWORD=password » sur l'élément Harbor).
 name: ci
 on:
   push:
     branches: [main]
   pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  HARBOR: harbor.nuc.mortier.live
+  HARBOR_PROJET: homelab
+  IMAGE: rust-mesh
 
 jobs:
   test:
@@ -20,7 +34,8 @@ jobs:
           path: |
             /usr/local/cargo/registry
             rust-mesh/target
-          key: cargo-${{ hashFiles('rust-mesh/Cargo.lock') }}
+          key: cargo-test-${{ hashFiles('rust-mesh/Cargo.lock') }}
+          restore-keys: cargo-test-
       - run: rustup component add clippy
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
@@ -33,6 +48,62 @@ jobs:
         working-directory: rust-mesh
     steps:
       - uses: actions/checkout@v4
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            /usr/local/cargo/registry
+            rust-mesh/target
+          key: cargo-win-${{ hashFiles('rust-mesh/Cargo.lock') }}
+          restore-keys: cargo-win-
       - run: apt-get update && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
       - run: rustup target add x86_64-pc-windows-gnu
       - run: cargo build --release --target x86_64-pc-windows-gnu -p mesh-agent -p mesh-winsvc -p mesh-tray
+      - uses: actions/upload-artifact@v3 # v4 non pris en charge par Gitea
+        with:
+          name: windows-exe
+          path: |
+            rust-mesh/target/x86_64-pc-windows-gnu/release/mesh.exe
+            rust-mesh/target/x86_64-pc-windows-gnu/release/mesh-service.exe
+            rust-mesh/target/x86_64-pc-windows-gnu/release/mesh-tray.exe
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rust-mesh/scripts/ci-docker-cli.sh
+      - run: rust-mesh/scripts/ci-build-apk.sh out
+      - uses: actions/upload-artifact@v3
+        with: { name: android-apk, path: out/ }
+
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rust-mesh/scripts/ci-docker-cli.sh
+      - name: Build image
+        run: docker build -f rust-mesh/docker/Dockerfile -t "rust-mesh-ci:${GITHUB_RUN_ID}" rust-mesh
+      - name: Smoke test
+        run: docker run --rm --entrypoint mesh "rust-mesh-ci:${GITHUB_RUN_ID}" --version
+
+  publier:
+    # CD : uniquement sur push vers main, une fois toutes les vérifications vertes.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [test, windows-build, android, image]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rust-mesh/scripts/ci-docker-cli.sh
+      - name: Push Harbor
+        env:
+          HARBOR_USERNAME: admin
+          HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
+        run: |
+          set -e
+          REF="$HARBOR/$HARBOR_PROJET/$IMAGE"
+          SHA=$(echo "$GITHUB_SHA" | cut -c1-7)
+          echo "$HARBOR_PASSWORD" | docker login "$HARBOR" -u "$HARBOR_USERNAME" --password-stdin
+          docker build -f rust-mesh/docker/Dockerfile -t "$REF:latest" -t "$REF:main-$SHA" rust-mesh
+          docker push "$REF:main-$SHA"
+          docker push "$REF:latest"
+          docker rmi "rust-mesh-ci:${GITHUB_RUN_ID}" 2>/dev/null || true

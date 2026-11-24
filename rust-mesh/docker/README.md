@@ -2,6 +2,13 @@
 
 Le container exécute `mesh daemon`. Toute la configuration passe par des variables d'environnement.
 
+Image publiée par la CI Gitea (`.gitea/workflows/`) sur Harbor :
+
+| Tag | Publié par |
+|---|---|
+| `harbor.nuc.mortier.live/homelab/rust-mesh:latest`, `:main-<sha7>` | chaque push sur `main` (tous les jobs CI verts) |
+| `harbor.nuc.mortier.live/homelab/rust-mesh:X.Y.Z`, `:stable` | tag `vX.Y.Z` (avec la release Gitea : binaires Linux/Windows + APK) |
+
 | Variable | Rôle |
 |---|---|
 | `MESH_INVITE` | invitation `rminv1.…` ; utilisée uniquement tant que le nœud n'a pas de mesh |

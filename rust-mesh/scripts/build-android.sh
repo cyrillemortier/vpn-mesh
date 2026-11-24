@@ -21,13 +21,7 @@ docker run --rm \
     -v "$ROOT:/work:z" \
     -v "$CACHE:/cache:z" \
     -w /work \
-    "$IMAGE" bash -euc '
-        cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 \
-            -o android/app/src/main/jniLibs build --release -p mesh-android
-        # Seule libmesh_android.so est chargée ; cargo-ndk copie aussi les cdylib des dépendances.
-        find android/app/src/main/jniLibs -name "*.so" ! -name "libmesh_android.so" -delete
-        cd android && gradle --no-daemon assembleDebug
-    '
+    "$IMAGE" bash scripts/android-inner-build.sh
 
 cp android/app/build/outputs/apk/debug/app-debug.apk dist/android/rust-mesh-debug.apk
 ls -l dist/android/rust-mesh-debug.apk
