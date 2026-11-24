@@ -93,25 +93,13 @@ Point de départ : 0,62 Gbit/s, 1 cœur saturé (WireGuard kernel : 2,81 Gbit/s)
 5. Phase 3 : voters/Raft (openraft), révocation répliquée, rotation de la clé d'autorité.
 6. Phase 4 : NAT traversal avancé (punch coordonné, keepalive adaptatif, diagnostics).
 
-## 0.3.0 en cours (repris le 2026-11-24, arrêt volontaire pour économiser la fenêtre d'usage)
+## 0.3.0 : relais WSS et chemin `relay` (2026-11-24, Contrats v8) — FAIT
 
-**Fait et commité** : fail fast WireGuard (mac1/cookies avant DH) et enrôlement ; Contrats v8 (invariant) ;
-**point 1, moitié WSS** : `crates/mesh-web/src/relay_ws.rs` (`RelayHub`, `relay_ws_router`, `build_hello`), route `/relay` fusionnée au serveur
-`MESH_RELAY_ADDR` si `MESH_RELAY_WS=on` (`serve_relay_with_ws`, câblé dans `mesh-daemon`). Ordre des vérifications : limite IP -> taille (4096 o) -> décodage ->
-fraîcheur ±30 s -> certificat (signature autorité, mesh, expiration) -> CRL (relue depuis `revocations.toml`) -> signature du défi -> nonce (mémorisé APRÈS la signature, cache borné 8192).
-Premier message sous 2 s sinon fermeture ; échec = fermeture 1008, log `debug`. Trames `[node_id dest:16][charge <= 2048]` -> livrées `[node_id src:16][charge]` ; 2 sessions/nœud,
-file 64, débit 4 Mio/s, inactivité 120 s. Crochet `RelayHub::set_forward(Fn(dest, src, payload) -> bool)` prévu pour le relais par l'UDP du mesh (NON câblé).
-Tests : 4 unitaires `relay_ws` (chaque rejet, aucune session/nonce créé, 1000 rejets < 100 ms, quotas, trames opaques, WS de bout en bout, rejet < 100 ms, silence fermé à ~2 s).
-**Point 4 FAIT** : `crates/mesh-daemon/src/k8s_leader.rs` (Lease coordination.k8s.io/v1 par ureq+rustls, bail 15 s, renouvellement 5 s, label `rust-mesh.mortier.live/leader`),
-RBAC et variables dans `docker/README.md`. Tests unitaires avec faux client Kubernetes (prise, renouvellement, expiration, conflit 409, horodatage RFC 3339). Non testé contre un vrai cluster (interdit).
-
-**Reste (prochaine étape précise : point 2)** :
-1. Client WSS dans le moteur : tâche tokio dans `mesh-dataplane` (ou crate dédié) avec `tokio-tungstenite` + rustls, URL `MESH_RELAY_URL` / champ d'enrôlement `relay_url`
-   (`/api/info` + bundle), envoi de `build_hello(identity, cert, mesh_id, now)` (déplacer `ClientHello`/`build_hello` dans `mesh-proto` pour que le client n'importe pas `mesh-web`), attente de `OK`, reconnexion avec backoff.
-2. Chemin `relay` dans `State` : adresse virtuelle par pair `240.0.x.y:port` (dérivée de l'index du pair) utilisée comme endpoint boringtun ; `PacketIo::udp(dst)` dont `dst` est dans 240.0.0.0/16
-   -> trame WSS `[node_id pair][paquet]` ; trame entrante `[src][paquet]` -> `on_udp(virtuelle(src), paquet)`. Activation si aucun handshake direct en N s (ex. 8) ou aucun seed UDP joignable ; désactivation dès qu'un handshake direct aboutit (`on_roam`).
-   `path_kind` : `relay` pour 240.0.0.0/16 ; `Status`/`PeerDto`/topologie/UI Android (couleur dédiée dans `MeshMapView`) à étendre ; `docs/CONTRACTS.md` v8 à compléter.
-3. Relais par le mesh : annoncer dans le Hello les `node_id` accrochés (`RelayHub::attached_nodes`) ; message de contrôle `RelayFrame` porté par UDP entre pods ; câbler `set_forward`.
-4. Perçage coordonné : message `PunchRequest{observed_addr, local_endpoints}` échangé via le relais, puis envoi simultané de Hello/initiations des deux côtés ; bascule `direct` automatique, relais conservé en secours.
-5. `scripts/e2e-relay-ws.sh` (`unshare -rn`, nft/iptables dans le netns de C pour couper l'UDP vers A/B), non-régression des e2e (portal, topology, relay), `bash scripts/build-android.sh`.
-Bilan : `cargo clippy --workspace --all-targets -- -D warnings` propre ; `cargo test --workspace` : 98 tests OK (25 lignes `test result`).
+- **Serveur** (`mesh-web/src/relay_ws.rs`, `MESH_RELAY_WS=on` + `MESH_RELAY_ADDR`) : route `/relay`, défi signé fail fast (IP -> taille -> décodage -> fraîcheur -> certificat -> CRL -> signature -> nonce), quotas, trames opaques `[node_id][charge]`. `ClientHello`/`build_hello` vivent dans `mesh-proto::relay`.
+- **Client** (`mesh-dataplane/src/relay.rs`) : `MESH_RELAY_URL` (sinon `relay_url` de `node.toml`, posé à l'enrôlement par lien : `https://hôte/j/..` -> `wss://hôte/relay`). Un socket UDP loopback par nœud distant sert d'**adresse virtuelle** (endpoint du pair : les threads de données Linux ne changent pas). Reconnexion avec attente croissante.
+- **Routage** : client WSS -> relais ; relais -> moteur du pod (`EngineCmd::RelayFromClient`, `RelayOut`) ; entre pods par `RelayFrame` signée (`mesh-proto`, un saut, émetteur connu vérifié avant la signature) ; clients accrochés annoncés dans le Hello (`relay_clients`).
+- **Bascule** : sans trafic direct authentifié depuis 8 s, l'endpoint passe au relais (`path = "relay"`, `LINK_RELAY`). Un Hello direct reçu pendant ce temps déclenche un handshake direct ; dès qu'un paquet direct authentifié arrive, l'endpoint redevient direct et le relais ne le supplante plus tant qu'il vit (5 s). Perçage coordonné : les `local_endpoints` annoncés par le Hello relayé sont sondés immédiatement des deux côtés.
+- **Statut/UI** : `PeerStatus.path`, page web (« Relais », orange), CLI (`(relais)`), Android (`PathKind.RELAY`, couleur dédiée dans `MeshMapView`).
+- **Lease k8s** (`mesh-daemon/src/k8s_leader.rs`) : voir `docker/README.md`.
+- Tests : `cargo clippy --workspace --all-targets -- -D warnings` propre ; `cargo test --workspace` 102 tests OK ; e2e `portal`, `topology`, `relay` et `relay-ws` OK ; `bash scripts/build-android.sh` OK.
+- Limites : un seul saut entre pods ; le relais n'est pas exposé sur le port du portail (utiliser `MESH_RELAY_ADDR`, donc `MESH_RELAY_URL` si l'URL publique diffère de celle du lien) ; la sonde des pairs inconnus passe par les hints (un pair jamais cité n'est découvert qu'à travers un Hello) ; Ed25519 par trame entre pods (chemin de repli, pas de débit nominal).

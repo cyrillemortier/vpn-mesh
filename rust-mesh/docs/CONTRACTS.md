@@ -695,7 +695,10 @@ Voir `crates/mesh-web/src/relay_ws.rs` et PROGRESS.md (« 0.3.0 en cours »). Pr
 (signature Ed25519 de `mesh_id || ts || nonce` avec le contexte `rust-mesh/relay-auth/v1\0`, clé = `cert.identity_key`) ; réponse `OK` ; trames binaires
 `[node_id:16][charge]`. Variables : `MESH_RELAY_WS=on` (avec `MESH_RELAY_ADDR`), `MESH_K8S_LEADER_LEASE`.
 
-## Reste à faire
+## Chemin `relay` (implémenté)
 
-Client WSS et chemin « relais » du data plane (adresses virtuelles 240.0.x.y), relais entre pods par le mesh, perçage coordonné,
-`scripts/e2e-relay-ws.sh`. Voir PROGRESS.md.
+- Client : `MESH_RELAY_URL` ou `relay_url` (node.toml, déduit du lien d'enrôlement). Après l'accueil `OK`, trames `[dest:16][paquet]` ; `dest` = `0…0` pour « n'importe quel nœud du relais » (amorçage d'un client sans pair connu : le Hello est remis au moteur du pod).
+- Entre pods : `Message::RelayFrame{src, dest, payload ≤ 2048}` dans l'enveloppe de contrôle signée par le pod porteur ; vérification dans l'ordre taille -> décodage -> horodatage -> émetteur connu -> taille de charge -> signature. Un seul saut (le destinataire final n'est atteint que s'il est le pair ou un client WSS du pod).
+- Hello : `relay_clients: Vec<NodeId>` (absent si vide, compatible 0.2.x). `LinkInfo` : `LINK_RELAY = 3`. `Status.peers[].path` : `lan` | `internet` | `relay` | `inconnu`.
+- Bascule : 8 s sans trafic direct authentifié -> relais ; handshake direct tenté dès qu'un Hello direct arrive (3 s entre deux essais) ; direct prioritaire tant qu'il a reçu un paquet authentifié dans les 5 dernières secondes.
+- Tests : `bash`/`unshare -rn bash scripts/e2e-relay-ws.sh` (C sans UDP -> ping C<->B par le relais, chemin `relay`, client sans certificat rejeté en < 100 ms, puis UDP débloqué -> `direct`).
