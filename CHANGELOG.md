@@ -10,6 +10,11 @@ Versions [semver](https://semver.org/lang/fr/) : un tag `vX.Y.Z` publie la relea
 
 ## Non publié
 
+## 0.1.0 — 2026-11-24
+
+Première release : binaires Linux x86_64 et arm64, Windows (service + systray), DMG macOS universel (non signé, non testé sur un vrai Mac), APK Android (debug), image `harbor.nuc.mortier.live/homelab/rust-mesh:0.1.0`.
+
+- **Release** : DMG macOS universel (cargo-zigbuild), Linux arm64, essai à blanc manuel ; démon launchd et socket `/var/run/rust-mesh` sur macOS ; `MESH_INIT_ROUTES` et `ip_forward` hérité (déploiement en pod k3s).
 - **CI/CD Gitea** : dépôt `admin/homelab-vpn`, runner z640, jobs parallèles (clippy, tests, Windows, APK, image), image Harbor `homelab/rust-mesh` à chaque push sur `main`, release sur tag semver.
 - **Authentification Keycloak** (OIDC device flow) à l'enrôlement.
 - **Révocation** (CRL signée) et renouvellement automatique des certificats.
