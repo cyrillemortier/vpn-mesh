@@ -369,9 +369,10 @@ impl State {
             if p.endpoint() == Some(rep) {
                 continue;
             }
-            let silent = p.shared.last_direct_rx().map_or(now.saturating_duration_since(p.born) > RELAY_AFTER, |t| now.saturating_duration_since(t) > RELAY_AFTER);
-            if silent {
-                info!(peer = %p.node_id.short(), "aucun trafic direct : bascule sur le relais");
+            // Silence normal sur un lien au repos (keepalives toutes les ~25 s) : on ne bascule que si une
+            // initiation de handshake directe est restée sans réponse directe depuis RELAY_AFTER.
+            if p.direct_unanswered(now, RELAY_AFTER) {
+                info!(peer = %p.node_id.short(), "initiation directe sans réponse : bascule sur le relais");
                 p.shared.set_endpoint(Some(rep));
             }
         }
@@ -420,8 +421,12 @@ impl State {
             debug!(%dst, "pair sans endpoint");
             return;
         };
-        match peer.shared.tunn().encapsulate(pkt, out) {
-            TunnResult::WriteToNetwork(d) => io.udp(ep, d),
+        let enc = peer.shared.tunn().encapsulate(pkt, out);
+        match enc {
+            TunnResult::WriteToNetwork(d) => {
+                peer.note_tx(ep, d, Instant::now());
+                io.udp(ep, d)
+            }
             TunnResult::Err(e) => debug!(?e, "encapsulate"),
             _ => {}
         }
@@ -945,6 +950,7 @@ impl State {
                 peer.last_upgrade = Some(now);
                 if let TunnResult::WriteToNetwork(d) = peer.shared.tunn().format_handshake_initiation(out, false) {
                     info!(peer = %sender.short(), endpoint = %src, "chemin direct possible : handshake direct");
+                    peer.note_tx(src, d, now);
                     io.udp(src, d);
                 }
             }
@@ -962,6 +968,7 @@ impl State {
             if fresh
                 && let Some(ep) = peer.endpoint()
                     && let TunnResult::WriteToNetwork(d) = peer.shared.tunn().format_handshake_initiation(out, false) {
+                        peer.note_tx(ep, d, now);
                         io.udp(ep, d);
                     }
         }
@@ -1151,6 +1158,7 @@ impl State {
             match timer {
                 TunnResult::WriteToNetwork(d) => {
                     if let Some(ep) = p.endpoint() {
+                        p.note_tx(ep, d, now);
                         io.udp(ep, d);
                     }
                 }
@@ -1168,6 +1176,7 @@ impl State {
                 let init = p.shared.tunn().format_handshake_initiation(out, false);
                 if let TunnResult::WriteToNetwork(d) = init {
                     debug!(peer = %p.node_id.short(), age_s = age.as_secs(), "renégociation du handshake");
+                    p.note_tx(ep, d, now);
                     io.udp(ep, d);
                 }
             }
@@ -1467,6 +1476,53 @@ mod tests {
         // des deux côtés (initiateur et répondeur).
         assert!(s.peers[0].last_handshake_secs.is_some(), "A : last_handshake_secs absent");
         assert!(b.st.status().peers[0].last_handshake_secs.is_some(), "B : last_handshake_secs absent");
+    }
+
+    fn relay_pret(n: &mut Node, peer: NodeId) -> SocketAddr {
+        let rep: SocketAddr = "127.0.0.1:45999".parse().unwrap();
+        n.st.register_relay_shim(peer, rep);
+        n.st.set_relay_up(true);
+        rep
+    }
+
+    /// Un lien sain au repos (handshake récent, plus rien en vol) reste direct malgré un long silence.
+    #[test]
+    fn lien_sain_au_repos_reste_direct() {
+        let (mut a, mut b) = mk_nodes();
+        let hello = a.st.build_hello(false, None).unwrap();
+        a.io.udp.push((b.addr, hello));
+        pump(&mut a, &mut b);
+        let bid = b.st.node_id;
+        let rep = relay_pret(&mut a, bid);
+        let futur = Instant::now() + Duration::from_secs(60);
+        a.st.relay_fallback(futur);
+        assert_eq!(a.st.peers[&bid].endpoint(), Some(b.addr));
+        assert_ne!(a.st.peers[&bid].endpoint(), Some(rep));
+    }
+
+    /// Un pair injoignable (initiation directe sans réponse) bascule sur le relais après RELAY_AFTER.
+    #[test]
+    fn pair_injoignable_bascule_apres_relay_after() {
+        let (mut a, mut b) = mk_nodes();
+        let hello = a.st.build_hello(false, None).unwrap();
+        a.io.udp.push((b.addr, hello));
+        pump(&mut a, &mut b);
+        let bid = b.st.node_id;
+        let rep = relay_pret(&mut a, bid);
+        // renégociation émise par A, jamais reçue par B
+        let mut out = vec![0u8; 65536];
+        a.st.rekey_after = Duration::ZERO;
+        for p in a.st.peers.values_mut() {
+            p.up = true;
+        }
+        a.st.on_timer(&mut out, &mut a.io);
+        assert!(!a.io.udp.is_empty());
+        a.io.udp.clear();
+        let t0 = Instant::now();
+        a.st.relay_fallback(t0 + RELAY_AFTER - Duration::from_secs(1));
+        assert_eq!(a.st.peers[&bid].endpoint(), Some(b.addr), "trop tôt");
+        a.st.relay_fallback(t0 + RELAY_AFTER + Duration::from_secs(1));
+        assert_eq!(a.st.peers[&bid].endpoint(), Some(rep));
     }
 
     /// Le rekey proactif ne doit ni bloquer (verrou du Tunn non réentrant) ni rester muet.

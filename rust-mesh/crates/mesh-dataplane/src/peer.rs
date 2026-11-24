@@ -155,11 +155,18 @@ pub struct Peer {
     /// Liens annoncés par ce pair dans son dernier Hello valide, et leur horodatage.
     pub links: Vec<LinkInfo>,
     pub links_at: Option<Instant>,
-    pub born: Instant,
     /// Nœuds accrochés au relais WSS de ce pair (annoncés dans son Hello).
     pub relay_clients: Vec<NodeId>,
     /// Dernière tentative de passage en direct (limite de débit).
     pub last_upgrade: Option<Instant>,
+    /// Instant de la première initiation de handshake envoyée en direct restée sans réponse directe :
+    /// c'est le seul cas où l'on « attend une réponse » (un lien au repos ne reçoit que des keepalives).
+    pub direct_init_at: std::cell::Cell<Option<Instant>>,
+}
+
+/// Initiation de handshake WireGuard (type 1, 148 octets).
+pub fn is_handshake_init(d: &[u8]) -> bool {
+    d.len() == 148 && d[..4] == [1, 0, 0, 0]
 }
 
 /// Endpoint plausible (ni port 0, ni adresse non spécifiée/multicast).
@@ -179,10 +186,28 @@ impl Peer {
             up: false,
             links: Vec::new(),
             links_at: None,
-            born: Instant::now(),
             relay_clients: Vec::new(),
             last_upgrade: None,
+            direct_init_at: std::cell::Cell::new(None),
         }
+    }
+
+    /// Note l'envoi de `d` vers `ep` : une initiation partie en direct (hors relais) arme l'attente d'une réponse.
+    pub fn note_tx(&self, ep: SocketAddr, d: &[u8], now: Instant) {
+        if !is_handshake_init(d) || self.shared.relay_ep() == Some(ep) {
+            return;
+        }
+        let answered = self.direct_init_at.get().is_none_or(|t| self.shared.last_direct_rx().is_some_and(|r| r >= t));
+        if answered {
+            self.direct_init_at.set(Some(now));
+        }
+    }
+
+    /// Une réponse directe est attendue depuis plus de `after` et n'est pas venue.
+    pub fn direct_unanswered(&self, now: Instant, after: Duration) -> bool {
+        self.direct_init_at.get().is_some_and(|t| {
+            now.saturating_duration_since(t) > after && self.shared.last_direct_rx().is_none_or(|r| r < t)
+        })
     }
 
     pub fn endpoint(&self) -> Option<SocketAddr> {
