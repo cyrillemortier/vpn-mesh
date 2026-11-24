@@ -2,6 +2,7 @@
 //! Seuls les clients dont l'IP source appartient au CIDR du mesh sont acceptés (403 sinon).
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{StatusCode, header};
@@ -14,7 +15,9 @@ use mesh_dataplane::Status;
 use serde::Serialize;
 use tokio::sync::watch;
 
+use crate::mesh_api::mesh_api_router;
 use crate::pages;
+use crate::portal::PortalState;
 
 #[derive(Clone)]
 struct StatusState {
@@ -108,12 +111,18 @@ async fn api_status(State(st): State<StatusState>) -> Response {
 }
 
 pub fn status_router(cidr: Ipv4Net, rx: watch::Receiver<Status>) -> Router {
+    status_router_with_api(cidr, rx, None)
+}
+
+/// Page de statut + (sur l'autorité) API d'invitation par le mesh et routes publiques d'enrôlement (Contrats v7).
+/// Le filtre « clients du CIDR du mesh » couvre l'ensemble.
+pub fn status_router_with_api(cidr: Ipv4Net, rx: watch::Receiver<Status>, api: Option<Arc<PortalState>>) -> Router {
     let st = StatusState { cidr, rx };
-    Router::new()
-        .route("/", get(index))
-        .route("/api/status", get(api_status))
-        .layer(middleware::from_fn_with_state(st.clone(), only_mesh))
-        .with_state(st)
+    let mut app = Router::new().route("/", get(index)).route("/api/status", get(api_status)).with_state(st.clone());
+    if let Some(api) = api {
+        app = app.merge(mesh_api_router(api));
+    }
+    app.layer(middleware::from_fn_with_state(st, only_mesh))
 }
 
 /// Sert la page de statut jusqu'à `shutdown` (ou jusqu'à la fermeture de la source de statut).
@@ -121,9 +130,19 @@ pub async fn serve_status(
     listener: tokio::net::TcpListener,
     cidr: Ipv4Net,
     rx: watch::Receiver<Status>,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    let app = status_router(cidr, rx);
+    serve_status_with_api(listener, cidr, rx, shutdown, None).await
+}
+
+pub async fn serve_status_with_api(
+    listener: tokio::net::TcpListener,
+    cidr: Ipv4Net,
+    rx: watch::Receiver<Status>,
+    mut shutdown: watch::Receiver<bool>,
+    api: Option<Arc<PortalState>>,
+) -> anyhow::Result<()> {
+    let app = status_router_with_api(cidr, rx, api);
     axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(async move {
             while !*shutdown.borrow() {
@@ -143,10 +162,11 @@ pub async fn start_status(
     cidr: Ipv4Net,
     rx: watch::Receiver<Status>,
     shutdown: watch::Receiver<bool>,
+    api: Option<Arc<PortalState>>,
 ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
     let listener = tokio::net::TcpListener::bind(SocketAddr::from((ip, port))).await?;
     Ok(tokio::spawn(async move {
-        if let Err(e) = serve_status(listener, cidr, rx, shutdown).await {
+        if let Err(e) = serve_status_with_api(listener, cidr, rx, shutdown, api).await {
             tracing::warn!(error = %e, "page de statut arrêtée");
         }
     }))

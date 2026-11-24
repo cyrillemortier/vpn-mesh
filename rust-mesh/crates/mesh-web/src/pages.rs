@@ -82,6 +82,7 @@ pub fn portal_home(mesh_name: &str) -> String {
 <label>Durée<br><select id="ttl"><option value="900">15 minutes</option><option value="86400" selected>24 heures</option><option value="604800">7 jours</option></select></label>
 <label>Usages<br><input id="uses" type="number" min="1" max="10" value="1" style="width:5em"></label>
 <label>Note<br><input id="note" maxlength="80" placeholder="ex. téléphone de Léa"></label>
+<label class="adm" style="display:none"><input id="inv" type="checkbox"> peut inviter</label>
 <button id="mk">Créer un lien d'invitation</button></div><p id="msg" class="bad"></p></div>
 <div class="card"><h2 id="lt">Mes liens actifs</h2><table><thead><tr><th>Lien</th><th>Note</th><th class="own">Propriétaire</th><th>Expire</th><th>Usages</th><th></th></tr></thead><tbody id="links"></tbody></table></div>
 <script>
@@ -91,14 +92,14 @@ async function qr(){try{const r=await fetch('/api/qr',{cache:'no-store'});if(!r.
 setTimeout(qr,Math.max(5,Math.min(60,j.expires_at-Date.now()/1000-150))*1000)}catch(e){setTimeout(qr,10000)}}
 async function list(){const r=await fetch('/api/codes',{cache:'no-store'});if(!r.ok)return;const j=await r.json();
 $('who').textContent='Connecté : '+j.user+(j.is_admin?' (administrateur)':'');$('mn').textContent=j.mesh_name;
-$('lt').textContent=j.is_admin?'Tous les liens actifs':'Mes liens actifs';document.querySelectorAll('.own').forEach(e=>e.style.display=j.is_admin?'':'none');
+$('lt').textContent=j.is_admin?'Tous les liens actifs':'Mes liens actifs';document.querySelectorAll('.adm').forEach(e=>e.style.display=j.is_admin?'':'none');document.querySelectorAll('.own').forEach(e=>e.style.display=j.is_admin?'':'none');
 const tb=$('links');tb.replaceChildren();for(const c of j.codes){const tr=document.createElement('tr');
 const a=td(tr,'');const l=document.createElement('a');l.href=c.url;l.textContent=c.url.length>48?c.url.slice(0,45)+'…':c.url;a.className='mono';a.appendChild(l);
 const cp=document.createElement('button');cp.className='sec';cp.textContent='Copier';cp.onclick=()=>navigator.clipboard&&navigator.clipboard.writeText(c.url);a.appendChild(cp);
-td(tr,c.note);const o=td(tr,c.owner_name);o.className='own';o.style.display=j.is_admin?'':'none';
+td(tr,c.note+(c.can_invite?' (peut inviter)':''));const o=td(tr,c.owner_name);o.className='own';o.style.display=j.is_admin?'':'none';
 td(tr,new Date(c.expires_at*1000).toLocaleString());td(tr,c.uses_left+' / '+c.max_uses);
 const b=td(tr,'');const rb=document.createElement('button');rb.className='sec';rb.textContent='Révoquer';rb.onclick=async()=>{await fetch('/api/codes/'+c.id+'/revoke',{method:'POST',headers:H,body:'{}'});list()};b.appendChild(rb);tb.appendChild(tr)}}
-$('mk').onclick=async()=>{$('msg').textContent='';const r=await fetch('/api/codes',{method:'POST',headers:H,body:JSON.stringify({ttl_secs:+$('ttl').value,max_uses:+$('uses').value,note:$('note').value})});
+$('mk').onclick=async()=>{$('msg').textContent='';const r=await fetch('/api/codes',{method:'POST',headers:H,body:JSON.stringify({ttl_secs:+$('ttl').value,max_uses:+$('uses').value,note:$('note').value,can_invite:$('inv').checked})});
 if(!r.ok){$('msg').textContent='Création impossible ('+r.status+')';return}$('note').value='';list()};
 qr();list();setInterval(list,30000);
 </script>"##;

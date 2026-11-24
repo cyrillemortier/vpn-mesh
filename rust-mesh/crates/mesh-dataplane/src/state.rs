@@ -1000,6 +1000,12 @@ impl State {
             cert_serial: self.own.serial,
             cert_expires_at: self.own.expires_at,
             topology,
+            authority_ip: if self.identity.public() == self.mesh.authority_key {
+                Some(self.own.mesh_ip)
+            } else {
+                self.peers.values().find(|p| p.cert.identity_key == self.mesh.authority_key).map(|p| p.cert.mesh_ip)
+            },
+            can_invite: self.own.can_invite(),
         }
     }
 

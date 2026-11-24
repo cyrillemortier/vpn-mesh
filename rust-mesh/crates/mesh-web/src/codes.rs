@@ -36,6 +36,9 @@ pub struct CodeEntry {
     pub uses_left: u32,
     #[serde(default)]
     pub revoked: bool,
+    /// Le nœud admis avec ce code reçoit le droit d'inviter (rôle `invite`, Contrats v7).
+    #[serde(default)]
+    pub grant_invite: bool,
 }
 
 impl CodeEntry {
@@ -50,6 +53,7 @@ pub struct Redeemed {
     pub id: String,
     pub owner: String,
     pub owner_name: String,
+    pub grant_invite: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -152,6 +156,7 @@ impl CodeStore {
     }
 
     /// Crée un code. `ttl_secs` et `uses` sont bornés par l'appelant (portail) ; ici : > 0 et <= 10 usages.
+    #[allow(clippy::too_many_arguments)]
     pub fn create(
         &self,
         owner: &str,
@@ -160,6 +165,22 @@ impl CodeStore {
         ttl_secs: u64,
         uses: u32,
         note: &str,
+        now: u64,
+    ) -> Result<CodeEntry, CodeError> {
+        self.create_with(owner, owner_name, kind, ttl_secs, uses, note, false, now)
+    }
+
+    /// Comme `create`, avec `grant_invite` : le nœud admis reçoit le droit d'inviter.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_with(
+        &self,
+        owner: &str,
+        owner_name: &str,
+        kind: &str,
+        ttl_secs: u64,
+        uses: u32,
+        note: &str,
+        grant_invite: bool,
         now: u64,
     ) -> Result<CodeEntry, CodeError> {
         if ttl_secs == 0 || !(1..=10).contains(&uses) {
@@ -183,6 +204,7 @@ impl CodeStore {
             max_uses: uses,
             uses_left: uses,
             revoked: false,
+            grant_invite,
         };
         v.push(e.clone());
         self.persist(&v)?;
@@ -209,7 +231,7 @@ impl CodeStore {
             return Err(CodeError::Invalid);
         }
         e.uses_left -= 1;
-        let r = Redeemed { id: e.id.clone(), owner: e.owner.clone(), owner_name: e.owner_name.clone() };
+        let r = Redeemed { id: e.id.clone(), owner: e.owner.clone(), owner_name: e.owner_name.clone(), grant_invite: e.grant_invite };
         self.persist(&v)?;
         Ok(r)
     }
@@ -228,7 +250,7 @@ impl CodeStore {
         let mut out: Vec<CodeEntry> = self
             .lock()
             .iter()
-            .filter(|e| e.kind == "link" && e.is_active(now) && owner.is_none_or(|o| e.owner == o))
+            .filter(|e| e.kind == "link" && e.is_active(now) && owner.is_none_or(|o| e.owner == o || e.owner_name == o))
             .cloned()
             .collect();
         out.sort_by_key(|e| std::cmp::Reverse(e.created_at));
@@ -238,7 +260,7 @@ impl CodeStore {
     /// Révoque ; seul le propriétaire ou un admin (`owner = None`). Vrai si un code actif a été révoqué.
     pub fn revoke(&self, id: &str, owner: Option<&str>) -> bool {
         let mut v = self.lock();
-        let Some(e) = v.iter_mut().find(|e| e.id == id && owner.is_none_or(|o| e.owner == o)) else { return false };
+        let Some(e) = v.iter_mut().find(|e| e.id == id && owner.is_none_or(|o| e.owner == o || e.owner_name == o)) else { return false };
         if e.revoked {
             return false;
         }

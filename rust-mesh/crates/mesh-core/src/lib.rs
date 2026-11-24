@@ -339,9 +339,22 @@ pub struct MemberCert {
     pub owner_sub: Option<String>,
 }
 
+/// Rôle donnant le droit d'inviter un appareil (créer des codes d'enrôlement par le mesh).
+pub const ROLE_INVITE: &str = "invite";
+
+/// Vrai si ces rôles autorisent à inviter : `invite`, ou `admin` / `authority` qui l'impliquent.
+pub fn roles_allow_invite(roles: &[String]) -> bool {
+    roles.iter().any(|r| matches!(r.as_str(), "invite" | "admin" | "authority"))
+}
+
 impl MemberCert {
     pub fn is_expired(&self, now: u64) -> bool {
         self.expires_at.is_some_and(|exp| now >= exp)
+    }
+
+    /// Droit d'inviter (rôle `invite`, ou `admin` / `authority` qui l'impliquent).
+    pub fn can_invite(&self) -> bool {
+        roles_allow_invite(&self.roles)
     }
 }
 
@@ -517,6 +530,16 @@ pub fn decode_token<T: for<'de> Deserialize<'de>>(prefix: &str, token: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn droit_d_inviter_selon_les_roles() {
+        let r = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(roles_allow_invite(&r(&["member", "invite"])));
+        assert!(roles_allow_invite(&r(&["admin"])), "admin implique invite");
+        assert!(roles_allow_invite(&r(&["authority"])), "authority implique invite");
+        assert!(!roles_allow_invite(&r(&["member"])));
+        assert!(!roles_allow_invite(&[]));
+    }
 
     #[test]
     fn key_roundtrip_cbor_and_json_like() {

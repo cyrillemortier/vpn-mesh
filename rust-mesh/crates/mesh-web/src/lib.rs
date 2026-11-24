@@ -1,15 +1,20 @@
 //! Serveur HTTP intégré au démon rust-mesh (Contrats v5) :
 //! - page de statut par nœud (`status`), servie sur l'IP mesh, réservée aux clients du mesh ;
-//! - portail d'enrôlement de l'autorité (`portal`), derrière oauth2-proxy.
+//! - portail d'enrôlement de l'autorité (`portal`), derrière oauth2-proxy ;
+//! - API d'invitation par le mesh (`mesh_api`, Contrats v7) et relais d'enrôlement (`relay`).
 
 pub mod codes;
 pub mod identity;
+pub mod mesh_api;
 mod pages;
 pub mod portal;
 pub mod ratelimit;
+pub mod relay;
 pub mod status;
 #[cfg(test)]
 mod testutil;
 
-pub use portal::{PortalConfig, PortalState, portal_router, run_portal, serve_portal};
-pub use status::{serve_status, start_status, status_router};
+pub use mesh_api::mesh_api_router;
+pub use portal::{PortalConfig, PortalState, portal_router, public_router, run_portal, run_portal_with, serve_portal};
+pub use relay::{RelayConfig, relay_router, serve_relay};
+pub use status::{serve_status, start_status, status_router, status_router_with_api};

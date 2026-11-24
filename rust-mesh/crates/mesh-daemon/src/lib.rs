@@ -39,6 +39,8 @@ pub struct EnvConfig {
     pub web_port: Option<u16>,
     /// Portail d'enrôlement (autorité) : actif si `MESH_PORTAL_ADDR` est défini.
     pub portal: Option<mesh_web::PortalConfig>,
+    /// Relais d'enrôlement (`MESH_RELAY_ADDR`, ex. `0.0.0.0:8081`) : routes publiques relayées à l'autorité par le mesh.
+    pub relay_addr: Option<String>,
 }
 
 fn env_str(k: &str) -> Option<String> {
@@ -63,6 +65,7 @@ impl EnvConfig {
             web_off: env_str("MESH_WEB").is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no")),
             web_port: env_str("MESH_WEB_PORT").and_then(|s| s.parse().ok()),
             portal: None,
+            relay_addr: env_str("MESH_RELAY_ADDR"),
         }
     }
 
@@ -128,6 +131,8 @@ struct Daemon {
     inner: Mutex<Inner>,
     /// Sérialise les commandes de changement d'état.
     cmd: Mutex<()>,
+    /// État partagé (codes d'enrôlement) du portail HTTP et de l'API d'invitation par le mesh ; autorité seulement.
+    portal: std::sync::Mutex<Option<Arc<mesh_web::PortalState>>>,
 }
 
 fn revoked_message(e: &mesh_core::RevokedEntry) -> String {
@@ -160,6 +165,24 @@ fn write_want_up(dir: &Path, want_up: bool) {
 }
 
 impl Daemon {
+    /// État partagé du portail / de l'API d'invitation ; `None` si ce nœud n'est pas l'autorité.
+    /// `mesh_ip` : adresse du serveur mesh (URL de repli des liens quand `MESH_PUBLIC_URL` est absent).
+    fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_web::PortalState>> {
+        let mut g = self.portal.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_none() {
+            let cfg = match (&self.env.portal, mesh_ip) {
+                (Some(c), _) => c.clone(),
+                (None, Some(ip)) => mesh_web::PortalConfig::from_env_addr(
+                    self.dir.clone(),
+                    format!("{ip}:{}", self.env.web_port.unwrap_or(DEFAULT_WEB_PORT)),
+                ),
+                (None, None) => return None,
+            };
+            *g = mesh_web::PortalState::new(cfg).ok();
+        }
+        g.clone()
+    }
+
     async fn is_running(&self) -> bool {
         matches!(self.inner.lock().await.st, St::Running)
     }
@@ -252,7 +275,9 @@ impl Daemon {
         let (web_tx, web_rx) = watch::channel(false);
         if !self.env.web_off {
             let port = self.env.web_port.unwrap_or(DEFAULT_WEB_PORT);
-            match mesh_web::start_status(cert.mesh_ip, port, node.mesh.address_space, status_rx.clone(), web_rx).await {
+            // Autorité : l'API d'invitation par le mesh et les routes publiques d'enrôlement sont servies ici aussi.
+            let api = if node.mesh.authority_key == node.identity.public() { self.shared_portal(Some(cert.mesh_ip)) } else { None };
+            match mesh_web::start_status(cert.mesh_ip, port, node.mesh.address_space, status_rx.clone(), web_rx, api).await {
                 Ok(_) => info!("page de statut : http://{}:{port}/", cert.mesh_ip),
                 Err(e) => warn!(error = %e, "page de statut indisponible"),
             }
@@ -516,6 +541,15 @@ impl Daemon {
     }
 }
 
+/// Adresse HTTP de l'autorité d'après le fichier de statut du moteur (frais : moins de 60 s).
+fn authority_from_status_file(path: &Path, port: u16) -> Option<std::net::SocketAddr> {
+    let st: Status = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    if mesh_core::now_secs().saturating_sub(st.updated_at) > 60 {
+        return None;
+    }
+    st.authority_ip.map(|ip| std::net::SocketAddr::from((ip, port)))
+}
+
 /// Exécute le démon jusqu'à ce que `shutdown` passe à `true`.
 pub async fn run(opts: DaemonOptions, mut shutdown: watch::Receiver<bool>) -> Result<()> {
     let dir = opts.state_dir;
@@ -531,6 +565,7 @@ pub async fn run(opts: DaemonOptions, mut shutdown: watch::Receiver<bool>) -> Re
         env: env.clone(),
         inner: Mutex::new(Inner { st: St::Stopped, engine: None, generation: 0, joining: None, join_error: None }),
         cmd: Mutex::new(()),
+        portal: std::sync::Mutex::new(None),
     });
 
     // IPC d'abord : les clients peuvent interroger l'état pendant l'amorçage.
@@ -585,17 +620,37 @@ pub async fn run(opts: DaemonOptions, mut shutdown: watch::Receiver<bool>) -> Re
         }
     }
 
-    // Portail d'enrôlement (autorité seulement, Contrats v5).
+    // Portail d'enrôlement (autorité seulement, Contrats v5), partageant les codes avec l'API mesh.
     let (portal_stop_tx, portal_stop_rx) = watch::channel(false);
-    if let Some(pc) = env.portal.clone() {
-        if has_mesh(&dir) {
-            tokio::spawn(async move {
-                if let Err(e) = mesh_web::run_portal(pc, portal_stop_rx).await {
-                    error!(error = %e, "portail d'enrôlement");
-                }
-            });
-        } else {
-            warn!("MESH_PORTAL_ADDR défini mais aucun mesh : portail non démarré");
+    if env.portal.is_some() {
+        match has_mesh(&dir).then(|| d.shared_portal(None)).flatten() {
+            Some(st) => {
+                tokio::spawn(async move {
+                    if let Err(e) = mesh_web::run_portal_with(st, portal_stop_rx).await {
+                        error!(error = %e, "portail d'enrôlement");
+                    }
+                });
+            }
+            None if has_mesh(&dir) => warn!("MESH_PORTAL_ADDR défini mais ce nœud n'est pas l'autorité : portail non démarré"),
+            None => warn!("MESH_PORTAL_ADDR défini mais aucun mesh : portail non démarré"),
+        }
+    }
+
+    // Relais d'enrôlement (Contrats v7) : n'importe quel nœud ; l'autorité est découverte via le statut.
+    let (relay_stop_tx, relay_stop_rx) = watch::channel(false);
+    if let Some(addr) = env.relay_addr.clone() {
+        let status_path = mesh_node::status_file(&dir);
+        let port = env.web_port.unwrap_or(DEFAULT_WEB_PORT);
+        let authority: mesh_web::relay::AuthorityAddr = Arc::new(move || authority_from_status_file(&status_path, port));
+        match tokio::net::TcpListener::bind(&addr).await {
+            Ok(l) => {
+                tokio::spawn(async move {
+                    if let Err(e) = mesh_web::serve_relay(l, mesh_web::RelayConfig { authority }, relay_stop_rx).await {
+                        error!(error = %e, "relais d'enrôlement");
+                    }
+                });
+            }
+            Err(e) => warn!(error = %e, %addr, "MESH_RELAY_ADDR : relais non démarré"),
         }
     }
 
@@ -610,6 +665,7 @@ pub async fn run(opts: DaemonOptions, mut shutdown: watch::Receiver<bool>) -> Re
     info!("arrêt du démon");
     let _ = ipc_stop_tx.send(true);
     let _ = portal_stop_tx.send(true);
+    let _ = relay_stop_tx.send(true);
     d.stop().await;
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ipc).await;
     res

@@ -78,14 +78,15 @@ enum Cmd {
     Down,
     /// Crée une invitation (autorité uniquement, via le démon)
     Invite {
-        /// Durée de validité : 30m, 1h, 2d…
-        #[arg(long, default_value = "1h")]
-        ttl: String,
+        /// Durée de validité : 30m, 1h, 2d… (défaut : 1h ; 15m avec --qr)
+        #[arg(long)]
+        ttl: Option<String>,
         #[arg(long, default_value_t = 1)]
         uses: u32,
         #[arg(long = "route")]
         routes: Vec<Ipv4Net>,
-        #[arg(long = "role")]
+        /// Rôle inscrit dans le certificat (répétable) ; `invite` donne le droit d'inviter un appareil
+        #[arg(long = "role", alias = "roles")]
         roles: Vec<String>,
         /// Durée de vie des certificats émis (30d, 12h, 60s…), renouvelés automatiquement.
         /// Défaut : politique de l'autorité (`cert_ttl_secs` de node.toml), sinon sans expiration
@@ -98,6 +99,18 @@ enum Cmd {
         /// Invitation sans authentification OIDC (même si le mesh en a une)
         #[arg(long)]
         no_oidc: bool,
+        /// Crée un code d'enrôlement par le mesh (API de l'autorité, droit `invite` requis) et affiche le lien + un QR
+        #[arg(long, conflicts_with_all = ["routes", "cert_ttl", "oidc", "no_oidc"])]
+        qr: bool,
+        /// Avec --qr : ajoute l'entrée LAN `lan=<ip:port>` d'un relais local (MESH_RELAY_ADDR) au lien
+        #[arg(long, requires = "qr")]
+        lan: Option<String>,
+        /// Avec --qr : le nœud admis reçoit le droit d'inviter (administrateurs seulement)
+        #[arg(long, requires = "qr")]
+        can_invite: bool,
+        /// Avec --qr : note associée au code
+        #[arg(long, requires = "qr")]
+        note: Option<String>,
     },
     /// Configuration de l'authentification humaine OIDC / Keycloak (autorité, via le démon)
     Oidc {
@@ -249,7 +262,13 @@ fn run(cli: Cli) -> Result<()> {
             eprintln!("Mesh arrêté.");
             Ok(())
         }
-        Cmd::Invite { ttl, uses, routes, roles, cert_ttl, oidc, no_oidc } => {
+        Cmd::Invite { ttl, uses, qr: true, lan, can_invite, note, roles, .. } => {
+            let ttl = ttl.unwrap_or_else(|| "15m".into());
+            let can_invite = can_invite || roles.iter().any(|r| r == mesh_core::ROLE_INVITE);
+            invite_qr(&ep, parse_ttl(&ttl)?, uses, note.unwrap_or_default(), can_invite, lan)
+        }
+        Cmd::Invite { ttl, uses, routes, roles, cert_ttl, oidc, no_oidc, .. } => {
+            let ttl = ttl.unwrap_or_else(|| "1h".into());
             let ttl_secs = parse_ttl(&ttl)?;
             let cert_ttl_secs = cert_ttl.as_deref().map(parse_ttl).transpose()?;
             let r = ipc(&ep, Request::InviteCreate { ttl_secs, max_uses: uses, routes, roles, cert_ttl_secs, require_oidc: if oidc { Some(true) } else if no_oidc { Some(false) } else { None } })?;
@@ -293,6 +312,49 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Status { json } => status(&ep, json),
         Cmd::Daemon => daemon(dir, ep),
     }
+}
+
+/// `mesh invite --qr` : crée un code par l'API d'invitation de l'autorité (par le mesh ; en local si nous le sommes)
+/// et affiche le lien `https://…/j/<code>#ak=…[&lan=…]` avec un QR en caractères Unicode.
+fn invite_qr(ep: &str, ttl_secs: u64, uses: u32, note: String, can_invite: bool, lan: Option<String>) -> Result<()> {
+    if let Some(l) = &lan {
+        l.parse::<std::net::SocketAddrV4>().with_context(|| format!("--lan invalide : {l} (attendu ip:port)"))?;
+    }
+    let ds = ipc(ep, Request::Status)?.status.context("réponse sans statut")?;
+    let st = ds.mesh.context("le mesh n'est pas démarré (`mesh up`) : l'API d'invitation passe par le mesh")?;
+    let auth = st.authority_ip.context("autorité injoignable : IP mesh inconnue (pair non connecté ?)")?;
+    let port: u16 = std::env::var("MESH_WEB_PORT").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(8080);
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(std::time::Duration::from_secs(15)))
+        .build()
+        .into();
+    let mut resp = agent
+        .post(&format!("http://{auth}:{port}/api/mesh/codes"))
+        .header("X-Requested-With", "mesh-portal")
+        .content_type("application/json")
+        .send(serde_json::json!({ "ttl_secs": ttl_secs, "max_uses": uses, "note": note, "can_invite": can_invite }).to_string())
+        .map_err(|e| anyhow::anyhow!("autorité injoignable ({auth}:{port}) : {e} — l'autorité est-elle en 0.2.1 ou plus ?"))?;
+    let code = resp.status().as_u16();
+    let text = resp.body_mut().read_to_string().unwrap_or_default();
+    if code != 200 {
+        let msg = serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| v["error"].as_str().map(String::from)).unwrap_or_else(|| text.trim().to_string());
+        bail!("l'autorité refuse (HTTP {code}){}", if msg.is_empty() { String::new() } else { format!(" : {msg}") });
+    }
+    let v: serde_json::Value = serde_json::from_str(&text).context("réponse illisible")?;
+    let mut url = v["url"].as_str().context("réponse sans lien")?.to_string();
+    if let Some(l) = &lan {
+        url.push_str(&format!("&lan={l}"));
+        if st.listen_port != 51820 {
+            url.push_str(&format!("&sp={}", st.listen_port));
+        }
+    }
+    let qr = qrcode::QrCode::new(url.as_bytes()).context("génération du QR")?;
+    let art = qr.render::<qrcode::render::unicode::Dense1x2>().quiet_zone(true).build();
+    eprintln!("Lien valable {} s, {uses} utilisation(s). Sur l'autre appareil : scanner le QR, ou `mesh join <lien>`", ttl_secs);
+    eprintln!("{art}");
+    println!("{url}");
+    Ok(())
 }
 
 fn parse_ttl(s: &str) -> Result<u64> {

@@ -28,6 +28,12 @@ pub struct Status {
     /// Arêtes connues du mesh (liens locaux + liens annoncés par les pairs), dédupliquées (a < b).
     #[serde(default)]
     pub topology: Vec<Edge>,
+    /// IP mesh de l'autorité (la nôtre si nous le sommes), si elle est connue (Contrats v7).
+    #[serde(default)]
+    pub authority_ip: Option<Ipv4Addr>,
+    /// Le certificat de CE nœud porte le droit d'inviter (rôle `invite`, `admin` ou `authority`).
+    #[serde(default)]
+    pub can_invite: bool,
 }
 
 /// Arête de la topologie : `a` < `b` (node_id hexadécimaux).

@@ -724,14 +724,16 @@ impl mesh_dataplane::Admission for NodeAdmission {
 
 /// Admission par le portail HTTP (Contrats v5) : la demande signée (`rmjoin1.`) est vérifiée ici
 /// (preuve de possession), l'appelant a déjà validé le code d'enrôlement. `owner` = (nom, identifiant).
-pub fn admit_portal(authority_dir: &Path, request_token: &str, owner: (String, String)) -> Result<(MemberCert, AdmissionBundle)> {
+/// `invite` : accorde en plus le droit d'inviter (rôle `invite`) au nouveau nœud.
+pub fn admit_portal(authority_dir: &Path, request_token: &str, owner: (String, String), invite: bool) -> Result<(MemberCert, AdmissionBundle)> {
     let req: JoinRequest = mesh_core::decode_token(JOIN_REQUEST_PREFIX, request_token)
         .map_err(|e| anyhow!("demande invalide : {e}"))?;
     let body = mesh_crypto::verify_join_request(&req).map_err(|e| anyhow!("demande invalide : {e}"))?;
     if body.name.is_empty() || body.name.len() > 64 {
         bail!("nom de nœud invalide");
     }
-    let bundle = admit_body(authority_dir, &body, &AdmitOptions { owner: Some(owner), ..Default::default() })?;
+    let roles = if invite { vec!["member".to_string(), mesh_core::ROLE_INVITE.to_string()] } else { vec![] };
+    let bundle = admit_body(authority_dir, &body, &AdmitOptions { owner: Some(owner), roles, ..Default::default() })?;
     let cert = mesh_crypto::verify_cert(&bundle.mesh.authority_key, &bundle.mesh.mesh_id, &bundle.cert, mesh_core::now_secs())?;
     Ok((cert, bundle))
 }
@@ -748,7 +750,13 @@ pub struct JoinUrl {
     pub code: String,
     /// Empreinte de la clé d'autorité attendue.
     pub ak: String,
+    /// Entrée LAN « multi-entrées » (Contrats v7) : `lan=<ip:port>` dans le fragment, serveur HTTP d'un relais local.
+    pub lan: Option<std::net::SocketAddrV4>,
+    /// Port UDP WireGuard du relais LAN (`sp=`, défaut 51820), ajouté aux seeds si l'enrôlement passe par `lan`.
+    pub lan_udp_port: u16,
 }
+
+pub const DEFAULT_UDP_PORT: u16 = 51820;
 
 /// Vrai si la chaîne est un lien d'enrôlement HTTP(S) (et non une invitation `rminv1.`).
 pub fn is_join_url(s: &str) -> bool {
@@ -775,7 +783,11 @@ pub fn parse_join_url(url: &str) -> Result<JoinUrl> {
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow!("lien sans empreinte d'autorité (#ak=…) : refusé (épinglage obligatoire)"))?;
-    Ok(JoinUrl { base: format!("{scheme}://{host}"), code: code.to_string(), ak })
+    let param = |k: &str| frag.split('&').find_map(|kv| kv.strip_prefix(k).and_then(|v| v.strip_prefix('='))).map(|v| v.trim());
+    // Entrée LAN invalide : ignorée (le lien public reste valable seul).
+    let lan = param("lan").and_then(|v| v.parse::<std::net::SocketAddrV4>().ok()).filter(|a| a.port() != 0);
+    let lan_udp_port = param("sp").and_then(|v| v.parse::<u16>().ok()).filter(|p| *p != 0).unwrap_or(DEFAULT_UDP_PORT);
+    Ok(JoinUrl { base: format!("{scheme}://{host}"), code: code.to_string(), ak, lan, lan_udp_port })
 }
 
 /// Vérifie que le bundle reçu provient bien de l'autorité épinglée (`ak`).
@@ -808,21 +820,60 @@ fn info_matches(v: &serde_json::Value, ak: &str) -> bool {
     v["authority_fingerprint"].as_str().is_some_and(|f| f.eq_ignore_ascii_case(ak))
 }
 
-/// Choisit l'URL de base : l'URL privée annoncée par `/api/info` si elle répond en < 2 s
-/// (et annonce la même autorité), sinon celle du lien. Refuse d'emblée un serveur dont
-/// l'empreinte annoncée diffère de `ak` (aucune demande n'est envoyée).
-fn choose_base(link: &JoinUrl) -> Result<String> {
-    if let Ok(v) = fetch_info(&link.base, std::time::Duration::from_secs(8)) {
-        if !info_matches(&v, &link.ak) {
-            bail!("l'autorité annoncée par le serveur ne correspond pas à l'empreinte du lien (#ak) : adhésion refusée");
-        }
-        if let Some(private) = v["private_url"].as_str().map(|s| s.trim_end_matches('/').to_string()).filter(|s| !s.is_empty() && *s != link.base) {
-            if fetch_info(&private, std::time::Duration::from_secs(2)).is_ok_and(|p| info_matches(&p, &link.ak)) {
-                return Ok(private);
+/// Délai accordé à l'entrée LAN (un relais voisin répond en quelques ms).
+const LAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const PRIVATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const PUBLIC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Ordre d'essai des entrées d'un lien (Contrats v7) : 1. `lan` (si présent, 2 s) ; 2. URL privée annoncée
+/// par `/api/info` du lien ; 3. URL publique du lien. Chaque entrée est vérifiée (`/api/info` doit annoncer
+/// l'empreinte `ak`) avant tout envoi ; une entrée LAN qui échoue ou annonce une autre autorité est ignorée,
+/// une URL publique qui annonce une autre autorité interrompt l'adhésion.
+struct BasePlan<'a> {
+    link: &'a JoinUrl,
+    fetch: &'a mut dyn FnMut(&str, std::time::Duration) -> Result<serde_json::Value>,
+    stage: u8,
+}
+
+impl<'a> BasePlan<'a> {
+    fn new(link: &'a JoinUrl, fetch: &'a mut dyn FnMut(&str, std::time::Duration) -> Result<serde_json::Value>) -> Self {
+        Self { link, fetch, stage: 0 }
+    }
+
+    /// Prochaine base à essayer, avec un indicateur « entrée LAN ». `Ok(None)` : plus d'entrée.
+    fn next(&mut self) -> Result<Option<(String, bool)>> {
+        loop {
+            let stage = self.stage;
+            self.stage += 1;
+            match stage {
+                0 => {
+                    let Some(lan) = self.link.lan else { continue };
+                    let base = format!("http://{lan}");
+                    match (self.fetch)(&base, LAN_TIMEOUT) {
+                        Ok(v) if info_matches(&v, &self.link.ak) => return Ok(Some((base, true))),
+                        Ok(_) => tracing::warn!("entrée LAN {lan} : autorité différente de l'empreinte du lien, ignorée"),
+                        Err(e) => tracing::info!("entrée LAN {lan} injoignable : {e}"),
+                    }
+                }
+                1 => match (self.fetch)(&self.link.base, PUBLIC_TIMEOUT) {
+                    Ok(v) => {
+                        if !info_matches(&v, &self.link.ak) {
+                            bail!("l'autorité annoncée par le serveur ne correspond pas à l'empreinte du lien (#ak) : adhésion refusée");
+                        }
+                        let private = v["private_url"].as_str().map(|s| s.trim_end_matches('/').to_string()).filter(|s| !s.is_empty() && *s != self.link.base);
+                        if let Some(p) = private {
+                            if (self.fetch)(&p, PRIVATE_TIMEOUT).is_ok_and(|i| info_matches(&i, &self.link.ak)) {
+                                return Ok(Some((p, false)));
+                            }
+                        }
+                    }
+                    Err(e) => tracing::info!("{} : /api/info injoignable : {e}", self.link.base),
+                },
+                2 => return Ok(Some((self.link.base.clone(), false))),
+                _ => return Ok(None),
             }
         }
     }
-    Ok(link.base.clone())
 }
 
 /// Adhésion par lien d'enrôlement (QR / `mesh join https://…/j/<code>#ak=…`), sans UDP :
@@ -846,21 +897,34 @@ pub async fn join_with_url(dir: &Path, url: &str, node_name: &str, listen_port: 
     let token = mesh_core::encode_token(JOIN_REQUEST_PREFIX, &request)?;
     let payload = serde_json::json!({ "code": link.code, "join_request": token }).to_string();
     let l2 = link.clone();
-    let bundle_token = tokio::task::spawn_blocking(move || -> Result<String> {
-        let base = choose_base(&l2)?;
-        let mut resp = web_agent(std::time::Duration::from_secs(20))
-            .post(&format!("{base}/api/enroll"))
-            .content_type("application/json")
-            .send(payload)
-            .map_err(|e| anyhow!("autorité injoignable : {e}"))?;
-        let status = resp.status().as_u16();
-        let text = resp.body_mut().read_to_string().map_err(|e| anyhow!("{e}"))?;
-        if status != 200 {
-            let msg = serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| v["error"].as_str().map(String::from));
-            bail!("enrôlement refusé (HTTP {status}){}", msg.map(|m| format!(" : {m}")).unwrap_or_default());
+    let (bundle_token, via_lan) = tokio::task::spawn_blocking(move || -> Result<(String, bool)> {
+        let mut fetch = |base: &str, t: std::time::Duration| fetch_info(base, t);
+        let mut plan = BasePlan::new(&l2, &mut fetch);
+        let mut last_err = anyhow!("aucune entrée disponible");
+        while let Some((base, lan)) = plan.next()? {
+            // Erreur de transport : entrée suivante. Toute réponse HTTP (même un refus) met fin aux essais.
+            let mut resp = match web_agent(std::time::Duration::from_secs(20))
+                .post(&format!("{base}/api/enroll"))
+                .content_type("application/json")
+                .send(payload.clone())
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = anyhow!("autorité injoignable ({base}) : {e}");
+                    continue;
+                }
+            };
+            let status = resp.status().as_u16();
+            let text = resp.body_mut().read_to_string().map_err(|e| anyhow!("{e}"))?;
+            if status != 200 {
+                let msg = serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| v["error"].as_str().map(String::from));
+                bail!("enrôlement refusé (HTTP {status}){}", msg.map(|m| format!(" : {m}")).unwrap_or_default());
+            }
+            let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| anyhow!("réponse illisible : {e}"))?;
+            let b = v["bundle"].as_str().map(String::from).ok_or_else(|| anyhow!("réponse sans bundle"))?;
+            return Ok((b, lan));
         }
-        let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| anyhow!("réponse illisible : {e}"))?;
-        v["bundle"].as_str().map(String::from).ok_or_else(|| anyhow!("réponse sans bundle"))
+        Err(last_err)
     })
     .await
     .map_err(|e| anyhow!("{e}"))??;
@@ -869,6 +933,11 @@ pub async fn join_with_url(dir: &Path, url: &str, node_name: &str, listen_port: 
     check_bundle_authority(&bundle, &link.ak)?;
     let cert = apply_bundle(dir, &bundle)?;
     add_seeds(dir, extra_seeds)?;
+    if via_lan && let Some(lan) = link.lan {
+        // Le relais LAN est un membre du mesh : premier pair à contacter (les seeds de l'autorité
+        // peuvent être injoignables d'ici ; ses hints nous feront découvrir le reste).
+        add_seeds(dir, &[format!("{}:{}", lan.ip(), link.lan_udp_port)])?;
+    }
     Ok(cert)
 }
 
@@ -1238,6 +1307,7 @@ pub struct NodeRecord {
     pub expires_at: Option<u64>,
     pub revoked: bool,
     pub owner: Option<String>,
+    pub roles: Vec<String>,
 }
 
 /// Certificats émis par l'autorité (`mesh nodes`).
@@ -1258,11 +1328,76 @@ pub fn list_nodes(dir: &Path) -> Result<Vec<NodeRecord>> {
                 expires_at: r.expires_at,
                 revoked: crl.is_revoked(&node_id),
                 owner: r.owner.clone(),
+                roles: r.roles.clone(),
             })
         })
         .collect();
     v.sort_by_key(|a| a.mesh_ip);
     Ok(v)
+}
+
+/// Appelant identifié par son IP mesh source (API d'invitation par le mesh, Contrats v7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InviteCaller {
+    pub name: String,
+    pub node_id: NodeId,
+    /// Propriétaire inscrit dans le certificat (OIDC), sinon `None`.
+    pub owner: Option<String>,
+    pub roles: Vec<String>,
+}
+
+impl InviteCaller {
+    /// Propriétaire des codes créés : `owner` du certificat, sinon le nom du nœud.
+    pub fn owner_id(&self) -> &str {
+        self.owner.as_deref().unwrap_or(&self.name)
+    }
+    /// `admin` ou `authority` : peut aussi accorder le droit d'inviter et gérer les codes des autres.
+    pub fn is_admin(&self) -> bool {
+        self.roles.iter().any(|r| r == "admin" || r == "authority")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CallerError {
+    NotMember,
+    Revoked,
+    Expired,
+    NoInviteRight,
+    Internal(String),
+}
+
+impl std::fmt::Display for CallerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            CallerError::NotMember => "appelant inconnu : n'est pas un membre du mesh",
+            CallerError::Revoked => "nœud révoqué",
+            CallerError::Expired => "certificat expiré",
+            CallerError::NoInviteRight => "ce nœud n'a pas le droit d'inviter (rôle `invite` requis)",
+            CallerError::Internal(e) => e,
+        })
+    }
+}
+
+/// Identifie l'appelant d'après l'IP mesh source (WireGuard garantit que l'IP source correspond au pair)
+/// puis vérifie : certificat émis par l'autorité (IPAM), non révoqué, non expiré, droit d'inviter.
+/// À exécuter sur l'autorité.
+pub fn invite_caller(dir: &Path, ip: Ipv4Addr) -> std::result::Result<InviteCaller, CallerError> {
+    let internal = |e: anyhow::Error| CallerError::Internal(format!("{e:#}"));
+    let (mesh, _) = authority_identity(dir).map_err(internal)?;
+    let ipam = load_ipam(dir).map_err(internal)?;
+    let (crl, _) = load_revocations(dir, &mesh);
+    let (key, rec) = ipam.nodes.iter().find(|(_, r)| r.mesh_ip == ip).ok_or(CallerError::NotMember)?;
+    let node_id = key.parse::<NodeId>().map_err(|e| CallerError::Internal(e.to_string()))?;
+    if crl.is_revoked(&node_id) {
+        return Err(CallerError::Revoked);
+    }
+    if rec.expires_at.is_some_and(|e| mesh_core::now_secs() >= e) {
+        return Err(CallerError::Expired);
+    }
+    if !mesh_core::roles_allow_invite(&rec.roles) {
+        return Err(CallerError::NoInviteRight);
+    }
+    Ok(InviteCaller { name: rec.name.clone(), node_id, owner: rec.owner.clone(), roles: rec.roles.clone() })
 }
 
 /// Renouvellement côté autorité pour un certificat courant DÉJÀ vérifié (signature, mesh, non
@@ -1346,7 +1481,7 @@ mod tests {
     fn join_url_parsing() {
         let ak = "ab".repeat(32);
         let u = parse_join_url(&format!("https://mesh.example.org/j/ABC123#ak={ak}")).unwrap();
-        assert_eq!(u, JoinUrl { base: "https://mesh.example.org".into(), code: "ABC123".into(), ak: ak.clone() });
+        assert_eq!(u, JoinUrl { base: "https://mesh.example.org".into(), code: "ABC123".into(), ak: ak.clone(), lan: None, lan_udp_port: 51820 });
         let u = parse_join_url(&format!(" http://127.0.0.1:8081/j/XYZ/#foo=1&ak={}", ak.to_uppercase())).unwrap();
         assert_eq!((u.base.as_str(), u.code.as_str(), u.ak.as_str()), ("http://127.0.0.1:8081", "XYZ", ak.as_str()));
         // épinglage obligatoire, chemin et schéma stricts
@@ -1358,11 +1493,147 @@ mod tests {
     }
 
     #[test]
+    fn join_url_multi_entrees() {
+        let ak = "ab".repeat(32);
+        let u = parse_join_url(&format!("https://mesh.example.org/j/ABC#ak={ak}&lan=192.168.1.20:8099&sp=51821")).unwrap();
+        assert_eq!(u.lan, Some("192.168.1.20:8099".parse().unwrap()));
+        assert_eq!(u.lan_udp_port, 51821);
+        assert_eq!(u.base, "https://mesh.example.org", "l'URL publique reste valide seule");
+        // l'ordre des paramètres du fragment est libre ; une entrée LAN invalide est ignorée
+        let u = parse_join_url(&format!("https://h/j/ABC#lan=10.0.0.5:8081&ak={ak}")).unwrap();
+        assert_eq!(u.lan, Some("10.0.0.5:8081".parse().unwrap()));
+        for bad in ["lan=nimporte", "lan=evil.example:80", "lan=10.0.0.5", "lan=10.0.0.5:0"] {
+            assert_eq!(parse_join_url(&format!("https://h/j/ABC#ak={ak}&{bad}")).unwrap().lan, None, "{bad}");
+        }
+        // `lan` ne remplace jamais `ak` : sans empreinte, refus
+        assert!(parse_join_url("https://h/j/ABC#lan=10.0.0.5:8081").is_err());
+    }
+
+    fn info_of(ak: &str, private: Option<&str>) -> serde_json::Value {
+        serde_json::json!({ "authority_fingerprint": ak, "private_url": private })
+    }
+
+    /// Consomme le plan d'essai ; `fetch` simule les réponses `/api/info` par base. Renvoie (bases proposées, appels info).
+    fn run_plan(link: &JoinUrl, mut table: impl FnMut(&str) -> Option<serde_json::Value>) -> (Vec<(String, bool)>, Vec<String>, Option<String>) {
+        let mut calls = vec![];
+        let mut fetch = |b: &str, _t: std::time::Duration| {
+            calls.push(b.to_string());
+            table(b).ok_or_else(|| anyhow!("injoignable"))
+        };
+        let mut plan = BasePlan::new(link, &mut fetch);
+        let mut out = vec![];
+        let mut err = None;
+        loop {
+            match plan.next() {
+                Ok(Some(b)) => out.push(b),
+                Ok(None) => break,
+                Err(e) => {
+                    err = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+        (out, calls, err)
+    }
+
+    #[test]
+    fn plan_lan_puis_prive_puis_public_avec_ak() {
+        let ak = "ab".repeat(32);
+        let bad = "00".repeat(32);
+        let link = parse_join_url(&format!("https://pub.test/j/ABC#ak={ak}&lan=192.168.1.20:8099")).unwrap();
+        let (lan, prv, publ) = ("http://192.168.1.20:8099", "https://priv.test", "https://pub.test");
+        // 1. tout répond : lan, puis privée, puis publique, dans cet ordre
+        let (out, _, err) = run_plan(&link, |b| match b {
+            "http://192.168.1.20:8099" => Some(info_of(&ak, None)),
+            "https://pub.test" => Some(info_of(&ak, Some(prv))),
+            "https://priv.test" => Some(info_of(&ak, None)),
+            _ => None,
+        });
+        assert!(err.is_none());
+        assert_eq!(out, vec![(lan.to_string(), true), (prv.to_string(), false), (publ.to_string(), false)]);
+        // 2. lan injoignable : privée puis publique
+        let (out, calls, _) = run_plan(&link, |b| match b {
+            "https://pub.test" => Some(info_of(&ak, Some(prv))),
+            "https://priv.test" => Some(info_of(&ak, None)),
+            _ => None,
+        });
+        assert_eq!(out, vec![(prv.to_string(), false), (publ.to_string(), false)]);
+        assert_eq!(calls[0], lan, "lan essayée en premier");
+        // 3. lan annonce une autre autorité : ignorée (aucune demande ne lui serait envoyée)
+        let (out, _, err) = run_plan(&link, |b| match b {
+            "http://192.168.1.20:8099" => Some(info_of(&bad, None)),
+            "https://pub.test" => Some(info_of(&ak, None)),
+            _ => None,
+        });
+        assert!(err.is_none());
+        assert_eq!(out, vec![(publ.to_string(), false)]);
+        // 4. privée annonçant une autre autorité : ignorée, repli sur la publique
+        let (out, _, _) = run_plan(&link, |b| match b {
+            "https://pub.test" => Some(info_of(&ak, Some(prv))),
+            "https://priv.test" => Some(info_of(&bad, None)),
+            _ => None,
+        });
+        assert_eq!(out, vec![(publ.to_string(), false)]);
+        // 5. publique avec une autre autorité : abandon avant tout envoi
+        let (out, _, err) = run_plan(&link, |b| (b == "https://pub.test").then(|| info_of(&bad, None)));
+        assert!(out.is_empty());
+        assert!(err.unwrap().contains("empreinte"));
+        // 6. rien ne répond : la publique est tout de même tentée (l'`ak` du bundle fait foi ensuite)
+        let (out, _, err) = run_plan(&link, |_| None);
+        assert!(err.is_none());
+        assert_eq!(out, vec![(publ.to_string(), false)]);
+        // 7. sans lan : on ne contacte pas d'entrée LAN
+        let link = parse_join_url(&format!("https://pub.test/j/ABC#ak={ak}")).unwrap();
+        let (_, calls, _) = run_plan(&link, |_| None);
+        assert_eq!(calls, vec![publ.to_string()]);
+    }
+
+    #[test]
+    fn droit_d_inviter_et_appelant() {
+        let (a, b, c) = (tmp(), tmp(), tmp());
+        let auth = init(&a, "m");
+        let ip_of = |d: &Path, name: &str, roles: Vec<String>, owner: Option<(String, String)>| {
+            let req = create_join_request(d, name, 51820).unwrap();
+            admit(&a, &req, &AdmitOptions { roles, owner, ..Default::default() }).unwrap().0
+        };
+        // l'autorité elle-même : authority + admin impliquent invite
+        let me = invite_caller(&a, auth.mesh_ip).unwrap();
+        assert!(me.is_admin());
+        // sans droit : refusé ; avec le rôle invite : accepté (propriétaire = nom du nœud, sinon owner du certificat)
+        let plain = ip_of(&b, "tel-simple", vec![], None);
+        assert!(!plain.can_invite());
+        assert_eq!(invite_caller(&a, plain.mesh_ip), Err(CallerError::NoInviteRight));
+        let inv = ip_of(&c, "tel-alice", vec!["member".into(), "invite".into()], None);
+        assert!(inv.can_invite());
+        let who = invite_caller(&a, inv.mesh_ip).unwrap();
+        assert_eq!((who.owner_id(), who.is_admin()), ("tel-alice", false));
+        let d = tmp();
+        let owned = ip_of(&d, "tel-bob", vec!["invite".into()], Some(("bob".into(), "sub-bob".into())));
+        assert_eq!(invite_caller(&a, owned.mesh_ip).unwrap().owner_id(), "bob");
+        // IP inconnue : pas un membre
+        assert_eq!(invite_caller(&a, "10.73.9.9".parse().unwrap()), Err(CallerError::NotMember));
+        // révoqué : refusé même avec le droit
+        revoke(&a, "tel-alice", "perdu").unwrap();
+        assert_eq!(invite_caller(&a, inv.mesh_ip), Err(CallerError::Revoked));
+        // un nœud non autorité ne peut pas répondre
+        assert!(matches!(invite_caller(&b, plain.mesh_ip), Err(CallerError::Internal(_))));
+    }
+
+    #[test]
+    fn portal_droit_d_inviter_dans_le_certificat() {
+        let (a, b) = (tmp(), tmp());
+        init(&a, "m");
+        let req = create_join_request(&b, "tel", 51820).unwrap();
+        let (cert, _) = admit_portal(&a, &req, ("alice".into(), "alice@x".into()), true).unwrap();
+        assert!(cert.can_invite() && cert.roles.contains(&"member".to_string()));
+    }
+
+    #[test]
     fn portal_admission_and_ak_check() {
         let (a, b) = (tmp(), tmp());
         init(&a, "m");
         let req = create_join_request(&b, "tel", 51820).unwrap();
-        let (cert, bundle) = admit_portal(&a, &req, ("alice".into(), "alice@x".into())).unwrap();
+        let (cert, bundle) = admit_portal(&a, &req, ("alice".into(), "alice@x".into()), false).unwrap();
         assert_eq!(cert.owner.as_deref(), Some("alice"));
         assert_eq!(cert.owner_sub.as_deref(), Some("alice@x"));
         let ak = mesh_core::authority_fingerprint(&bundle.mesh.authority_key);
@@ -1370,7 +1641,7 @@ mod tests {
         check_bundle_authority(&bundle, &ak.to_uppercase()).unwrap();
         assert!(check_bundle_authority(&bundle, &"00".repeat(32)).is_err());
         // un jeton falsifié est refusé
-        assert!(admit_portal(&a, "rmjoin1.AAAA", ("x".into(), "x".into())).is_err());
+        assert!(admit_portal(&a, "rmjoin1.AAAA", ("x".into(), "x".into()), false).is_err());
     }
 
     #[test]

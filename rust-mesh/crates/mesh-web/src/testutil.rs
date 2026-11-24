@@ -4,7 +4,20 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 
 pub fn http(addr: SocketAddr, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> (u16, String) {
-    let mut s = TcpStream::connect(addr).unwrap();
+    http_from(None, addr, method, path, headers, body)
+}
+
+/// Comme `http`, depuis une IP source locale précise (127.0.0.x) : simule l'IP mesh de l'appelant.
+pub fn http_from(src: Option<std::net::Ipv4Addr>, addr: SocketAddr, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> (u16, String) {
+    let mut s = match src {
+        None => TcpStream::connect(addr).unwrap(),
+        Some(ip) => {
+            let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+            sock.bind(&SocketAddr::from((ip, 0)).into()).unwrap();
+            sock.connect(&addr.into()).unwrap();
+            sock.into()
+        }
+    };
     s.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\nContent-Length: {}\r\n", body.len());
     for (k, v) in headers {
