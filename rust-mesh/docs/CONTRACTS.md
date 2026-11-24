@@ -497,3 +497,90 @@ avec device grant, mapper `groups`, utilisateurs `alice` (groupe `mesh-users`) e
 - JWKS uniquement en mémoire : autorité redémarrée pendant une panne Keycloak = pas de nouvelle adhésion OIDC jusqu'au retour de Keycloak.
 - Android : `nativeJoinInvite` reste synchrone ; une invitation OIDC y affichera le prompt sur stderr seulement (UI d'authentification à faire).
 - Clients privés / secret, PKCE, CA privée pour l'émetteur (webpki-roots uniquement) : non gérés.
+
+---
+
+# Contrats v5 — serveur HTTP du démon : page de statut et portail d'enrôlement
+
+Crate `mesh-web` (axum 0.8 sans les fonctionnalités par défaut, `qrcode` en rendu SVG ; HTML/CSS/JS inline, clair/sombre, aucun framework).
+Le démon héberge deux serveurs indépendants. L'UDP WireGuard est inchangé ; seul l'**enrôlement** passe par HTTP(S).
+
+## A. Page de statut par nœud (tous les nœuds)
+- Écoute `<IP mesh du nœud>:MESH_WEB_PORT` (défaut 8080 ; `MESH_WEB=off` la désactive). Démarrée avec le moteur (IP mesh connue),
+  arrêtée avec lui (`mesh down`, révocation, erreur) et relancée au `mesh up`.
+- Lecture seule : `GET /` (état, pairs, carte SVG en étoile, débit calculé côté JS par différence de compteurs), `GET /api/status` (JSON :
+  mesh, nœud, IP, certificat, pairs avec `endpoint`, `path` = `lan`|`internet`|`inconnu`, `rtt_ms`, `last_handshake_secs`, `tx_bytes`, `rx_bytes`, `routes`).
+- **Contrôle d'accès** : l'IP source de la connexion TCP doit appartenir au CIDR du mesh, sinon `403` (corps neutre). Aucune authentification
+  applicative : appartenir au mesh (certificat + WireGuard) en tient lieu.
+
+## B. Portail d'enrôlement (autorité seulement)
+Activé par `MESH_PORTAL_ADDR` (ex. `0.0.0.0:8081`) ; absent = désactivé. Démarré si le nœud est l'autorité (sinon avertissement).
+
+### Routes
+| Route | Accès | Rôle |
+|---|---|---|
+| `GET /` | privé | page « Rejoindre le mesh » : QR, création de liens, liste/révocation |
+| `GET /api/qr` | privé | `{url, svg, expires_at, private_url}` : code court (10 min, 1 usage) de l'utilisateur, réutilisé tant qu'il reste > 2 min, sinon régénéré |
+| `GET /api/codes` | privé | liens actifs (les siens ; tous pour le groupe admin) |
+| `POST /api/codes` | privé | `{ttl_secs ∈ {900, 86400, 604800}, max_uses 1..10, note ≤ 80}` -> lien |
+| `POST /api/codes/{id}/revoke` | privé | révoque (propriétaire ou admin) |
+| `GET /j/{code}` | **public** | page d'atterrissage identique pour tout code (« Ouvrir dans l'app », releases Gitea, `mesh join <lien>`), aucune fuite d'information |
+| `POST /api/enroll` | **public** | enrôlement (ci-dessous) |
+| `GET /api/info` | **public** | `{name, mesh_id, authority_fingerprint, public_url, private_url}` |
+| `GET /.well-known/assetlinks.json` | **public** | Android App Links, paquet `com.rustmesh.vpn`, empreintes `MESH_ANDROID_CERT_SHA256` (liste vide si absente) |
+
+**Séparation public / privé (déploiement)** : la route publique (Cloudflare Tunnel, `mesh.mortier.live`) ne doit exposer QUE les préfixes
+`/j/`, `/api/enroll`, `/api/info` et `/.well-known/`, directement vers le port du portail, en **retirant** `X-Forwarded-Email/User/Groups`
+côté Traefik. Toute route qui crée, liste ou révoque des codes (`/`, `/api/qr`, `/api/codes…`) est hors de ces quatre préfixes et n'est servie
+qu'en privé (`mesh.priv.mortier.live`, derrière oauth2-proxy / Keycloak, non joignable depuis Internet). Les quatre préfixes publics ne lisent
+et n'exigent jamais d'en-tête d'identité (testé).
+
+### Identité (routes privées)
+Seuls `X-Forwarded-Email`, `X-Forwarded-User`, `X-Forwarded-Groups` (liste séparée par des virgules ; barre initiale ignorée) sont lus — oauth2-proxy
+avec `--pass-user-headers` les écrase systématiquement. `X-Auth-Request-*` est **ignoré**. Sans en-tête d'identité : `401`. Admin = groupe
+`MESH_PORTAL_ADMIN_GROUP` (défaut `admins`). Écritures : en-tête `X-Requested-With: mesh-portal` obligatoire (anti-CSRF : déclenche un preflight CORS
+que le portail ne satisfait jamais) sinon `403`. Propriétaire d'un code = e-mail (sinon utilisateur) ; nom inscrit dans le certificat (`MemberCert.owner`)
+= utilisateur (sinon e-mail), `owner_sub` = identifiant stable.
+
+### Codes (`authority/portal-codes.json`, 0600, écriture atomique)
+- 17 octets aléatoires du système (`getrandom`), 130 bits utilisés, base32 Crockford sans I/L/O/U : 26 caractères (saisie insensible à la casse ; O->0, I/L->1).
+- Entrée : `id` public (distinct du code, sert à la révocation), `code`, `owner`, `owner_name`, `note`, `kind` (`link`|`qr`), `created_at`, `expires_at`, `max_uses`, `uses_left`, `revoked`.
+- Consommation atomique (un seul verrou) ; usage rendu si l'admission échoue ; 50 liens actifs max par utilisateur ; entrées purgées 24 h après expiration.
+- Lien/QR : `{MESH_PUBLIC_URL}/j/{code}#ak={empreinte}`. **Empreinte** = clé publique Ed25519 d'autorité en hexadécimal minuscule (64 car., `mesh_core::authority_fingerprint`).
+  Le fragment `#ak=` n'est jamais envoyé au serveur par un navigateur ni par `ureq`.
+
+### `POST /api/enroll`
+Requête JSON `{ "code": "…", "join_request": "rmjoin1.…" }` — `join_request` est la `JoinRequest` signée **identique** à celle de l'adhésion hors ligne/en ligne
+(CBOR + base64url, preuve de possession vérifiée par `mesh_crypto::verify_join_request`). Réponse `200 {"bundle": "rmadmit1.…"}` (`AdmissionBundle` signé par
+l'autorité, même format qu'`admit`). Toute erreur : `{ "error": "demande refusée" }` générique (`400` requête, `403` code, `429` débit, `500`).
+Traitement : limite de débit -> normalisation du code -> décrément atomique -> `mesh_node::admit_portal(dir, request, (owner_name, owner))` (même `admit_body` que
+`NodeAdmission` : IPAM, révocations, certificat ; sérialisé par un verrou commun avec l'admission UDP) -> journal `info` « nœud admis par le portail » (propriétaire, nom, IP).
+Limites : 10 requêtes / min / IP cliente (`CF-Connecting-IP`, sinon premier `X-Forwarded-For`, sinon pair TCP) et 5 tentatives / min / code. Corps ≤ 64 Ko.
+
+### Client : `mesh join https://hôte/j/<code>#ak=<empreinte>`
+`mesh_node::join_with_url(dir, url, nom, port, seeds)` (le démon la choisit quand l'« invitation » commence par `http(s)://`, y compris via `MESH_INVITE`) :
+1. `#ak` **obligatoire** (sinon refus). 2. `GET /api/info` sur l'hôte du lien : si l'empreinte annoncée ≠ `ak`, abandon avant tout envoi. 3. Si `/api/info` annonce une
+`private_url` qui répond en < 2 s avec la même empreinte, elle est utilisée ; sinon l'hôte du lien. 4. `POST /api/enroll`. 5. `check_bundle_authority` : l'empreinte de
+`bundle.mesh.authority_key` doit valoir `ak`, puis `apply_bundle` (certificat vérifié avec la clé d'autorité du bundle, node_id/clés locales). Pas d'UDP, pas d'OIDC
+(le code, émis après authentification Keycloak du propriétaire, fait foi). `ureq` + rustls (aucun OpenSSL). Android : `nativeJoinUrl(stateDir, url, name)` -> JSON
+`{ok, meshIp, meshName}` ou `{ok:false, error}` (comme `nativeJoinInvite`) ; le Kotlin n'est pas modifié ici.
+
+## Variables d'environnement
+`MESH_WEB` (`off`), `MESH_WEB_PORT` (8080), `MESH_PORTAL_ADDR`, `MESH_PUBLIC_URL`, `MESH_PRIVATE_URL`, `MESH_ANDROID_CERT_SHA256` (virgules), `MESH_PORTAL_ADMIN_GROUP` (`admins`).
+
+## Sécurité et menaces
+- **Code volé / deviné** : 130 bits (inviable à deviner) + limites par IP et par code ; TTL court (15 min, 24 h ou 7 j), usages bornés, révocation immédiate. Un code volé
+  pendant sa validité permet d'enrôler un appareil au nom de son propriétaire : préférer 15 min / 1 usage ; le QR d'accueil vit 10 min / 1 usage. `mesh revoke` reste le recours après coup.
+- **Rejeu** : le décrément est atomique (testé en concurrence) ; une `JoinRequest` rejouée avec un code épuisé est refusée ; la même clé d'appareil ré-admise garde son IP.
+- **MITM côté Cloudflare / Internet** : le lien contient l'empreinte de la clé d'autorité (`#ak`) ; le bundle est refusé si l'autorité diffère, et `/api/info` est comparé avant l'envoi.
+  Un MITM peut toutefois lire le code et la `JoinRequest` (clés publiques) et consommer le code avant l'invité (déni de service ciblé) ; il ne peut pas forger de certificat ni
+  substituer une autre autorité. Le tunnel TLS Cloudflare termine le TLS : ne pas y transporter de secret autre que le code à courte durée.
+- **En-têtes d'identité falsifiés** : `X-Forwarded-*` ne valent que derrière oauth2-proxy. Le port `MESH_PORTAL_ADDR` ne doit être joignable que par oauth2-proxy
+  (privé) et Traefik (public, en-têtes retirés) : **NetworkPolicy** côté k8s. Hors proxy, n'importe qui pourrait forger l'identité et créer des liens. Les routes publiques ne les lisent pas ;
+  les routes privées répondent 401 sans eux.
+- **CSRF** : en-tête personnalisé exigé sur les écritures privées. **XSS** : contenu dynamique inséré par `textContent` ; seul le SVG du QR (produit par le serveur) passe par `innerHTML`.
+- **Page de statut** : exposée seulement sur l'IP mesh, clients du CIDR du mesh ; pas d'écriture ; le nom/endpoint des pairs est visible de tout membre (déjà vrai via les Hello).
+- **Limites** : limitation de débit en mémoire (remise à zéro au redémarrage) ; l'IP cliente est celle déclarée par le proxy ; pas de journal d'audit au-delà des logs `info`.
+- Tests : unitaires `mesh-web` (codes : TTL/usages/révocation/concurrence/persistance ; identité ; accès par CIDR ; portail complet) et `mesh-node` (analyse de lien, `ak`) ;
+  e2e `unshare -rn bash scripts/e2e-portal.sh` (portail sur 0.0.0.0 car le nœud B vit dans un autre netns : création du code par en-têtes simulés, `mesh join <lien>`, ping,
+  page de statut via le mesh, propriétaire dans `mesh nodes`, code réutilisé refusé, `ak` erroné refusé).

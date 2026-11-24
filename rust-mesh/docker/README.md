@@ -20,7 +20,21 @@ Image publiée par la CI Gitea (`.gitea/workflows/`) sur Harbor :
 | `MESH_INIT_ROUTES` | avec `MESH_INIT_*` : sous-réseaux routés par le nœud fondateur, séparés par des virgules (ex. `192.168.60.0/24`) |
 | `MESH_STATE_DIR` | état persistant (défaut de l'image : `/var/lib/rust-mesh`, à monter en volume) |
 | `MESH_SOCKET` | socket IPC (défaut `/run/rust-mesh/meshd.sock`) |
+| `MESH_WEB` | `off` : désactive la page de statut (sinon servie sur `<IP mesh>:MESH_WEB_PORT`, réservée aux clients du mesh) |
+| `MESH_WEB_PORT` | port de la page de statut (défaut 8080) |
+| `MESH_PORTAL_ADDR` | autorité : adresse d'écoute du portail d'enrôlement (ex. `0.0.0.0:8081`) ; absent = désactivé |
+| `MESH_PUBLIC_URL`, `MESH_PRIVATE_URL` | URLs publique / privée du portail (ex. `https://mesh.mortier.live`, `https://mesh.priv.mortier.live`) : contenu des QR et liens, `/api/info` |
+| `MESH_ANDROID_CERT_SHA256` | empreinte(s) SHA-256 du certificat de signature de l'app Android (`/.well-known/assetlinks.json`) |
+| `MESH_PORTAL_ADMIN_GROUP` | groupe voyant/révoquant tous les liens (défaut `admins`) |
 | `RUST_LOG` | niveau de journalisation |
+
+## Portail d'enrôlement (Contrats v5)
+
+Sur l'autorité : `MESH_PORTAL_ADDR=0.0.0.0:8081`. Le portail fait confiance aux en-têtes `X-Forwarded-Email/User/Groups` posés par oauth2-proxy :
+**le port ne doit être joignable que par oauth2-proxy et Traefik** (NetworkPolicy). Route publique (Cloudflare Tunnel) : uniquement `/j/`, `/api/enroll`, `/api/info`,
+`/.well-known/`, directement vers le portail, avec suppression des en-têtes `X-Forwarded-Email/User/Groups` ; le reste (`/`, `/api/qr`, `/api/codes`) seulement en privé
+derrière oauth2-proxy. La page de statut (port 8080 sur l'IP mesh) n'est pas publiée : elle n'est joignable que depuis le mesh.
+Client : `mesh join https://mesh.mortier.live/j/<code>#ak=<empreinte>` (ou `MESH_INVITE` avec ce lien).
 
 ## Prérequis
 

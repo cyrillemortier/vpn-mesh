@@ -54,6 +54,14 @@ Référence : `../mesh-rust-note-cadrage.md`. Contrats d'API : `docs/CONTRACTS.m
 - Keycloak de test : `docker/keycloak/` (26.8.2, realm `rust-mesh`, alice/bob). E2E : `bash scripts/e2e-oidc.sh` OK (alice admise owner=alice, bob refusé, tunnel vivant Keycloak coupé) ; `e2e-invite.sh` et `e2e-revoke.sh` OK ; bench 3,9 Gbit/s (pas de régression). Détails et limites : `docs/CONTRACTS.md` Contrats v4.
 - Reste : UI Android pour le prompt OIDC, Keycloak réel du homelab (HTTPS), liaison jeton/device, Cloudflare bootstrap (reporté).
 
+## Serveur HTTP du démon, portail d'enrôlement (2026-11-24, Contrats v5, version 0.2.0 visée)
+
+- Crate `mesh-web` : page de statut par nœud (IP mesh, CIDR du mesh seulement, carte SVG, `/api/status`) et portail d'autorité (`MESH_PORTAL_ADDR`) : QR, liens
+  d'invitation (15 min / 24 h / 7 j, 1-10 usages), révocation, `/j/<code>`, `/api/enroll`, `/api/info`, `assetlinks.json`. Identité oauth2-proxy via `X-Forwarded-*` uniquement.
+- Client : `mesh join https://…/j/<code>#ak=…` (`mesh_node::join_with_url`, épinglage de l'autorité), JNI `nativeJoinUrl` (Kotlin à faire).
+- Tests : unitaires `mesh-web`/`mesh-node`, e2e `unshare -rn bash scripts/e2e-portal.sh`.
+- Reste : manifestes k8s (NetworkPolicy, Traefik, oauth2-proxy), UI Android (scan QR, App Links), numéro de version 0.2.0 du workspace, TLS direct non géré (derrière proxy).
+
 ## Limites connues
 
 - `parse_handshake_anon` fait un DH avant la vérification mac1 du rate limiter : risque CPU en cas de flood d'initiations.
