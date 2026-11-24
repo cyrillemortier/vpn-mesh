@@ -6,8 +6,8 @@
 #  - CI (push main + pull_request) : clippy + tests, build Windows (mingw), APK Android, image Docker.
 #  - CD (push main uniquement, tout vert) : image poussée sur Harbor
 #      harbor.nuc.mortier.live/homelab/rust-mesh:latest et :main-<sha7>
-# Secret HARBOR_PASSWORD : synchronisé depuis Vaultwarden, comme les autres dépôts du homelab
-# (ligne sync-targets « gitea:homelab-vpn:HARBOR_PASSWORD=password » sur l'élément Harbor).
+# Secret HARBOR_PASSWORD : hérité du niveau global de Gitea (comme budget, osint-toolbox…),
+# rien à déclarer dans le dépôt.
 name: ci
 on:
   push:

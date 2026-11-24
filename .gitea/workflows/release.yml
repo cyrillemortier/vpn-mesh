@@ -3,7 +3,7 @@
 #  - image Docker poussée sur Harbor.
 #
 #    harbor.nuc.mortier.live/homelab/rust-mesh:X.Y.Z et :stable
-# Secret HARBOR_PASSWORD (compte admin, synchronisé depuis Vaultwarden, voir ci.yml).
+# Secret HARBOR_PASSWORD (compte admin) : hérité du niveau global de Gitea, voir ci.yml.
 # La release Gitea utilise le jeton automatique du job (github.token).
 name: release
 on:

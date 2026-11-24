@@ -45,4 +45,4 @@ Gitea Actions sur le runner `ubuntu-latest` (gmktec) ; jobs indépendants, paral
 | push `main`, tout vert | image `harbor.nuc.mortier.live/homelab/rust-mesh:latest` et `:main-<sha7>` |
 | tag `vX.Y.Z` | release Gitea (Linux, Windows, APK) et image `:X.Y.Z`, `:stable` |
 
-Secret : `HARBOR_PASSWORD`, synchronisé depuis Vaultwarden (ligne `sync-targets` `gitea:homelab-vpn:HARBOR_PASSWORD=password` sur l'élément Harbor). Versions : [CHANGELOG.md](CHANGELOG.md).
+Secret : `HARBOR_PASSWORD`, hérité du niveau global de Gitea (rien à déclarer dans le dépôt). Versions : [CHANGELOG.md](CHANGELOG.md).
