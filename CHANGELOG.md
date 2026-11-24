@@ -10,6 +10,16 @@ Versions [semver](https://semver.org/lang/fr/) : un tag `vX.Y.Z` publie la relea
 
 ## Non publié
 
+## 0.2.1 — 2026-11-24
+
+- **Inviter depuis n'importe quel membre autorisé** : rôle `invite` dans le certificat (`admin` et `authority` l'impliquent), API d'invitation par le mesh sur l'autorité (`/api/mesh/codes`, appelant identifié par son IP mesh, sans Keycloak).
+- **Android** : bouton « Inviter un appareil » — QR code plein écran avec compte à rebours, « Partager le lien » (mail, SMS), relais temporaire sur l'IP Wi-Fi du téléphone.
+- **Liens multi-entrées** : `…#ak=…&lan=ip:port` ; le nouvel appareil essaie le relais du téléphone, puis l'URL privée, puis la publique, en vérifiant l'autorité à chaque étape.
+- **Relais d'enrôlement** (`MESH_RELAY_ADDR`) : un membre sert les 4 routes publiques et les relaie à l'autorité par le mesh — une seule URL publique servie par plusieurs pods.
+- **CLI** : `mesh invite --qr` (QR code dans le terminal), `--can-invite`, `--lan`.
+- **Correctif** : erreur clippy `collapsible_if` qui faisait échouer la CI depuis 0.2.0.
+- Contrats v7.
+
 ## 0.2.0 — 2026-11-24
 
 - **Serveur HTTP du démon** : page de statut par nœud sur son IP mesh (`http://10.73.0.X:8080`, réservée aux membres), JSON `/api/status`.
