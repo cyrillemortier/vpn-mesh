@@ -94,7 +94,21 @@ jobs:
       - uses: actions/checkout@v4
       - run: rust-mesh/scripts/ci-docker-cli.sh
       - name: Build APK (docker build, sans montage)
-        run: APK_NAME=rust-mesh-${GITHUB_REF_NAME}-android.apk rust-mesh/scripts/ci-build-apk.sh out
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          # Empreinte attendue (celle publiée par le portail dans assetlinks) ; échec si différente.
+          ANDROID_CERT_SHA256: 22:FD:18:ED:FF:A9:1E:5E:8D:81:B1:B2:D9:F5:E8:FD:BB:C9:E9:20:23:86:79:4F:71:54:2F:1A:2C:BC:20:48
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_B64" ]; then
+            ks=$(mktemp "${RUNNER_TEMP:-/tmp}/android-ks.XXXXXX")
+            trap 'rm -f "$ks"' EXIT
+            printf '%s' "$ANDROID_KEYSTORE_B64" | base64 -d > "$ks"
+            export ANDROID_KEYSTORE_FILE="$ks"
+          fi
+          APK_NAME=rust-mesh-${GITHUB_REF_NAME}-android.apk rust-mesh/scripts/ci-build-apk.sh out
       - uses: actions/upload-artifact@v3
         with: { name: android, path: out/ }
 
