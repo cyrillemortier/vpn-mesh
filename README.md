@@ -1,15 +1,15 @@
 # homelab-vpn — rust-mesh
 
-VPN mesh pair à pair (WireGuard en espace utilisateur, `boringtun`) écrit en Rust, auto-hébergé : chaque nœud parle directement aux autres, une autorité signe les certificats de membre, l'enrôlement humain passe par Keycloak (OIDC device flow).
+VPN mesh pair à pair (WireGuard en espace utilisateur, `boringtun`) écrit en Rust, auto-hébergé : chaque nœud parle directement aux autres ; une autorité (répliquée par Raft depuis 0.4) signe les certificats de membre ; un appareil rejoint le mesh par QR code ou lien d'invitation, même en 4G (relais WSS par le tunnel Cloudflare, aucun port ouvert).
 
-**État : en développement / test, pas en production.** Avancement détaillé : [SUIVI-AVANCEMENT.md](SUIVI-AVANCEMENT.md). Décision d'architecture : ADR `infra-0037` du référentiel ([archi.priv.mortier.live](https://archi.priv.mortier.live/)), page de wiki `rust-mesh`.
+**État : en test, déployé dans le homelab (k3s, PC, Android).** Avancement et reste à faire : **[SUIVI-AVANCEMENT.md](SUIVI-AVANCEMENT.md)**. Documentation : [rust-mesh/docs/README.md](rust-mesh/docs/README.md). Versions : [CHANGELOG.md](CHANGELOG.md). Décisions : ADR `infra-0037`, `infra-0038`, `infra-0039` du référentiel ([archi.priv.mortier.live](https://archi.priv.mortier.live/)), page de wiki `rust-mesh`.
 
 | Client | Forme | Doc |
 | --- | --- | --- |
 | Linux | service systemd `rust-mesh` + CLI `mesh` (comme Tailscale), module waybar/polybar | [packaging/README.md](rust-mesh/packaging/README.md) |
 | Windows | service `mesh-service.exe` + systray `mesh-tray.exe` (wintun) | [docs/test-windows.md](rust-mesh/docs/test-windows.md) |
 | macOS | `mesh` + launchd (non testé) | [packaging/README.md](rust-mesh/packaging/README.md) |
-| Android | APK (VpnService), rejoindre par lien `rustmesh://join?invite=` | [android/README.md](rust-mesh/android/README.md) |
+| Android | APK (VpnService) : rejoindre par QR code ou lien `https://…/j/…`, inviter, carte du mesh, nœud de sortie | [android/README.md](rust-mesh/android/README.md) |
 | Docker | `mesh daemon` configuré par variables d'environnement (GitOps) | [docker/README.md](rust-mesh/docker/README.md) |
 
 Réseau : un seul port **UDP 51820** (WireGuard et plan de contrôle multiplexés).
@@ -18,8 +18,8 @@ Réseau : un seul port **UDP 51820** (WireGuard et plan de contrôle multiplexé
 
 | Chemin | Contenu |
 | --- | --- |
-| `rust-mesh/crates/` | workspace Rust (core, crypto, proto, dataplane, platform, node, daemon, ipc, oidc, agent, winsvc, tray, android) |
-| `rust-mesh/docs/` | note de cadrage, contrats d'API, benchmarks, tests |
+| `rust-mesh/crates/` | workspace Rust (core, crypto, proto, dataplane, platform, node, daemon, ipc, oidc, web, raft, agent, winsvc, tray, android) |
+| `rust-mesh/docs/` | index, contrats d'API (v1 à v12), note de cadrage, PKI interne, bancs, tests ([README](rust-mesh/docs/README.md)) |
 | `rust-mesh/scripts/` | tests bout en bout en netns, bancs de débit, builds (Android, CI) |
 | `rust-mesh/docker/` | image du démon, images de build (Windows, Android), Keycloak de test |
 | `.gitea/workflows/` | CI/CD |

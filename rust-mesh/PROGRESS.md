@@ -1,6 +1,6 @@
 # Suivi d'avancement — rust-mesh
 
-Référence : `../mesh-rust-note-cadrage.md`. Contrats d'API : `docs/CONTRACTS.md`.
+**Journal technique daté** (choix, tests, mesures, par session). L'avancement et le reste à faire ne sont plus suivis ici : voir [SUIVI-AVANCEMENT.md](../SUIVI-AVANCEMENT.md). Index de la documentation : [docs/README.md](docs/README.md) ; contrats : [docs/CONTRACTS.md](docs/CONTRACTS.md) ; cadrage : [docs/note-de-cadrage.md](docs/note-de-cadrage.md).
 
 ## Choix techniques (session du 2026-11-23)
 

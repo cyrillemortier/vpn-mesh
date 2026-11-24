@@ -1,5 +1,7 @@
 # Petite PKI interne pour le homelab
 
+> **Proposition, révisée le 25/11/2026.** Rien n'est déployé. Suite : tâche L5 de [SUIVI-AVANCEMENT.md](../../SUIVI-AVANCEMENT.md) ; contexte dans l'ADR infra-0039. Voir la section « Révision » en fin de note : les certificats HTTPS vus par les navigateurs restent publics.
+
 ## Objectif
 
 Mettre en place une infrastructure de clés publiques simple, autonome et maintenable pour :
@@ -163,3 +165,12 @@ Le socle recommandé est donc :
 > **Smallstep `step-ca`, une Root CA hors ligne, une Intermediate CA Services avec ACME et une Intermediate CA Devices pour le mTLS.**
 
 Cette architecture reste légère pour un homelab, tout en fournissant une base suffisamment propre pour Traefik, Kubernetes, les services internes et le futur réseau mesh.
+
+## Révision du 25/11/2026
+
+- **HTTPS des navigateurs : on ne change rien.** `*.priv.mortier.live` reste sur Let's Encrypt (DNS-01 par Traefik) et `mesh.mortier.live` / `<uuid>.mortier.live` sur Cloudflare. Un certificat interne n'est valide que si la racine est installée sur chaque appareil, ce qu'on ne veut pas (téléphones d'amis, navigateurs). L'**ACME interne pour Traefik** est donc retiré de la proposition.
+- **CA Services** : utile seulement pour des services sans nom public (base de données, Longhorn, IoT) ; facultative.
+- **CA Devices** : identité des machines ; elle **ancre la clé de l'autorité du mesh** sur la racine du homelab (chaîne vérifiable par des outils standards). Les certificats des nœuds gardent leur format compact (CBOR + Ed25519).
+- **CA SSH** : certificats de quelques heures, délivrés après connexion Keycloak (capacité `ssh` du mesh).
+- **Clés privées** : générées sur l'appareil, demande par CSR ; aucune clé privée n'est émise ni conservée par la PKI (pas de séquestre).
+- **Keycloak** dit *qui* demande (provisioner OIDC), step-ca signe.

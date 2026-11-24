@@ -1,5 +1,7 @@
 # Test du client Windows
 
+> **Historique : test de la version 0.1 en VM.** Les releases suivantes publient un zip Windows (onglet Releases) ; le test est à refaire avec la version courante (Windows ne peut ni offrir ni utiliser un nœud de sortie pour l'instant). Index : [README.md](README.md).
+
 **Date :** 23 novembre 2026
 **Banc :** [`dist/test-windows/`](../dist/test-windows/), non versionné. Le principe est décrit ci-dessous.
 

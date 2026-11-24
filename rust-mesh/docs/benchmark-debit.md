@@ -1,5 +1,7 @@
 # Banc de débit : rust-mesh vs WireGuard kernel
 
+> **À jour.** Banc de référence du data plane ; le spike qui l'a précédé est dans [spike-perf-dataplane.md](spike-perf-dataplane.md).
+
 **Date :** 23 novembre 2026
 **Script :** [`scripts/bench-throughput.sh`](../scripts/bench-throughput.sh). Il se lance sans root : `unshare -rn bash scripts/bench-throughput.sh`.
 **Machine :** Intel Core i7-1265U (12 threads), Fedora, kernel 7.2.

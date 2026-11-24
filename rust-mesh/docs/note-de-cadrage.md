@@ -1,5 +1,21 @@
 # Note de cadrage - Mesh VPN P2P distribué, souverain et auto-amorçable
 
+> **Document d'origine (23/11/2026), non réécrit.** Avancement et reste à faire : [SUIVI-AVANCEMENT.md](../../SUIVI-AVANCEMENT.md). Index : [README.md](README.md).
+>
+> **Écarts décidés depuis :**
+>
+> | Sujet | Note (origine) | Décidé | Où |
+> | --- | --- | --- | --- |
+> | WireGuard | noyau Linux, userspace ailleurs | **userspace (boringtun) partout**, un seul code ; noyau = optimisation éventuelle | PROGRESS, ADR 1 |
+> | Plan de contrôle | QUIC | messages UDP signés, **multiplexés sur le socket WireGuard** | CONTRACTS v1 |
+> | Joignabilité sans port ouvert | bootstrap Cloudflare, punch | + **relais WSS** `/relay` par le tunnel (trames chiffrées de bout en bout), retour en direct après perçage | CONTRACTS v8-v9, ADR infra-0038 |
+> | Enrôlement | Keycloak d'abord | codes 130 bits, QR, liens multi-entrées (`lan=`, `pub=`), rôle `invite` ; **Keycloak plus tard** (royaume dédié) | CONTRACTS v5-v7, ADR infra-0038 |
+> | Résilience | voters, consensus | **Raft** 3 réplicas identiques (k3s), état chiffré ou en mémoire ; **FROST 2 sur 3** pour la clé d'autorité | CONTRACTS v11, ADR infra-0039 |
+> | Clés des appareils | — | générées sur l'appareil, **aucun séquestre** | ADR infra-0039 |
+> | Nom public | — | `<uuid>.mortier.live` par mesh, défini dans le GitOps | CONTRACTS v10, ADR infra-0039 |
+> | Exit node (§18) | rôle approuvé | rôle `exit` accordé par l'autorité, choix par appareil, coupe-circuit en option | CONTRACTS v12 |
+> | Services entre appareils | — | dans le mesh (capacités inscrites dans le certificat), jamais hors mesh | ADR infra-0039 |
+
 **Statut :** proposition de cadrage / architecture initiale  
 **Version :** 1.2 - crypto-agilité et profils post-quantiques (voir Annexes B et C)  
 **Date :** 23 novembre 2026  

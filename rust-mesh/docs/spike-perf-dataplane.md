@@ -1,5 +1,7 @@
 # Spike : performance du data plane userspace (boringtun + tun-rs)
 
+> **Historique (23/11/2026).** Ce qui a été retenu (lots `sendmmsg`/`recvmmsg`, offload GSO/GRO, 2 threads) est dans le produit : résultats à jour dans [benchmark-debit.md](benchmark-debit.md). Le multi-cœurs (v4) reste à reprendre : tâche L9 de [SUIVI-AVANCEMENT.md](../../SUIVI-AVANCEMENT.md).
+
 > **⚠️ Contre-vérification (même jour, 3 runs) :** le 5,11 Gbit/s de v4 **ne se reproduit pas**. v4 varie de 0,5 à 3,8 Gbit/s, avec un CPU récepteur ~2 cœurs. v3 est stable entre 3,4 et 3,8 Gbit/s. **On porte v3 dans le produit.** Voir [benchmark-debit.md](benchmark-debit.md#contre-vérification-3-runs-indépendants-même-machine-mtu-1280).
 
 Code : [`spikes/perf-dataplane/`](../spikes/perf-dataplane) (projet cargo autonome, hors workspace). Banc : `unshare -rn bash spikes/perf-dataplane/bench.sh [variante...]` (sans root). Les chiffres de référence du produit sont dans [benchmark-debit.md](benchmark-debit.md).
