@@ -78,7 +78,14 @@ pub fn enable_subnet_router(
         bail!("nom d'interface invalide: {ifname:?}");
     }
     let prev = std::fs::read_to_string(IP_FORWARD).ok().map(|s| s.trim().to_string());
-    std::fs::write(IP_FORWARD, "1").context("écriture de ip_forward")?;
+    // Déjà actif (pod k8s : espace réseau hérité du nœud, /proc/sys en lecture seule) :
+    // on n'écrit pas et on ne restaure rien.
+    let prev = if prev.as_deref() == Some("1") {
+        None
+    } else {
+        std::fs::write(IP_FORWARD, "1").context("écriture de ip_forward")?;
+        prev
+    };
     let guard = ForwardingGuard { prev_ip_forward: prev };
     // en cas d'erreur nft, le guard est droppé et restaure ip_forward
     nft_apply(&nft_script(ifname, mesh_cidr, routes))?;

@@ -30,6 +30,8 @@ pub struct EnvConfig {
     pub auto_up: Option<bool>,
     pub init_mesh_name: Option<String>,
     pub init_cidr: Option<Ipv4Net>,
+    /// Routes de sous-réseau du nœud fondateur (`MESH_INIT_ROUTES`, séparées par des virgules).
+    pub init_routes: Vec<Ipv4Net>,
 }
 
 fn env_str(k: &str) -> Option<String> {
@@ -48,6 +50,9 @@ impl EnvConfig {
             auto_up: env_str("MESH_AUTO_UP").map(|s| matches!(s.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")),
             init_mesh_name: env_str("MESH_INIT_MESH_NAME"),
             init_cidr: env_str("MESH_INIT_CIDR").and_then(|s| s.parse().ok()),
+            init_routes: env_str("MESH_INIT_ROUTES")
+                .map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+                .unwrap_or_default(),
         }
     }
 }
@@ -519,7 +524,7 @@ pub async fn run(opts: DaemonOptions, mut shutdown: watch::Receiver<bool>) -> Re
                 let cidr = env.init_cidr.unwrap_or_else(|| "10.73.0.0/16".parse().expect("cidr"));
                 match mesh_node::init_mesh(
                     &dir,
-                    &mesh_node::InitOptions { mesh_name: mesh_name.clone(), cidr, node_name: name, listen_port: port, routes: vec![] },
+                    &mesh_node::InitOptions { mesh_name: mesh_name.clone(), cidr, node_name: name, listen_port: port, routes: env.init_routes.clone() },
                 ) {
                     Ok(c) => {
                         info!("mesh « {mesh_name} » créé, IP {}", c.mesh_ip);
