@@ -16,14 +16,16 @@ import kotlin.math.min
 import kotlin.math.sin
 
 /**
- * Carte du mesh : ce nœud au centre, les pairs en cercle autour. Les arêtes sont colorées selon
- * le chemin (LAN vert, Internet direct bleu, sans handshake récent gris pointillé), leur
- * épaisseur suit le débit. Le Status ne donne pas les liens entre autres pairs : carte en étoile.
+ * Carte du mesh : tous les nœuds connus en cercle (ce nœud en haut), toutes les arêtes connues :
+ * liens locaux (épaisseur selon le débit) et liens annoncés par les autres nœuds (trait plus fin).
+ * Couleur selon le chemin (LAN vert, Internet bleu, inconnu / sans handshake gris, pointillé si
+ * pas de lien). Toucher un nœud le sélectionne : ses liens sont mis en évidence, les autres atténués.
+ * Ce nœud est sélectionné par défaut.
  */
 class MeshMapView(ctx: Context) : View(ctx) {
     private var snap: TrafficSnapshot? = null
     var selectedId: String? = null
-    var onSelect: ((PeerSample?) -> Unit)? = null
+    var onSelect: ((String) -> Unit)? = null
 
     private val d = resources.displayMetrics.density
     private val night = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
@@ -46,21 +48,31 @@ class MeshMapView(ctx: Context) : View(ctx) {
         textSize = 11 * d; textAlign = Paint.Align.CENTER; color = sub
     }
 
-    private class Spot(val peer: PeerSample, val x: Float, val y: Float)
+    /** Nœud affiché : ce nœud, un pair, ou un nœud connu seulement par les annonces des autres. */
+    private class Spot(val id: String, val name: String, val ip: String, val peer: PeerSample?, val self: Boolean) {
+        var x = 0f
+        var y = 0f
+    }
+
     private var spots: List<Spot> = emptyList()
-    private var cx = 0f
-    private var cy = 0f
 
     fun setData(s: TrafficSnapshot) {
         snap = s
+        if (selectedId == null || (selectedId != s.selfId && s.peers.none { it.nodeId == selectedId } &&
+                s.edges.none { it.touches(selectedId!!) })
+        ) {
+            selectedId = s.selfId.ifEmpty { null }
+        }
         invalidate()
     }
 
-    private fun colorOf(p: PathKind) = when (p) {
-        PathKind.LAN -> cLan
-        PathKind.DIRECT -> cDirect
+    private fun colorOf(path: String) = when (path) {
+        "lan" -> cLan
+        "internet" -> cDirect
         else -> cDown
     }
+
+    private fun withAlpha(c: Int, a: Int) = (c and 0x00FFFFFF) or (a shl 24)
 
     override fun onMeasure(wSpec: Int, hSpec: Int) {
         val w = MeasureSpec.getSize(wSpec)
@@ -68,72 +80,103 @@ class MeshMapView(ctx: Context) : View(ctx) {
         setMeasuredDimension(w, h)
     }
 
+    private fun buildSpots(s: TrafficSnapshot): List<Spot> {
+        val list = ArrayList<Spot>()
+        list.add(Spot(s.selfId, s.nodeName.ifEmpty { "Moi" }, s.meshIp, null, true))
+        for (p in s.peers) list.add(Spot(p.nodeId, p.name, p.meshIp, p, false))
+        for (e in s.edges) for (id in listOf(e.a, e.b)) {
+            if (list.none { it.id == id }) list.add(Spot(id, id.take(8), "", null, false))
+        }
+        val cx = width / 2f
+        val cy = height / 2f
+        val radius = min(width, height) / 2f - 62 * d
+        list.forEachIndexed { i, sp ->
+            val a = -PI / 2 + 2 * PI * i / list.size
+            sp.x = cx + (radius * cos(a)).toFloat()
+            sp.y = cy + (radius * sin(a)).toFloat()
+        }
+        return list
+    }
+
     override fun onDraw(c: Canvas) {
         c.drawColor(bg)
         val s = snap ?: return
-        cx = width / 2f
-        cy = height / 2f
-        val radius = min(width, height) / 2f - 62 * d
-        val n = s.peers.size
-        val list = ArrayList<Spot>()
-        s.peers.forEachIndexed { i, p ->
-            val a = -PI / 2 + 2 * PI * i / maxOf(n, 1)
-            list.add(Spot(p, cx + (radius * cos(a)).toFloat(), cy + (radius * sin(a)).toFloat()))
-        }
+        val list = buildSpots(s)
         spots = list
-        for (sp in list) {
-            val path = sp.peer.path
-            val bps = sp.peer.upBps + sp.peer.downBps
-            edge.color = colorOf(path)
-            edge.strokeWidth = (1.5f + (if (bps > 1) (ln(bps / 1000 + 1.0) * 1.2).toFloat() else 0f)).coerceAtMost(9f) * d
-            edge.pathEffect = if (path == PathKind.DOWN || path == PathKind.NONE) DashPathEffect(floatArrayOf(8 * d, 6 * d), 0f) else null
-            c.drawLine(cx, cy, sp.x, sp.y, edge)
-            if (bps >= 1000) {
-                small.color = colorOf(path)
+        val byId = list.associateBy { it.id }
+        val sel = selectedId
+        val cy = height / 2f
+
+        // pairs sans lien local connu : trait pointillé gris vers ce nœud
+        val me = byId[s.selfId]
+        if (me != null) {
+            for (sp in list) {
+                if (sp.peer == null) continue
+                if (s.edges.any { it.local && it.touches(sp.id) }) continue
+                edge.color = withAlpha(cDown, if (sel == null || sp.id == sel || sel == me.id) 255 else 70)
+                edge.strokeWidth = 1.5f * d
+                edge.pathEffect = DashPathEffect(floatArrayOf(8 * d, 6 * d), 0f)
+                c.drawLine(me.x, me.y, sp.x, sp.y, edge)
+            }
+        }
+        // arêtes : annoncées d'abord, puis locales, puis celles du nœud sélectionné par-dessus
+        val sorted = s.edges.sortedBy { (if (it.touches(sel ?: "")) 2 else 0) + (if (it.local) 1 else 0) }
+        for (e in sorted) {
+            val a = byId[e.a] ?: continue
+            val b = byId[e.b] ?: continue
+            val hl = sel != null && e.touches(sel)
+            val peer = byId[if (e.a == s.selfId) e.b else e.a]?.peer
+            val bps = if (e.local && peer != null) peer.upBps + peer.downBps else 0.0
+            val base = if (e.local) 2f else 1f
+            edge.color = withAlpha(colorOf(e.path), if (hl) 255 else if (sel == null) 200 else 80)
+            edge.strokeWidth = (base + (if (bps > 1) (ln(bps / 1000 + 1.0) * 1.2).toFloat() else 0f)).coerceAtMost(9f) *
+                d * (if (hl) 1.5f else 1f)
+            edge.pathEffect = null
+            c.drawLine(a.x, a.y, b.x, b.y, edge)
+            if (hl && bps >= 1000) {
+                small.color = colorOf(e.path)
                 small.textAlign = Paint.Align.LEFT
-                c.drawText(Format.rate(bps), (cx + sp.x) / 2 + 8 * d, (cy + sp.y) / 2, small)
+                c.drawText(Format.rate(bps), (a.x + b.x) / 2 + 8 * d, (a.y + b.y) / 2, small)
                 small.textAlign = Paint.Align.CENTER
                 small.color = sub
             }
         }
-        // ce nœud
-        fill.color = cSelf
-        c.drawCircle(cx, cy, 22 * d, fill)
-        c.drawText(s.nodeName.ifEmpty { "Moi" }, cx, cy + 40 * d, name)
-        c.drawText(s.meshIp, cx, cy + 54 * d, small)
         for (sp in list) {
-            val p = sp.peer
-            fill.color = colorOf(p.path)
-            c.drawCircle(sp.x, sp.y, 16 * d, fill)
-            if (p.nodeId == selectedId) {
+            val linked = s.edges.firstOrNull { it.local && it.touches(sp.id) }
+            fill.color = when {
+                sp.self -> cSelf
+                linked != null -> colorOf(linked.path)
+                else -> cDown
+            }
+            c.drawCircle(sp.x, sp.y, if (sp.self) 18 * d else 14 * d, fill)
+            if (sp.id == sel) {
                 ring.color = fg
-                c.drawCircle(sp.x, sp.y, 21 * d, ring)
+                c.drawCircle(sp.x, sp.y, (if (sp.self) 23 else 19) * d, ring)
             }
             val above = sp.y < cy - 4 * d
-            val y0 = if (above) sp.y - 40 * d else sp.y + 32 * d
-            c.drawText(p.name, sp.x, y0, name)
-            val l2 = p.meshIp + (p.rttMs?.let { " · $it ms" } ?: "")
-            c.drawText(l2, sp.x, y0 + 14 * d, small)
+            val y0 = if (above) sp.y - 38 * d else sp.y + 32 * d
+            c.drawText(if (sp.self && s.nodeName.isNotEmpty()) sp.name + " (moi)" else sp.name, sp.x, y0, name)
+            if (sp.ip.isNotEmpty() || sp.peer?.rttMs != null) {
+                val l2 = sp.ip + (sp.peer?.rttMs?.let { " · $it ms" } ?: "")
+                c.drawText(l2, sp.x, y0 + 14 * d, small)
+            }
         }
-        if (n == 0) c.drawText("Aucun pair", cx, cy + 90 * d, small)
+        if (s.peers.isEmpty()) c.drawText("Aucun pair", width / 2f, cy + 90 * d, small)
     }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
         // Ne capte le geste que s'il démarre sur un nœud : le reste fait défiler la page.
         if (e.action == MotionEvent.ACTION_DOWN) {
-            return spots.any { hypot(it.x - e.x, it.y - e.y) < 34 * d } || hypot(cx - e.x, cy - e.y) < 34 * d
+            return spots.any { hypot(it.x - e.x, it.y - e.y) < 34 * d }
         }
         if (e.action == MotionEvent.ACTION_UP) {
             val hit = spots.minByOrNull { hypot(it.x - e.x, it.y - e.y) }
                 ?.takeIf { hypot(it.x - e.x, it.y - e.y) < 34 * d }
-            selectedId = hit?.peer?.nodeId
-            invalidate()
             if (hit != null) {
+                selectedId = hit.id
+                invalidate()
                 performClick()
-                onSelect?.invoke(hit.peer)
-            } else if (hypot(cx - e.x, cy - e.y) < 34 * d) {
-                selectedId = null
-                onSelect?.invoke(null)
+                onSelect?.invoke(hit.id)
             }
         }
         return true

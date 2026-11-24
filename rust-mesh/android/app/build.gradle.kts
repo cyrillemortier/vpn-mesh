@@ -33,4 +33,6 @@ android {
 
 dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
+    // Scanner de QR code de Google Play Services : aucune permission caméra requise.
+    implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
 }

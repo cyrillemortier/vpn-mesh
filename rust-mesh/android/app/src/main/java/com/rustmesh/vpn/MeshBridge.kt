@@ -17,6 +17,9 @@ object MeshBridge {
     /** Invitation en ligne `rminv1.…` : JSON `{ok, meshIp, meshName}` ou `{ok:false, error}`. */
     @JvmStatic external fun nativeJoinInvite(stateDir: String, invite: String, name: String): String
 
+    /** Lien d'enrôlement `https://hôte/j/<code>#ak=<empreinte>` : JSON `{ok, meshIp, meshName}` ou `{ok:false, error}`. */
+    @JvmStatic external fun nativeJoinUrl(stateDir: String, url: String, name: String): String
+
     /** JSON `{address, prefix, mtu, routes[], listenPort}` ou `{error}`. */
     @JvmStatic external fun nativeConfig(stateDir: String): String
 

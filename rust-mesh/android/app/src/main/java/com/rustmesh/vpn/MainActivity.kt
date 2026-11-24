@@ -15,6 +15,10 @@ import android.os.Looper
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
+import com.google.mlkit.vision.barcode.common.Barcode
+import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+import java.io.File
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
@@ -32,6 +36,8 @@ class MainActivity : Activity() {
     private lateinit var detailView: TextView
     private lateinit var toggle: Button
     private lateinit var joinButton: Button
+    private lateinit var scanButton: Button
+    private var dialog: AlertDialog? = null
     private lateinit var peersBox: LinearLayout
     private lateinit var card: LinearLayout
     private lateinit var settingsButton: Button
@@ -100,6 +106,11 @@ class MainActivity : Activity() {
             setOnClickListener { showJoinDialog(null) }
         }
         root.addView(joinButton, LinearLayout.LayoutParams(-1, -2))
+        scanButton = Button(this).apply {
+            text = "Scanner un QR code"
+            setOnClickListener { scanQr() }
+        }
+        root.addView(scanButton, LinearLayout.LayoutParams(-1, -2))
 
         // Débit global
         rateSection = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -157,20 +168,49 @@ class MainActivity : Activity() {
         handleIntent(intent)
     }
 
-    /** Invitation reçue par partage (text/plain) ou lien rustmesh://join?invite=… */
+    /**
+     * Lien ou invitation reçu : partage de texte, App Link `https://…/j/<code>#ak=…`, ou
+     * `rustmesh://join?invite=…` / `?url=…`. Ouvre la boîte « Rejoindre le mesh » (nouvelle intention
+     * comprise : onNewIntent, application déjà ouverte).
+     */
     private fun handleIntent(i: Intent?) {
         i ?: return
-        val invite = when (i.action) {
-            Intent.ACTION_SEND -> i.getStringExtra(Intent.EXTRA_TEXT)?.let(::extractInvite)
-            Intent.ACTION_VIEW -> i.data?.getQueryParameter("invite")?.trim()
+        val input = when (i.action) {
+            Intent.ACTION_SEND -> i.getStringExtra(Intent.EXTRA_TEXT)?.let(::extractInput)
+            Intent.ACTION_VIEW -> i.data?.let { d ->
+                when (d.scheme) {
+                    "http", "https" -> d.toString()
+                    else -> d.getQueryParameter("url")?.trim() ?: d.getQueryParameter("invite")?.trim()
+                }
+            }
             else -> null
         }
         i.action = null
-        if (invite != null) showJoinDialog(invite)
+        i.data = null
+        if (input != null) {
+            // après onResume : la fenêtre est prête, et une boîte déjà ouverte est remplacée
+            handler.post { showJoinDialog(input) }
+        }
     }
 
-    private fun extractInvite(text: String): String? =
-        Regex("rminv1\\.[A-Za-z0-9_=\\-]+").find(text)?.value
+    /** Lien d'enrôlement ou invitation `rminv1.…` extrait d'un texte quelconque. */
+    private fun extractInput(text: String): String? =
+        Regex("https?://[^\\s\"<>]+/j/[^\\s\"<>]+").find(text)?.value
+            ?: Regex("rminv1\\.[A-Za-z0-9_=\\-]+").find(text)?.value
+
+    private fun scanQr() {
+        val opts = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
+        GmsBarcodeScanning.getClient(this, opts).startScan()
+            .addOnSuccessListener { code ->
+                val raw = code.rawValue.orEmpty()
+                val input = extractInput(raw)
+                if (input != null) showJoinDialog(input) else toast("Ce QR code n'est pas un lien rust-mesh")
+            }
+            .addOnCanceledListener { }
+            .addOnFailureListener {
+                toast("Scanner indisponible sur cet appareil : scannez le QR code avec l'appareil photo, le lien ouvrira l'application.")
+            }
+    }
 
     override fun onResume() {
         super.onResume()
@@ -187,62 +227,136 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
 
+    private fun defaultName() = Build.MODEL ?: "android"
+
     private fun showJoinDialog(prefill: String?) {
+        dialog?.dismiss()
         val pad = dp(16)
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(pad, pad, pad, 0)
         }
         val invite = EditText(this).apply {
-            hint = "Invitation (rminv1…)"
+            hint = "Lien d'enrôlement (https://…) ou invitation (rminv1…)"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
             minLines = 2
             prefill?.let { setText(it) }
         }
         val name = EditText(this).apply {
             hint = "Nom de l'appareil"
-            setText(Build.MODEL ?: "android")
+            setText(defaultName())
             setSingleLine()
         }
         box.addView(invite)
         box.addView(name)
-        AlertDialog.Builder(this)
-            .setTitle("Rejoindre un réseau")
+        dialog = AlertDialog.Builder(this)
+            .setTitle("Rejoindre le mesh")
             .setView(box)
             .setNegativeButton("Annuler", null)
             .setPositiveButton("Rejoindre") { _, _ ->
-                val tok = extractInvite(invite.text.toString()) ?: invite.text.toString().trim()
-                if (!tok.startsWith("rminv1.")) {
-                    toast("Invitation invalide (doit commencer par rminv1.)")
+                val txt = invite.text.toString().trim()
+                val tok = extractInput(txt) ?: txt
+                if (!tok.startsWith("rminv1.") && !tok.startsWith("https://") && !tok.startsWith("http://")) {
+                    toast("Lien invalide (https://…/j/… ou rminv1.…)")
                 } else {
-                    join(tok, name.text.toString().trim().ifEmpty { Build.MODEL ?: "android" })
+                    startJoin(tok, name.text.toString().trim().ifEmpty { defaultName() })
                 }
             }
             .show()
     }
 
-    private fun join(invite: String, name: String) {
-        if (MeshVpnService.running) {
+    private fun stateDirFile() = File(MeshVpnService.stateDir(this))
+
+    private fun isMember() = File(stateDirFile(), "cert.toml").exists()
+
+    /** Nom du mesh actuel : statut si le moteur tourne, sinon `name` de mesh.toml. */
+    private fun currentMeshName(): String {
+        MeshBridge.parse(MeshBridge.nativeStatus()).optString("mesh_name").takeIf { it.isNotEmpty() }?.let { return it }
+        return runCatching {
+            Regex("(?m)^name\\s*=\\s*\"([^\"]*)\"").find(File(stateDirFile(), "mesh.toml").readText())?.groupValues?.get(1)
+        }.getOrNull() ?: "mesh actuel"
+    }
+
+    private fun startJoin(input: String, name: String) {
+        if (joining) return
+        if (isMember()) {
+            val mesh = currentMeshName()
+            dialog = AlertDialog.Builder(this)
+                .setTitle("Changer de mesh ?")
+                .setMessage("Quitter « $mesh » et rejoindre le nouveau mesh ? Le VPN sera arrêté ; l'ancienne configuration est sauvegardée.")
+                .setNegativeButton("Annuler", null)
+                .setPositiveButton("Quitter et rejoindre") { _, _ -> join(input, name, leave = true) }
+                .show()
+        } else {
+            join(input, name, leave = false)
+        }
+    }
+
+    private fun join(input: String, name: String, leave: Boolean) {
+        if (joining) return
+        if (!leave && MeshVpnService.running) {
             toast("Déconnectez le VPN avant de rejoindre un réseau")
             return
         }
-        if (joining) return
         joining = true
         joinButton.isEnabled = false
+        scanButton.isEnabled = false
         toast("Connexion au réseau…")
         val dir = MeshVpnService.stateDir(this)
         io.execute {
-            val res = MeshBridge.parse(MeshBridge.nativeJoinInvite(dir, invite, name))
+            var backup: File? = null
+            if (leave) {
+                if (MeshVpnService.running) {
+                    runOnUiThread { disconnect() }
+                    var n = 0
+                    while (MeshVpnService.running && n++ < 60) Thread.sleep(100)
+                }
+                backup = backupAndLeave()
+            }
+            val res = MeshBridge.parse(
+                if (input.startsWith("http://") || input.startsWith("https://")) {
+                    MeshBridge.nativeJoinUrl(dir, input, name)
+                } else {
+                    MeshBridge.nativeJoinInvite(dir, input, name)
+                }
+            )
+            if (!res.optBoolean("ok") && backup != null) restoreBackup(backup)
             runOnUiThread {
                 joining = false
                 joinButton.isEnabled = true
+                scanButton.isEnabled = true
                 if (res.optBoolean("ok")) {
                     toast("Réseau rejoint : ${res.optString("meshName")} (${res.optString("meshIp")})")
                 } else {
-                    toast("Échec : ${res.optString("error", "erreur inconnue")}")
+                    toast("Échec : ${res.optString("error", "erreur inconnue")}" +
+                        if (backup != null) " (ancienne configuration restaurée)" else "")
                 }
                 refreshStatus()
             }
+        }
+    }
+
+    private val leaveFiles = listOf("cert.toml", "mesh.toml", "node.toml")
+
+    /** Sauvegarde puis retire cert/mesh/node.toml (identity.key et wireguard.key sont conservées). */
+    private fun backupAndLeave(): File {
+        val dir = stateDirFile()
+        val bk = File(dir, "backup-" + System.currentTimeMillis()).apply { mkdirs() }
+        for (f in leaveFiles) {
+            val src = File(dir, f)
+            if (src.exists()) {
+                src.copyTo(File(bk, f), overwrite = true)
+                src.delete()
+            }
+        }
+        return bk
+    }
+
+    private fun restoreBackup(bk: File) {
+        val dir = stateDirFile()
+        for (f in leaveFiles) {
+            val src = File(bk, f)
+            if (src.exists()) src.copyTo(File(dir, f), overwrite = true)
         }
     }
 
@@ -299,6 +413,7 @@ class MainActivity : Activity() {
         detailView.text = sb.toString()
         toggle.text = if (running) "Déconnecter" else "Connecter"
         joinButton.visibility = if (running) View.GONE else View.VISIBLE
+        scanButton.visibility = if (running) View.GONE else View.VISIBLE
 
         val snap = TrafficMonitor.snapshot(this)
         rateSection.visibility = if (running) View.VISIBLE else View.GONE
@@ -377,19 +492,45 @@ class MainActivity : Activity() {
     }
 
     private fun refreshMapDetail() {
-        val id = mapView.selectedId
-        val p = TrafficMonitor.snapshot(this).peers.firstOrNull { it.nodeId == id }
-        mapDetail.text = if (p == null) {
-            "Touchez un pair pour afficher ses détails."
-        } else {
-            "${p.name} (${p.meshIp})\n" +
-                "Chemin : ${p.path.label}\n" +
-                "Endpoint : ${p.endpoint ?: "-"}\n" +
-                "État : ${p.state} · " + (p.handshakeSecs?.let { "handshake il y a ${Format.age(it)}" } ?: "pas de handshake") + "\n" +
-                "RTT : ${p.rttMs?.let { "$it ms" } ?: "-"}\n" +
-                "Volume : ↑ ${Format.bytes(p.txBytes)}  ↓ ${Format.bytes(p.rxBytes)}\n" +
-                "Débit : ↑ ${Format.rate(p.upBps)}  ↓ ${Format.rate(p.downBps)}"
+        val snap = TrafficMonitor.snapshot(this)
+        val id = mapView.selectedId ?: snap.selfId
+        val me = snap.selfId
+        fun label(nid: String): String {
+            if (nid == me) return if (snap.nodeName.isEmpty()) "moi" else "${snap.nodeName} (moi)"
+            val p = snap.peers.firstOrNull { it.nodeId == nid } ?: return nid.take(8)
+            return p.name + if (p.meshIp.isNotEmpty()) " (${p.meshIp})" else ""
         }
+        if (id.isEmpty()) {
+            mapDetail.text = "Touchez un nœud pour voir ses liens."
+            return
+        }
+        val sb = StringBuilder()
+        val peer = snap.peers.firstOrNull { it.nodeId == id }
+        sb.append(label(id)).append('\n')
+        if (peer != null) {
+            sb.append("Endpoint : ${peer.endpoint ?: "-"} · ${peer.path.label}\n")
+        } else if (id == me) {
+            sb.append("Ce nœud · ${snap.meshName}\n")
+        }
+        val links = snap.edges.filter { it.touches(id) }
+        if (links.isEmpty()) {
+            sb.append("Relié à : aucun lien connu")
+        } else {
+            sb.append("Relié à :")
+            for (e in links.sortedBy { label(it.other(id)) }) {
+                val o = e.other(id)
+                val path = when (e.path) { "lan" -> "LAN"; "internet" -> "Internet"; else -> "chemin inconnu" }
+                sb.append("\n• ${label(o)} · $path")
+                e.rttMs?.let { sb.append(" · $it ms") }
+                if (e.local && (id == me || o == me)) {
+                    val pr = snap.peers.firstOrNull { it.nodeId == (if (id == me) o else id) }
+                    if (pr != null) sb.append(" · ↑ ${Format.rate(pr.upBps)} ↓ ${Format.rate(pr.downBps)}")
+                } else if (!e.local) {
+                    sb.append(" · annoncé")
+                }
+            }
+        }
+        mapDetail.text = sb.toString()
     }
 
     private fun confirmReset() {

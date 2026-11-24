@@ -75,6 +75,18 @@ class PeerSample(
     val path: PathKind get() = PathKind.of(endpoint, state, handshakeSecs)
 }
 
+/** Arête de la topologie (a < b, node_id hexadécimaux) : lien local ou annoncé par un pair. */
+class LinkEdge(
+    val a: String,
+    val b: String,
+    val path: String,
+    val rttMs: Int?,
+    val local: Boolean,
+) {
+    fun other(id: String) = if (a == id) b else a
+    fun touches(id: String) = a == id || b == id
+}
+
 /** Point d'historique de débit (bit/s). */
 class RatePoint(val timeMs: Long, val upBps: Double, val downBps: Double)
 
@@ -88,6 +100,8 @@ class TrafficSnapshot(
     val meshName: String,
     val nodeName: String,
     val meshIp: String,
+    val selfId: String,
+    val edges: List<LinkEdge>,
     val peers: List<PeerSample>,
     val upBps: Double,
     val downBps: Double,
@@ -125,6 +139,8 @@ object TrafficMonitor {
     private var meshName = ""
     private var nodeName = ""
     private var meshIp = ""
+    private var selfId = ""
+    private var edges: List<LinkEdge> = emptyList()
     private var upBps = 0.0
     private var downBps = 0.0
     private val history = ArrayDeque<RatePoint>()
@@ -177,6 +193,7 @@ object TrafficMonitor {
             thread = null
             handler = null
             peers = emptyList()
+            edges = emptyList()
             upBps = 0.0
             downBps = 0.0
             underlay = Underlay.NONE
@@ -207,6 +224,8 @@ object TrafficMonitor {
             meshName = meshName,
             nodeName = nodeName,
             meshIp = meshIp,
+            selfId = selfId,
+            edges = edges,
             peers = peers,
             upBps = upBps,
             downBps = downBps,
@@ -225,6 +244,20 @@ object TrafficMonitor {
         val st = MeshBridge.parse(MeshBridge.nativeStatus())
         val arr = st.optJSONArray("peers")
         val now = System.currentTimeMillis()
+        val topo = st.optJSONArray("topology")
+        val edgeList = ArrayList<LinkEdge>()
+        if (topo != null) {
+            for (i in 0 until topo.length()) {
+                val o = topo.optJSONObject(i) ?: continue
+                edgeList.add(
+                    LinkEdge(
+                        a = o.optString("a"), b = o.optString("b"), path = o.optString("path"),
+                        rttMs = if (o.isNull("rtt_ms")) null else o.optInt("rtt_ms"),
+                        local = o.optString("source") == "local",
+                    )
+                )
+            }
+        }
         val list = ArrayList<PeerSample>()
         if (arr != null) {
             for (i in 0 until arr.length()) list.add(parsePeer(arr.getJSONObject(i)))
@@ -233,6 +266,8 @@ object TrafficMonitor {
             if (!started) return
             meshName = st.optString("mesh_name")
             nodeName = st.optString("node_name")
+            selfId = st.optString("node_id")
+            edges = edgeList
             meshIp = if (st.isNull("mesh_ip")) "" else st.optString("mesh_ip")
             val dtSec = if (lastTimeMs == 0L) 0.0 else (now - lastTimeMs) / 1000.0
             var dTx = 0L
