@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub use engine::Engine;
-pub use status::{PeerStatus, Status};
+pub use status::{Edge, PeerStatus, Status, path_kind};
 
 pub struct EngineConfig {
     pub mesh: mesh_core::MeshParams,

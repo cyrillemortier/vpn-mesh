@@ -25,6 +25,14 @@ pub const MAGIC: [u8; 4] = [0xFF, b'R', b'M', 0x01];
 pub const MAX_HINTS: usize = 12;
 /// Nombre maximal d'endpoints par indice / endpoints locaux annoncés.
 pub const MAX_ENDPOINTS: usize = 4;
+/// Nombre maximal de liens annoncés par Hello (borne côté émission ET réception).
+pub const MAX_LINKS: usize = 64;
+/// Taille encodée maximale d'un Hello : au-delà, les liens annoncés sont tronqués.
+pub const MAX_HELLO_BYTES: usize = 1200;
+/// Chemin d'un lien annoncé : inconnu / réseau local / Internet.
+pub const LINK_UNKNOWN: u8 = 0;
+pub const LINK_LAN: u8 = 1;
+pub const LINK_INTERNET: u8 = 2;
 /// Tolérance d'horloge pour les messages de contrôle.
 pub const MAX_CLOCK_SKEW_MS: u64 = 120_000;
 
@@ -151,6 +159,33 @@ pub struct Hello {
     /// Version de la liste de révocation connue de l'émetteur (0 si inconnue / ancien pair).
     #[serde(default)]
     pub crl_version: u64,
+    /// Liens de l'émetteur (pairs avec handshake récent), pour la carte de topologie.
+    /// Absent chez les nœuds 0.1.0 (qui ignorent aussi ce champ).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<LinkInfo>,
+}
+
+/// Lien annoncé : `(node_id du pair, chemin LINK_*, RTT en ms)`. Encodé en tableau CBOR (~23 o).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LinkInfo(pub NodeId, pub u8, pub Option<u32>);
+
+/// Encode un Hello en tronquant `links` pour tenir dans `MAX_HELLO_BYTES` (si possible).
+pub fn encode_hello(
+    identity: &DeviceIdentity,
+    sender: NodeId,
+    timestamp_ms: u64,
+    mut hello: Hello,
+) -> Result<Vec<u8>> {
+    hello.links.truncate(MAX_LINKS);
+    loop {
+        let pkt = encode(identity, sender, timestamp_ms, &Message::Hello(hello.clone()))?;
+        if pkt.len() <= MAX_HELLO_BYTES || hello.links.is_empty() {
+            return Ok(pkt);
+        }
+        let excess = pkt.len() - MAX_HELLO_BYTES;
+        let drop = excess.div_ceil(20).max(1).min(hello.links.len());
+        hello.links.truncate(hello.links.len() - drop);
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -211,7 +246,7 @@ pub fn open(packet: &[u8], mesh: &MeshParams, now_ms: u64) -> Result<VerifiedHel
     if env.timestamp_ms.abs_diff(now_ms) > MAX_CLOCK_SKEW_MS {
         return Err(ProtoError::Stale);
     }
-    let Message::Hello(hello) =
+    let Message::Hello(mut hello) =
         from_cbor(&env.payload.0).map_err(|e| ProtoError::Decode(e.to_string()))?
     else {
         return Err(ProtoError::Decode("message inattendu (Hello attendu)".into()));
@@ -233,6 +268,7 @@ pub fn open(packet: &[u8], mesh: &MeshParams, now_ms: u64) -> Result<VerifiedHel
         &env.signature,
     )
     .map_err(|_| ProtoError::BadSignature)?;
+    hello.links.truncate(MAX_LINKS);
     Ok(VerifiedHello { sender: env.sender, timestamp_ms: env.timestamp_ms, cert, hello })
 }
 
@@ -461,6 +497,7 @@ mod tests {
             local_endpoints: vec!["192.168.1.2:51820".parse().unwrap()],
             hints: vec![PeerHint { node_id: NodeId([7; 16]), endpoints: vec![] }],
             crl_version: 0,
+            links: vec![],
         })
     }
 
@@ -473,6 +510,62 @@ mod tests {
         let v = open(&pkt, &mesh, 1_000_500).unwrap();
         assert_eq!(v.sender, id);
         assert!(!is_control(&[4, 0, 0, 0, 1, 2, 3]));
+    }
+
+    /// Hello 0.1.0 : sans le champ `links`.
+    #[derive(Serialize, Deserialize)]
+    struct LegacyHello {
+        cert: SignedCert,
+        reply: bool,
+        observed_addr: Option<SocketAddr>,
+        local_endpoints: Vec<SocketAddr>,
+        hints: Vec<PeerHint>,
+        #[serde(default)]
+        crl_version: u64,
+    }
+
+    fn many_links(n: u8) -> Vec<LinkInfo> {
+        (0..n).map(|i| LinkInfo(NodeId([i + 1; 16]), LINK_INTERNET, Some(120 + i as u32))).collect()
+    }
+
+    #[test]
+    fn legacy_hello_still_decodes() {
+        let (_a, _mesh, _node, cert, _id) = setup();
+        let old = LegacyHello {
+            cert,
+            reply: true,
+            observed_addr: None,
+            local_endpoints: vec![],
+            hints: vec![],
+            crl_version: 3,
+        };
+        let bytes = to_cbor(&old).unwrap();
+        let new: Hello = from_cbor(&bytes).unwrap();
+        assert!(new.links.is_empty());
+        assert_eq!(new.crl_version, 3);
+        // et l'inverse : un Hello avec liens est lisible par un 0.1.0
+        let Message::Hello(mut h) = hello(new.cert.clone()) else { unreachable!() };
+        h.links = many_links(5);
+        let back: LegacyHello = from_cbor(&to_cbor(&h).unwrap()).unwrap();
+        assert_eq!(back.hints.len(), 1);
+    }
+
+    #[test]
+    fn hello_with_links_roundtrip_and_truncated_to_budget() {
+        let (_a, mesh, node, cert, id) = setup();
+        let Message::Hello(mut h) = hello(cert) else { unreachable!() };
+        h.links = many_links(64);
+        let full = encode(&node, id, 1_000_000, &Message::Hello(h.clone())).unwrap();
+        println!("Hello avec 64 liens : {} o (budget {})", full.len(), MAX_HELLO_BYTES);
+        let pkt = encode_hello(&node, id, 1_000_000, h.clone()).unwrap();
+        assert!(pkt.len() <= MAX_HELLO_BYTES, "Hello trop gros : {}", pkt.len());
+        let v = open(&pkt, &mesh, 1_000_500).unwrap();
+        assert!(!v.hello.links.is_empty());
+        assert_eq!(v.hello.links[0], h.links[0]);
+        // peu de liens : aucun n'est tronqué
+        h.links.truncate(8);
+        let pkt = encode_hello(&node, id, 1_000_000, h).unwrap();
+        assert_eq!(open(&pkt, &mesh, 1_000_500).unwrap().hello.links.len(), 8);
     }
 
     #[test]

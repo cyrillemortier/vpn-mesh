@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use boringtun::noise::Tunn;
 use ipnet::Ipv4Net;
 use mesh_core::{Key32, MemberCert, NodeId};
-use mesh_proto::{MAX_ENDPOINTS, MAX_HINTS, PeerHint};
+use mesh_proto::{LinkInfo, MAX_ENDPOINTS, MAX_HINTS, PeerHint};
 
 /// Sans réception depuis ce délai, l'endpoint n'est plus « actif ».
 pub const ENDPOINT_ACTIVE: Duration = Duration::from_secs(15);
@@ -19,6 +19,10 @@ pub const CONNECTED_WINDOW: Duration = Duration::from_secs(40);
 pub const REKEY_AFTER: Duration = Duration::from_secs(120);
 /// Délai supplémentaire laissé au pair de plus grand `node_id` (évite deux initiations simultanées).
 pub const REKEY_STAGGER: Duration = Duration::from_secs(15);
+/// Un lien est annoncé / affiché tant que le handshake a moins de cet âge.
+pub const LINK_FRESH: Duration = Duration::from_secs(180);
+/// Les liens annoncés par un pair expirent après ce délai sans Hello.
+pub const LINKS_TTL: Duration = Duration::from_secs(300);
 pub const PUNCH_DURATION: Duration = Duration::from_secs(60);
 const MAX_CANDIDATES: usize = 8;
 const MAX_PUNCH: usize = 64;
@@ -118,6 +122,9 @@ pub struct Peer {
     pub allowed: Vec<Ipv4Net>,
     pub candidates: Vec<SocketAddr>,
     pub up: bool,
+    /// Liens annoncés par ce pair dans son dernier Hello valide, et leur horodatage.
+    pub links: Vec<LinkInfo>,
+    pub links_at: Option<Instant>,
 }
 
 /// Endpoint plausible (ni port 0, ni adresse non spécifiée/multicast).
@@ -135,6 +142,8 @@ impl Peer {
             shared: Arc::new(Shared::new(tunn)),
             candidates: Vec::new(),
             up: false,
+            links: Vec::new(),
+            links_at: None,
         }
     }
 

@@ -12,7 +12,7 @@ use ipnet::Ipv4Net;
 use mesh_core::{MemberCert, MeshParams, NodeId, RevocationList, SignedCert, SignedRevocationList};
 use mesh_crypto::DeviceIdentity;
 use mesh_crypto::x25519::{PublicKey, StaticSecret};
-use mesh_proto::{Hello, MAX_ENDPOINTS, MAX_HINTS, Message, PeerHint, VerifiedHello};
+use mesh_proto::{Hello, LINK_INTERNET, LINK_LAN, LINK_UNKNOWN, LinkInfo, MAX_ENDPOINTS, MAX_HINTS, MAX_LINKS, PeerHint, VerifiedHello};
 use tracing::{debug, info};
 
 use crate::peer::{
@@ -20,7 +20,7 @@ use crate::peer::{
     plan_hints, rekey_due, valid_endpoint,
 };
 use crate::routing::{RouteTable, compute_sink_routes, ip_allowed};
-use crate::status::{PeerStatus, Status};
+use crate::status::{Edge, PeerStatus, Status, path_kind};
 use crate::table::{DataPeer, DataTable, Publish};
 use crate::{EngineConfig, RouteSink};
 
@@ -73,6 +73,44 @@ pub struct State {
     self_revoked: Option<String>,
     renew_next: Instant,
     renew_backoff: u64,
+}
+
+/// Fusionne liens locaux et liens annoncés en arêtes dédupliquées (a < b) ; le local l'emporte.
+pub fn build_topology(
+    own: NodeId,
+    local: &[(NodeId, &'static str, Option<u32>)],
+    announced: &[(NodeId, &[LinkInfo])],
+) -> Vec<Edge> {
+    let mut edges: HashMap<(NodeId, NodeId), Edge> = HashMap::new();
+    let mut put = |x: NodeId, y: NodeId, path: &str, rtt: Option<u32>, source: &str| {
+        if x == y {
+            return;
+        }
+        let (a, b) = if x < y { (x, y) } else { (y, x) };
+        edges.entry((a, b)).or_insert_with(|| Edge {
+            a: a.to_string(),
+            b: b.to_string(),
+            path: path.to_string(),
+            rtt_ms: rtt,
+            source: source.to_string(),
+        });
+    };
+    for (id, path, rtt) in local {
+        put(own, *id, path, *rtt, "local");
+    }
+    for (from, links) in announced {
+        for l in links.iter().take(MAX_LINKS) {
+            let path = match l.1 {
+                LINK_LAN => "lan",
+                LINK_INTERNET => "internet",
+                _ => "inconnu",
+            };
+            put(*from, l.0, path, l.2, "annonce");
+        }
+    }
+    let mut v: Vec<Edge> = edges.into_values().collect();
+    v.sort_by(|x, y| x.a.cmp(&y.a).then(x.b.cmp(&y.b)));
+    v
 }
 
 const RENEW_BACKOFF_MIN: u64 = 5;
@@ -685,6 +723,8 @@ impl State {
             if peer.endpoint() == Some(src) {
                 peer.shared.touch_seen(now);
             }
+            peer.links = hello.links.iter().filter(|l| l.0 != sender).take(MAX_LINKS).cloned().collect();
+            peer.links_at = Some(now);
             if fresh
                 && let Some(ep) = peer.endpoint()
                     && let TunnResult::WriteToNetwork(d) = peer.shared.tunn().format_handshake_initiation(out, false) {
@@ -775,16 +815,25 @@ impl State {
                 PeerHint { node_id: p.node_id, endpoints: eps }
             })
             .collect();
-        let msg = Message::Hello(Hello {
+        let links: Vec<LinkInfo> = self
+            .local_links(now)
+            .into_iter()
+            .take(MAX_LINKS)
+            .map(|(id, path, rtt)| {
+                LinkInfo(id, match path { "lan" => LINK_LAN, "internet" => LINK_INTERNET, _ => LINK_UNKNOWN }, rtt)
+            })
+            .collect();
+        let msg = Hello {
             cert: self.own_cert.clone(),
             reply,
             observed_addr: observed,
             local_endpoints: local,
             hints,
             crl_version: self.crl.version,
-        });
+            links,
+        };
         let ts = self.next_ts();
-        match mesh_proto::encode(&self.identity, self.node_id, ts, &msg) {
+        match mesh_proto::encode_hello(&self.identity, self.node_id, ts, msg) {
             Ok(p) => Some(p),
             Err(e) => {
                 debug!(error = %e, "encode hello");
@@ -886,6 +935,21 @@ impl State {
 
     // --------------------------------------------------------------- statut
 
+    /// Liens locaux : pairs avec un handshake récent (< `LINK_FRESH`), chemin selon l'endpoint, RTT.
+    fn local_links(&self, now: Instant) -> Vec<(NodeId, &'static str, Option<u32>)> {
+        let mut v: Vec<_> = self
+            .peers
+            .values()
+            .filter_map(|p| {
+                let (hs, _, _, _, rtt) = p.shared.tunn().stats();
+                let age = handshake_age(hs, p.shared.last_handshake(), now)?;
+                (age < crate::peer::LINK_FRESH).then(|| (p.node_id, path_kind(p.endpoint()), rtt))
+            })
+            .collect();
+        v.sort_by_key(|l| l.0);
+        v
+    }
+
     pub fn status(&self) -> Status {
         let now = Instant::now();
         let mut peers: Vec<PeerStatus> = self
@@ -915,6 +979,13 @@ impl State {
             })
             .collect();
         peers.sort_by(|a, b| a.name.cmp(&b.name).then(a.node_id.cmp(&b.node_id)));
+        let announced: Vec<(NodeId, &[LinkInfo])> = self
+            .peers
+            .values()
+            .filter(|p| p.links_at.is_some_and(|t| now.saturating_duration_since(t) < crate::peer::LINKS_TTL))
+            .map(|p| (p.node_id, p.links.as_slice()))
+            .collect();
+        let topology = build_topology(self.node_id, &self.local_links(now), &announced);
         Status {
             mesh_name: self.mesh.name.clone(),
             node_id: self.node_id.to_string(),
@@ -928,6 +999,7 @@ impl State {
             crl_version: self.crl.version,
             cert_serial: self.own.serial,
             cert_expires_at: self.own.expires_at,
+            topology,
         }
     }
 
@@ -1216,6 +1288,47 @@ mod tests {
         b.st.on_udp(a.addr, &pkt, &mut out, &mut b.io);
         assert_eq!(b.st.self_revoked(), Some("test"));
         assert_eq!(b.st.crl_version(), 1);
+    }
+
+    #[test]
+    fn topology_merges_local_and_announced_links() {
+        let n = |i: u8| NodeId([i; 16]);
+        let own = n(5);
+        let ann = [LinkInfo(n(9), LINK_LAN, Some(3)), LinkInfo(n(5), LINK_INTERNET, Some(40)), LinkInfo(n(2), LINK_INTERNET, None)];
+        let local = [(n(2), "lan", Some(1))];
+        let edges = build_topology(own, &local, &[(n(2), &ann[..]), (n(9), &[LinkInfo(n(2), LINK_LAN, None)][..])]);
+        // 2-5 (local, LAN : l'annonce de 2 vers 5 est dédupliquée) et 2-9 (annoncé par 2 ET par 9 : une seule arête)
+        assert_eq!(edges.len(), 2, "{edges:?}");
+        let e25 = edges.iter().find(|e| e.a == n(2).to_string() && e.b == n(5).to_string()).unwrap();
+        assert_eq!((e25.source.as_str(), e25.path.as_str(), e25.rtt_ms), ("local", "lan", Some(1)));
+        assert!(edges.iter().all(|e| e.a < e.b));
+    }
+
+    #[test]
+    fn announced_links_are_stored_and_expire() {
+        let (mut a, mut b, _auth, _mesh) = mk_full(None);
+        connect(&mut a, &mut b);
+        let mut out = vec![0u8; 65536];
+        let b_id = b.st.node_id;
+        // B annonce un lien vers un tiers
+        let third = NodeId([0xEE; 16]);
+        let hello = {
+            let st = &mut b.st;
+            let mut h = mesh_proto::open(&st.build_hello(false, None).unwrap(), &st.mesh, mesh_core::now_millis()).unwrap().hello;
+            h.links = vec![LinkInfo(third, LINK_INTERNET, Some(77))];
+            let ts = st.next_ts();
+            mesh_proto::encode_hello(&st.identity, st.node_id, ts, h).unwrap()
+        };
+        a.st.on_udp(b.addr, &hello, &mut out, &mut a.io);
+        let s = a.st.status();
+        let e = s.topology.iter().find(|e| e.a == b_id.min(third).to_string() && e.b == b_id.max(third).to_string());
+        assert_eq!(e.map(|e| (e.rtt_ms, e.source.as_str())), Some((Some(77), "annonce")));
+        // expiration après LINKS_TTL
+        let old = Instant::now().checked_sub(crate::peer::LINKS_TTL + Duration::from_secs(1));
+        if let Some(old) = old {
+            a.st.peers.get_mut(&b_id).unwrap().links_at = Some(old);
+            assert!(a.st.status().topology.iter().all(|e| e.source != "annonce"));
+        }
     }
 
     #[test]

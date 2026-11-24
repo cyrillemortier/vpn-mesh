@@ -25,6 +25,44 @@ pub struct Status {
     pub cert_serial: u64,
     #[serde(default)]
     pub cert_expires_at: Option<u64>,
+    /// Arêtes connues du mesh (liens locaux + liens annoncés par les pairs), dédupliquées (a < b).
+    #[serde(default)]
+    pub topology: Vec<Edge>,
+}
+
+/// Arête de la topologie : `a` < `b` (node_id hexadécimaux).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Edge {
+    pub a: String,
+    pub b: String,
+    /// `lan`, `internet` ou `inconnu`.
+    pub path: String,
+    pub rtt_ms: Option<u32>,
+    /// `local` (mesuré par ce nœud) ou `annonce` (annoncé par un pair).
+    pub source: String,
+}
+
+/// Réseau local (RFC 1918, CGNAT, lien local, boucle) ou Internet.
+pub fn path_kind(endpoint: Option<std::net::SocketAddr>) -> &'static str {
+    use std::net::IpAddr;
+    match endpoint.map(|e| e.ip()) {
+        None => "inconnu",
+        Some(IpAddr::V4(ip)) => {
+            let o = ip.octets();
+            if ip.is_private() || ip.is_loopback() || ip.is_link_local() || (o[0] == 100 && (64..128).contains(&o[1])) {
+                "lan"
+            } else {
+                "internet"
+            }
+        }
+        Some(IpAddr::V6(ip)) => {
+            if ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00 || (ip.segments()[0] & 0xffc0) == 0xfe80 {
+                "lan"
+            } else {
+                "internet"
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

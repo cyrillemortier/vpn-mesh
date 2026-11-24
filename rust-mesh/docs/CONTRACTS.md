@@ -584,3 +584,33 @@ Limites : 10 requêtes / min / IP cliente (`CF-Connecting-IP`, sinon premier `X-
 - Tests : unitaires `mesh-web` (codes : TTL/usages/révocation/concurrence/persistance ; identité ; accès par CIDR ; portail complet) et `mesh-node` (analyse de lien, `ak`) ;
   e2e `unshare -rn bash scripts/e2e-portal.sh` (portail sur 0.0.0.0 car le nœud B vit dans un autre netns : création du code par en-têtes simulés, `mesh join <lien>`, ping,
   page de statut via le mesh, propriétaire dans `mesh nodes`, code réutilisé refusé, `ak` erroné refusé).
+
+---
+
+# Contrats v6 — topologie du mesh (liens annoncés dans le Hello)
+
+Chaque nœud ne connaît que ses pairs ; pour dessiner la carte complète, le Hello signé périodique transporte les liens de l'émetteur.
+
+## Protocole (`mesh-proto`)
+```rust
+Hello { …, #[serde(default, skip_serializing_if = "Vec::is_empty")] links: Vec<LinkInfo> }
+LinkInfo(NodeId, u8 /*LINK_UNKNOWN 0 | LINK_LAN 1 | LINK_INTERNET 2*/, Option<u32> /*RTT ms*/)   // tableau CBOR, ~23 o
+MAX_LINKS = 64 (émission ET réception : open() tronque), MAX_HELLO_BYTES = 1200
+encode_hello(identity, sender, ts, Hello) -> paquet   // tronque `links` pour tenir dans 1200 o
+```
+- Un lien = un pair dont le handshake a moins de 3 min ; chemin déduit de l'endpoint (RFC 1918, lien local, loopback, 100.64/10 = LAN).
+- **Compatibilité 0.1.0** : champ optionnel et omis s'il est vide ; un nœud 0.1.0 ignore le champ inconnu (testé dans les deux sens :
+  `legacy_hello_still_decodes`), et un Hello 0.1.0 est lu avec `links` vide. Les nœuds 0.1.0 n'annoncent simplement aucun lien.
+- Taille : un Hello complet avec 64 liens fait 1919 o ; `encode_hello` le tronque à ≤ 1200 o (environ 30 liens avec un certificat typique).
+
+## Data plane (`mesh-dataplane`)
+`Peer.links/links_at` : liens du dernier Hello valide de ce pair, expirés après 5 min (`LINKS_TTL`).
+`Status.topology: Vec<Edge { a, b, path: "lan"|"internet"|"inconnu", rtt_ms, source: "local"|"annonce" }>` (`#[serde(default)]`),
+arêtes dédupliquées avec `a < b` (node_id hexadécimaux) ; les liens locaux l'emportent sur les annonces. `GET /api/status`
+(page de statut) et `nativeStatus` (Android) l'exposent sous `topology`.
+
+## Clients
+- Page de statut : toutes les arêtes, clic sur un nœud = liens en évidence + liste « relié à », nœud local sélectionné par défaut.
+- Android : idem sur `MeshMapView` (liens annoncés en trait fin, débit pour les liens locaux) ; enrôlement par lien/QR (`nativeJoinUrl`,
+  App Links `https://mesh.mortier.live/j/` et `https://mesh.priv.mortier.live/j/`, scanner Google Play Services) : voir `android/README.md`.
+- Test : `unshare -rn bash scripts/e2e-topology.sh` (3 nœuds, la topologie de C contient l'arête A–B annoncée).

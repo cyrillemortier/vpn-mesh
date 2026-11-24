@@ -26,7 +26,7 @@ pub fn status_page() -> String {
     page(
         "Statut du nœud",
         r##"<h1 id="t">Statut du nœud</h1><p class="mut" id="sub">chargement…</p>
-<div class="card"><h2>Carte</h2><svg id="map" viewBox="0 0 600 320" width="100%" role="img" aria-label="Carte du mesh"></svg></div>
+<div class="card"><h2>Carte</h2><svg id="map" viewBox="0 0 600 340" width="100%" role="img" aria-label="Carte du mesh"></svg><div id="rel" style="margin-top:8px"></div><p class="mut" style="margin:4px 0 0">Cliquez un nœud pour voir ses liens. Trait fin : lien annoncé par un autre nœud.</p></div>
 <div class="card"><h2>Pairs</h2><table><thead><tr><th>Nom</th><th>IP mesh</th><th>Endpoint</th><th>Chemin</th><th>RTT</th><th>Handshake</th><th>Reçu</th><th>Émis</th><th>Débit ↓</th><th>Débit ↑</th></tr></thead><tbody id="peers"></tbody></table></div>
 <p class="mut"><a href="/api/status">JSON</a></p>
 <script>
@@ -35,13 +35,29 @@ const fb=n=>{const u=['o','Ko','Mo','Go','To'];let i=0;while(n>=1024&&i<4){n/=10
 const fr=n=>n==null?'—':fb(n)+'/s';
 function td(tr,t,c){const d=document.createElement('td');d.textContent=t;if(c)d.className=c;tr.appendChild(d)}
 function svg(n,a,p){const e=document.createElementNS('http://www.w3.org/2000/svg',n);for(const k in a)e.setAttribute(k,a[k]);if(p)p.appendChild(e);return e}
-function draw(s){const m=$('map');m.replaceChildren();const cx=300,cy=160,r=120,ps=s.peers;
-ps.forEach((p,i)=>{const a=2*Math.PI*i/Math.max(ps.length,1)-Math.PI/2,x=cx+r*1.6*Math.cos(a),y=cy+r*Math.sin(a);p._x=x;p._y=y;
-const live=p.last_handshake_secs!=null&&p.last_handshake_secs<180;
-svg('line',{x1:cx,y1:cy,x2:x,y2:y,stroke:live?(p.path=='lan'?'#16a34a':'#2563eb'):'#98a2b3','stroke-width':live?2:1,'stroke-dasharray':live?'':'4 4'},m)});
-ps.forEach(p=>{svg('circle',{cx:p._x,cy:p._y,r:9,fill:p.last_handshake_secs!=null&&p.last_handshake_secs<180?'#16a34a':'#98a2b3'},m);
-const t=svg('text',{x:p._x,y:p._y+24,'text-anchor':'middle'},m);t.textContent=p.name+(p.rtt_ms!=null?' · '+p.rtt_ms+' ms':'')});
-svg('circle',{cx,cy,r:13,fill:'#2563eb'},m);const t=svg('text',{x:cx,y:cy+30,'text-anchor':'middle'},m);t.textContent=s.node_name+' (ce nœud)'}
+let last=null,sel=null;
+function nodesOf(s){const m=new Map();m.set(s.node_id,{id:s.node_id,name:s.node_name,ip:s.mesh_ip,self:true});
+for(const p of s.peers)m.set(p.node_id,{id:p.node_id,name:p.name,ip:p.mesh_ip,self:false,p});
+for(const e of s.topology||[])for(const k of [e.a,e.b])if(!m.has(k))m.set(k,{id:k,name:k.slice(0,8),ip:null,self:false,far:true});
+return [...m.values()]}
+const col=e=>e.path=='lan'?'#16a34a':e.path=='internet'?'#2563eb':'#98a2b3';
+function draw(s){last=s;const m=$('map');m.replaceChildren();const ns=nodesOf(s);if(!sel||!ns.some(n=>n.id==sel))sel=s.node_id;
+const cx=300,cy=165,n=ns.length;ns.forEach((o,i)=>{const a=2*Math.PI*i/Math.max(n,1)-Math.PI/2;o.x=cx+190*Math.cos(a);o.y=cy+120*Math.sin(a)});
+const by=new Map(ns.map(o=>[o.id,o]));const es=s.topology||[];
+const order=es.slice().sort((x,y)=>(x.a==sel||x.b==sel)-(y.a==sel||y.b==sel));
+for(const e of order){const A=by.get(e.a),B=by.get(e.b);if(!A||!B)continue;const hl=e.a==sel||e.b==sel;
+svg('line',{x1:A.x,y1:A.y,x2:B.x,y2:B.y,stroke:col(e),'stroke-width':hl?3:(e.source=='local'?1.6:1),'stroke-opacity':hl?1:.45},m)}
+for(const o of ns){const live=o.self||es.some(e=>(e.a==o.id||e.b==o.id)&&(e.a==s.node_id||e.b==s.node_id));
+const g=svg('g',{style:'cursor:pointer'},m);g.addEventListener('click',()=>{sel=o.id;draw(last)});
+svg('circle',{cx:o.x,cy:o.y,r:o.self?13:10,fill:o.self?'#2563eb':live?'#16a34a':'#98a2b3',stroke:o.id==sel?'#f59e0b':'none','stroke-width':3},g);
+const t=svg('text',{x:o.x,y:o.y+(o.y<cy?-18:26),'text-anchor':'middle'},g);t.textContent=o.name+(o.self?' (ce nœud)':'')}
+links(s,by)}
+function links(s,by){const d=$('rel'),o=by.get(sel);d.replaceChildren();if(!o)return;
+const h=document.createElement('strong');h.textContent=o.name+(o.ip?' ('+o.ip+')':'')+' — relié à :';d.appendChild(h);
+const es=(s.topology||[]).filter(e=>e.a==sel||e.b==sel);
+if(!es.length){const p=document.createElement('div');p.className='mut';p.textContent='aucun lien connu';d.appendChild(p);return}
+const ul=document.createElement('ul');for(const e of es){const q=by.get(e.a==sel?e.b:e.a),li=document.createElement('li');
+li.textContent=(q?q.name+(q.ip?' ('+q.ip+')':''):'?')+' · '+(e.path=='lan'?'LAN':e.path=='internet'?'Internet':'chemin inconnu')+(e.rtt_ms!=null?' · '+e.rtt_ms+' ms':'')+(e.source=='local'?'':' · annoncé par un pair');ul.appendChild(li)}d.appendChild(ul)}
 async function tick(){try{const s=await(await fetch('/api/status',{cache:'no-store'})).json(),now=Date.now()/1000;
 $('t').textContent='Nœud '+s.node_name+' — '+s.mesh_name;
 $('sub').textContent='IP mesh '+(s.mesh_ip||'—')+' · port UDP '+s.listen_port+' · '+s.peers.length+' pair(s)'+(s.cert_expires_at?' · certificat expire le '+new Date(s.cert_expires_at*1000).toLocaleDateString():'');

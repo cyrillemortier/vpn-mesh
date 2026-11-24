@@ -51,29 +51,10 @@ pub struct StatusDto {
     pub cert_expires_at: Option<u64>,
     pub observed_endpoints: Vec<String>,
     pub peers: Vec<PeerDto>,
+    pub topology: Vec<mesh_dataplane::Edge>,
 }
 
-/// Réseau local (RFC 1918, CGNAT, lien local, boucle) ou Internet.
-pub fn path_kind(endpoint: Option<SocketAddr>) -> &'static str {
-    match endpoint.map(|e| e.ip()) {
-        None => "inconnu",
-        Some(IpAddr::V4(ip)) => {
-            let o = ip.octets();
-            if ip.is_private() || ip.is_loopback() || ip.is_link_local() || (o[0] == 100 && (64..128).contains(&o[1])) {
-                "lan"
-            } else {
-                "internet"
-            }
-        }
-        Some(IpAddr::V6(ip)) => {
-            if ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00 || (ip.segments()[0] & 0xffc0) == 0xfe80 {
-                "lan"
-            } else {
-                "internet"
-            }
-        }
-    }
-}
+pub use mesh_dataplane::path_kind;
 
 pub fn to_dto(s: &Status) -> StatusDto {
     StatusDto {
@@ -87,6 +68,7 @@ pub fn to_dto(s: &Status) -> StatusDto {
         cert_serial: s.cert_serial,
         cert_expires_at: s.cert_expires_at,
         observed_endpoints: s.observed_endpoints.iter().map(|e| e.to_string()).collect(),
+        topology: s.topology.clone(),
         peers: s
             .peers
             .iter()
