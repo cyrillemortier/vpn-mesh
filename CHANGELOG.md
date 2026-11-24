@@ -18,6 +18,8 @@ Versions [semver](https://semver.org/lang/fr/) : un tag `vX.Y.Z` publie la relea
 - **Migration sans réenrôlement** : l'état d'une autorité unique (IPAM, CRL, invitations, codes, OIDC, clé d'autorité) est importé au premier démarrage avec `MESH_RAFT=on` ; mesh_id et clés inchangés.
 - **Élection** : la direction Raft remplace le Lease pour le label du pod leader (`MESH_K8S_LEADER_LABEL=on`) ; le Lease reste disponible.
 - Un mesh à une réplique (téléphone, CLI) fonctionne comme avant.
+- **Nœud de sortie Internet** (Contrats v12) : rôle `exit` accordé par l'autorité (`mesh grant <nœud> exit`, répliqué par Raft), offre locale (`mesh exit offer on`, Linux : NAT nftables) ; liste et choix sur chaque appareil (`mesh exit list|use|off`, page web, Paramètres Android « Nœud de sortie ») ; tout le trafic Internet passe par la sortie choisie, mesh et sous-réseaux routés inchangés ; accès au réseau local et coupe-circuit en option ; DNS annoncé par la sortie ; sockets du relais protégés hors tunnel.
+- **CI** : APK de CI et de release signés avec une clé fixe (secret `ANDROID_KEYSTORE_B64`), empreinte affichée et vérifiée en release : installables par-dessus l'app existante, App Links vérifiés.
 
 ## 0.3.2 — 2026-11-24
 
