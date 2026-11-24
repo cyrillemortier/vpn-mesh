@@ -70,10 +70,12 @@ class MeshVpnService : VpnService() {
         }
         lastError = null
         running = true
+        TrafficMonitor.start(this)
         return true
     }
 
     private fun stopMesh() {
+        TrafficMonitor.stop() // dernier relevé avant l'arrêt du moteur
         MeshBridge.nativeStop()
         tun?.let { runCatching { it.close() } } // fd déjà détaché : sans effet
         tun = null
