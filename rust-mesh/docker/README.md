@@ -67,6 +67,19 @@ spec:
 
 L'application Android ouvre tout `https://*.mortier.live/j/…` (App Link) ; pour un autre domaine, adapter l'hôte du filtre d'intention de `AndroidManifest.xml`.
 
+## Autorité répliquée (0.4.0, Contrats v11)
+
+| Variable | Rôle |
+|---|---|
+| `MESH_RAFT=on` | active Raft sur ce nœud (il doit porter le rôle `authority`) |
+| `MESH_RAFT_PEERS` | noms des répliques (`rust-mesh-0,rust-mesh-1,rust-mesh-2`) ; fixe aussi le nombre de répliques |
+| `MESH_RAFT_ADDR` | écoute du transport Raft (défaut `0.0.0.0:7400`), annoncé sur l'IP mesh |
+| `MESH_STATE_KEY_FILE` | fichier secret (32 octets, hex ou base64) : obligatoire dès 2 répliques |
+| `MESH_K8S_LEADER_LABEL=on` | le label `rust-mesh.mortier.live/leader=true` suit le leader Raft (remplace `MESH_K8S_LEADER_LEASE`) |
+
+Migration d'une autorité unique : démarrer le pod fondateur avec `MESH_RAFT=on` + `MESH_STATE_KEY_FILE` (et `MESH_RAFT_PEERS`) sur le MÊME volume : l'état est importé, rien à réenrôler.
+Créer les autres répliques par invitation `mesh invite --role authority --ttl 7d --uses 2` ; le leader les ajoute seul.
+
 ## Portail d'enrôlement (Contrats v5)
 
 Sur l'autorité : `MESH_PORTAL_ADDR=0.0.0.0:8081`. Le portail fait confiance aux en-têtes `X-Forwarded-Email/User/Groups` posés par oauth2-proxy :

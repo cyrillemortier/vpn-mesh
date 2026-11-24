@@ -48,7 +48,7 @@ impl CodeEntry {
 }
 
 /// Propriétaire d'un code utilisé : copié dans le certificat du nœud admis.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Redeemed {
     pub id: String,
     pub owner: String,
@@ -110,15 +110,58 @@ fn random_id() -> Result<String, CodeError> {
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
+/// Opération d'écriture sur les codes : déterministe, donc rejouable à l'identique sur chaque réplique d'autorité (Contrats v11).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum CodeOp {
+    Insert { entry: CodeEntry, now: u64 },
+    Redeem { code: String, now: u64 },
+    Refund { id: String },
+    Revoke { id: String, owner: Option<String> },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum CodeReply {
+    Entry(CodeEntry),
+    Redeemed(Redeemed),
+    Done(bool),
+}
+
+const LIMIT_MSG: &str = "trop de liens actifs : révoquez-en avant d'en créer";
+const INVALID_TAG: &str = "code-invalide";
+/// Type de commande `Ext` de l'autorité pour les codes.
+pub const EXT_KIND: &str = "code";
+
 pub struct CodeStore {
     path: Option<PathBuf>,
+    /// Répertoire d'état : si l'autorité est répliquée (Raft), les écritures passent par le journal.
+    state_dir: Option<PathBuf>,
     inner: Mutex<Vec<CodeEntry>>,
+}
+
+/// Applique les commandes `Ext` « code » d'une réplique au magasin local.
+pub struct CodeApplier(pub std::sync::Arc<CodeStore>);
+
+impl mesh_node::ExtApplier for CodeApplier {
+    fn apply(&self, kind: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
+        if kind != EXT_KIND {
+            return Err(format!("commande inconnue : {kind}"));
+        }
+        let op: CodeOp = serde_json::from_slice(payload).map_err(|e| e.to_string())?;
+        match self.0.apply(&op) {
+            Ok(r) => serde_json::to_vec(&r).map_err(|e| e.to_string()),
+            Err(CodeError::Invalid) => Err(INVALID_TAG.into()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+    fn reload(&self) {
+        self.0.reload();
+    }
 }
 
 impl CodeStore {
     /// Magasin en mémoire (tests).
     pub fn in_memory() -> Self {
-        Self { path: None, inner: Mutex::new(Vec::new()) }
+        Self { path: None, state_dir: None, inner: Mutex::new(Vec::new()) }
     }
 
     pub fn open(path: &Path) -> Self {
@@ -126,7 +169,83 @@ impl CodeStore {
             .ok()
             .and_then(|s| serde_json::from_str::<Vec<CodeEntry>>(&s).ok())
             .unwrap_or_default();
-        Self { path: Some(path.to_path_buf()), inner: Mutex::new(entries) }
+        Self { path: Some(path.to_path_buf()), state_dir: None, inner: Mutex::new(entries) }
+    }
+
+    /// Magasin du portail : `state_dir` permet de router les écritures par le journal répliqué.
+    pub fn open_in(state_dir: &Path) -> Self {
+        let mut s = Self::open(&state_dir.join("authority/portal-codes.json"));
+        s.state_dir = Some(state_dir.to_path_buf());
+        s
+    }
+
+    /// Relit le fichier (après l'installation d'un instantané).
+    pub fn reload(&self) {
+        if let Some(p) = &self.path {
+            let entries = std::fs::read_to_string(p).ok().and_then(|s| serde_json::from_str::<Vec<CodeEntry>>(&s).ok()).unwrap_or_default();
+            *self.lock() = entries;
+        }
+    }
+
+    /// Applique une écriture : localement, ou par le journal répliqué si cette autorité a plusieurs répliques.
+    fn dispatch(&self, op: CodeOp) -> Result<CodeReply, CodeError> {
+        match &self.state_dir {
+            Some(dir) if mesh_node::authority::has_backend(dir) => {
+                let payload = serde_json::to_vec(&op).map_err(|e| CodeError::Io(e.to_string()))?;
+                let reply = mesh_node::authority::submit(dir, mesh_node::AuthCmd::Ext { kind: EXT_KIND.into(), payload }).map_err(CodeError::Io)?;
+                match reply.error.as_deref() {
+                    Some(INVALID_TAG) => Err(CodeError::Invalid),
+                    Some(LIMIT_MSG) => Err(CodeError::Limit(LIMIT_MSG)),
+                    Some(e) => Err(CodeError::Io(e.to_string())),
+                    None => serde_json::from_slice(&reply.ext).map_err(|e| CodeError::Io(e.to_string())),
+                }
+            }
+            _ => self.apply(&op),
+        }
+    }
+
+    /// Mutation déterministe (aucun aléa, aucune horloge : tout vient de `op`).
+    pub fn apply(&self, op: &CodeOp) -> Result<CodeReply, CodeError> {
+        let mut v = self.lock();
+        match op {
+            CodeOp::Insert { entry, now } => {
+                v.retain(|e| e.expires_at.saturating_add(KEEP_AFTER_EXPIRY) > *now);
+                if v.iter().filter(|e| e.owner == entry.owner && e.is_active(*now)).count() >= MAX_ACTIVE_PER_OWNER {
+                    return Err(CodeError::Limit(LIMIT_MSG));
+                }
+                v.push(entry.clone());
+                self.persist(&v)?;
+                Ok(CodeReply::Entry(entry.clone()))
+            }
+            CodeOp::Redeem { code, now } => {
+                let e = v.iter_mut().find(|e| e.code == *code).ok_or(CodeError::Invalid)?;
+                if !e.is_active(*now) {
+                    return Err(CodeError::Invalid);
+                }
+                e.uses_left -= 1;
+                let r = Redeemed { id: e.id.clone(), owner: e.owner.clone(), owner_name: e.owner_name.clone(), grant_invite: e.grant_invite };
+                self.persist(&v)?;
+                Ok(CodeReply::Redeemed(r))
+            }
+            CodeOp::Refund { id } => {
+                if let Some(e) = v.iter_mut().find(|e| e.id == *id) {
+                    e.uses_left = (e.uses_left + 1).min(e.max_uses);
+                    let _ = self.persist(&v);
+                }
+                Ok(CodeReply::Done(true))
+            }
+            CodeOp::Revoke { id, owner } => {
+                let Some(e) = v.iter_mut().find(|e| e.id == *id && owner.as_deref().is_none_or(|o| e.owner == o || e.owner_name == o)) else {
+                    return Ok(CodeReply::Done(false));
+                };
+                if e.revoked {
+                    return Ok(CodeReply::Done(false));
+                }
+                e.revoked = true;
+                let _ = self.persist(&v);
+                Ok(CodeReply::Done(true))
+            }
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<CodeEntry>> {
@@ -187,12 +306,7 @@ impl CodeStore {
             return Err(CodeError::Param("durée ou nombre d'usages invalide"));
         }
         let note: String = note.trim().chars().filter(|c| !c.is_control()).take(MAX_NOTE).collect();
-        let mut v = self.lock();
-        v.retain(|e| e.expires_at.saturating_add(KEEP_AFTER_EXPIRY) > now);
-        if v.iter().filter(|e| e.owner == owner && e.is_active(now)).count() >= MAX_ACTIVE_PER_OWNER {
-            return Err(CodeError::Limit("trop de liens actifs : révoquez-en avant d'en créer"));
-        }
-        let e = CodeEntry {
+        let entry = CodeEntry {
             id: random_id()?,
             code: random_code()?,
             owner: owner.to_string(),
@@ -206,9 +320,10 @@ impl CodeStore {
             revoked: false,
             grant_invite,
         };
-        v.push(e.clone());
-        self.persist(&v)?;
-        Ok(e)
+        match self.dispatch(CodeOp::Insert { entry, now })? {
+            CodeReply::Entry(e) => Ok(e),
+            _ => Err(CodeError::Io("réponse inattendue".into())),
+        }
     }
 
     /// Code court de la page d'accueil : réutilise celui de l'utilisateur s'il reste > 2 min, sinon en crée un.
@@ -231,24 +346,15 @@ impl CodeStore {
     /// Consomme un usage (atomique). Toute raison de refus -> `Invalid`.
     pub fn redeem(&self, code: &str, now: u64) -> Result<Redeemed, CodeError> {
         let code = normalize_code(code).ok_or(CodeError::Invalid)?;
-        let mut v = self.lock();
-        let e = v.iter_mut().find(|e| e.code == code).ok_or(CodeError::Invalid)?;
-        if !e.is_active(now) {
-            return Err(CodeError::Invalid);
+        match self.dispatch(CodeOp::Redeem { code, now })? {
+            CodeReply::Redeemed(r) => Ok(r),
+            _ => Err(CodeError::Io("réponse inattendue".into())),
         }
-        e.uses_left -= 1;
-        let r = Redeemed { id: e.id.clone(), owner: e.owner.clone(), owner_name: e.owner_name.clone(), grant_invite: e.grant_invite };
-        self.persist(&v)?;
-        Ok(r)
     }
 
     /// Rend un usage (admission échouée après décrément).
     pub fn refund(&self, id: &str) {
-        let mut v = self.lock();
-        if let Some(e) = v.iter_mut().find(|e| e.id == id) {
-            e.uses_left = (e.uses_left + 1).min(e.max_uses);
-            let _ = self.persist(&v);
-        }
+        let _ = self.dispatch(CodeOp::Refund { id: id.to_string() });
     }
 
     /// Codes actifs de type `link` (tous si `owner` est `None`).
@@ -265,14 +371,7 @@ impl CodeStore {
 
     /// Révoque ; seul le propriétaire ou un admin (`owner = None`). Vrai si un code actif a été révoqué.
     pub fn revoke(&self, id: &str, owner: Option<&str>) -> bool {
-        let mut v = self.lock();
-        let Some(e) = v.iter_mut().find(|e| e.id == id && owner.is_none_or(|o| e.owner == o || e.owner_name == o)) else { return false };
-        if e.revoked {
-            return false;
-        }
-        e.revoked = true;
-        let _ = self.persist(&v);
-        true
+        matches!(self.dispatch(CodeOp::Revoke { id: id.to_string(), owner: owner.map(String::from) }), Ok(CodeReply::Done(true)))
     }
 }
 

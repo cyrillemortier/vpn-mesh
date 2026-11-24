@@ -1452,6 +1452,7 @@ impl State {
                     routes: p.cert.routes.clone(),
                     offline,
                     last_seen_secs: Some(idle.as_secs()),
+                    roles: p.cert.roles.clone(),
                 }
             })
             .collect();

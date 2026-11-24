@@ -99,6 +99,9 @@ pub struct PeerStatus {
     /// Secondes depuis le dernier signe de vie.
     #[serde(default)]
     pub last_seen_secs: Option<u64>,
+    /// Rôles du certificat du pair (Contrats v11 : `authority` = réplique d'autorité).
+    #[serde(default)]
+    pub roles: Vec<String>,
 }
 
 /// Écrit tmp puis renomme.

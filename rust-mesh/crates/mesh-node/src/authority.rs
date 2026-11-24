@@ -157,6 +157,11 @@ pub fn ext_applier(dir: &Path) -> Option<Arc<dyn ExtApplier>> {
     EXTS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&canon(dir)).cloned())
 }
 
+/// Une autorité répliquée est active pour ce répertoire.
+pub fn has_backend(dir: &Path) -> bool {
+    BACKENDS.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains_key(&canon(dir)))
+}
+
 /// Point d'entrée des écritures : backend répliqué s'il y en a un pour ce répertoire, sinon application locale.
 pub fn submit(dir: &Path, cmd: AuthCmd) -> Result<AuthReply, String> {
     let backend = BACKENDS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&canon(dir)).cloned());

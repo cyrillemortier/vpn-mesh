@@ -69,6 +69,12 @@ Référence : `../mesh-rust-note-cadrage.md`. Contrats d'API : `docs/CONTRACTS.m
 - **Nom public par mesh** : rien en dur ; `mesh_uuid` exposé ; manifeste App Links `*.mortier.live` ; « Déployer un mesh » (`docker/README.md`).
 - Tests : 3 de remplacement (`mesh-node`), 1 de pair hors ligne (`mesh-dataplane`), 1 UUID (`mesh-core`).
 
+## 0.4.0 : autorité répliquée Raft, chiffrée au repos (2026-11-24, Contrats v11)
+
+- Crate `mesh-raft` (openraft 0.9, stockage v1 + `Adaptor`) ; commandes `AuthCmd` dans `mesh-node::authority` ; magasin `raft/raft.state` scellé XChaCha20-Poly1305 ; transport TCP authentifié par certificat `authority` ; `MeshId::uuid`.
+- Tests (`crates/mesh-raft/tests/cluster.rs`, grappe de 3 en processus) : import d'un état existant, écriture d'un suiveur transmise, bascule du leader, redémarrage depuis un magasin chiffré avec instantané, mauvaise clé / absence de clé / 3 répliques sans clé refusées, pair sans rôle `authority` refusé, codes à usage unique répliqués, autorité unique en clair.
+- Reste : FROST 2-sur-3 (étape D), test e2e réel sur le cluster (démon + k3s), retrait automatique de répliques, chiffrement de `authority/*.toml` matérialisés.
+
 ## Limites connues
 
 - `parse_handshake_anon` fait un DH avant la vérification mac1 du rate limiter : risque CPU en cas de flood d'initiations.

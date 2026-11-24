@@ -230,3 +230,51 @@ async fn autorite_unique_importee_sans_cle_comme_avant() {
 fn r_node(dir: &Path) -> NodeId {
     mesh_node::load(dir).unwrap().config.node_id
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn un_membre_sans_role_authority_est_refuse_par_le_transport() {
+    let (mut reps, _p) = cluster(0).await;
+    // Un membre ordinaire du même mesh (certificat valide, sans le rôle `authority`) ne peut ni lire ni écrire.
+    let m = tmp();
+    enroll(&reps[0].dir, &m, "intrus", &[]);
+    let n = mesh_node::load(&m).unwrap();
+    let auth = Arc::new(mesh_raft::net::Auth {
+        identity: n.identity.clone(),
+        cert: n.cert.clone(),
+        authority_key: n.mesh.authority_key,
+        mesh_id: n.mesh.mesh_id,
+        is_revoked: Arc::new(|_| false),
+    });
+    let mut c = mesh_raft::net::Client::new(auth, format!("127.0.0.1:{}", reps[1].port));
+    let r = c.call(&mesh_raft::net::Req::Forward(mesh_node::AuthCmd::Revoke { target: "r1".into(), reason: "x".into(), now: 1 })).await;
+    assert!(r.is_err(), "un membre sans rôle authority a été accepté");
+    assert!(!mesh_node::list_nodes(&reps[0].dir).unwrap().iter().any(|n| n.revoked));
+    for r in reps.iter_mut() {
+        if let Some(x) = r.raft.take() {
+            x.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn codes_du_portail_repliques_usage_unique_sur_toute_la_grappe() {
+    env_key();
+    // Les magasins de codes sont branchés AVANT le démarrage de Raft (comme le démon).
+    let a = tmp_replica().await;
+    let stores: Vec<Arc<mesh_web::codes::CodeStore>> = vec![Arc::new(mesh_web::codes::CodeStore::open_in(&a))];
+    mesh_node::authority::set_ext_applier(&a, Some(Arc::new(mesh_web::codes::CodeApplier(stores[0].clone()))));
+    let peers = Arc::new(Mutex::new(Vec::new()));
+    let r = RaftAuthority::start(settings(&a, free_port(), Some(mesh_crypto::StateKey::from_bytes(KEY)), 1, true, peers)).await.unwrap();
+    wait("leader", 15, || r.is_leader()).await;
+    let s = stores[0].clone();
+    let (code, red1, red2) = tokio::task::spawn_blocking(move || {
+        let c = s.create("alice@x", "alice", "link", 900, 1, "n", mesh_core::now_secs()).unwrap();
+        let r1 = s.redeem(&c.code, mesh_core::now_secs());
+        let r2 = s.redeem(&c.code, mesh_core::now_secs());
+        (c, r1, r2)
+    })
+    .await
+    .unwrap();
+    assert!(red1.is_ok() && red2.is_err(), "un code à usage unique ne sert qu'une fois : {code:?}");
+    r.shutdown().await;
+}

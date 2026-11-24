@@ -805,3 +805,67 @@ sauvegarde, ancien `node_id` perdu) obtenait un nouveau `node_id` et laissait l'
   est passé à `*.mortier.live`).
 - `MeshId::uuid()` (8-4-4-4-12). Exposé par `GET /api/info` (`mesh_uuid`, en plus de `mesh_id` hexadécimal), `Status.mesh_uuid`, `/api/status` (`mesh_uuid`),
   `mesh status` (ligne `UUID :`) et `mesh status --json` (`mesh.mesh_uuid`), pour que l'auteur GitOps nomme l'hôte. Voir « Déployer un mesh » dans `docker/README.md`.
+
+---
+
+# Contrats v11 — autorité répliquée par Raft, chiffrée au repos (0.4.0)
+
+Compatible 0.3.2 pour les membres : aucun changement de format de message ; seuls les nœuds portant le rôle `authority` changent. Une autorité à
+UNE réplique, sans `MESH_RAFT`, se comporte exactement comme avant.
+
+## Modèle
+
+- L'autorité devient un service de **3 répliques identiques** (StatefulSet), chacune : votante Raft, relais WSS, portail d'enrôlement. Les appareils
+  restent des membres sans état Raft. Un mesh créé depuis un téléphone n'a qu'un votant (pas de `MESH_RAFT`).
+- Chaque réplique a sa propre identité de nœud (certificat avec le rôle `authority`, émis par la clé d'autorité) ; la **clé d'autorité** (celle de
+  `MeshParams.authority_key`) est répliquée dans l'état Raft. Le fondateur garde `identity.key` == clé d'autorité ; les autres répliques la stockent dans
+  `authority/authority.key.sealed` (chiffrée par la clé d'état) ou, sans clé d'état, `authority/authority.key` (0600). `mesh_node::load_authority_key` choisit.
+- Les messages signés par « l'autorité » (JoinResponse, RenewResponse) sont signés par la clé d'autorité (`EngineConfig.authority_signer`), pas par
+  l'identité du nœud. Un pair est reconnu comme autorité si son certificat a le rôle `authority` (ou si sa clé EST la clé d'autorité).
+
+## État répliqué et commandes (`mesh_node::authority`)
+
+`AuthCmd` : `Admit` (admission + remplacement d'identités + usage d'invitation, une seule commande), `Revoke`, `Renew`, `Files` (import / instantané),
+`Ext` (codes du portail, `CodeOp` : Insert / Redeem / Refund / Revoke). Chaque commande porte `now` et la durée de vie résolue : l'application est
+déterministe (Ed25519 déterministe), donc l'IPAM, la CRL (version), le compteur de série, les invitations et les codes sont identiques sur les 3 répliques.
+Une erreur métier (révoqué, invitation épuisée, code invalide) est une réponse `error` sans changement d'état. Écritures : `authority::submit` (backend Raft
+s'il est enregistré, sinon application locale).
+Politique répliquée avec l'état : durée de vie des certificats (dans la commande), configuration OIDC (`authority/oidc.toml`, fichier d'instantané). L'URL
+publique et les CIDR internes restent des variables d'environnement par pod (GitOps, identiques sur les 3 répliques).
+
+## Transport (`mesh-raft::net`)
+
+TCP, trames `u32` + JSON, port `MESH_RAFT_ADDR` (défaut 7400) sur l'IP mesh (annoncée `ip_mesh:port`). Poignée de main mutuelle : défi du serveur, certificat +
+signature du défi par le client, preuve du serveur ; chaque côté exige un certificat signé par l'autorité du mesh, non expiré, non révoqué, **rôle `authority`**.
+Rien n'est lu avant la poignée de main. Le trafic circule dans le tunnel WireGuard. Un suiveur transmet une écriture au leader (`Req::Forward`) ; pendant une
+élection l'écriture est retentée (12 s) puis refusée.
+
+## Chiffrement au repos
+
+`raft/raft.state` (vote, journal, instantané) est scellé en **XChaCha20-Poly1305** (nonce aléatoire de 192 bits par écriture, AAD fixe) avec la clé de
+`MESH_STATE_KEY_FILE` (32 octets bruts, 64 hex ou 44 base64). Avec plus d'une réplique (`MESH_RAFT_REPLICAS` / `MESH_RAFT_PEERS`) la clé est **obligatoire** :
+le démon refuse de démarrer. Un magasin scellé avec une clé absente ou fausse est refusé ; un magasin en clair est relu et réécrit scellé si une clé est donnée.
+La clé d'autorité n'existe sur disque qu'en `authority.key.sealed` quand une clé d'état est configurée. Non couverts (limites) : IPAM, CRL, invitations, codes et OIDC sont
+matérialisés en clair sous `authority/` (comme avant, 0700) et `identity.key` du fondateur reste en clair (clé d'autorité d'une autorité unique, jusqu'à FROST).
+
+## Amorçage, ajout de répliques, migration
+
+- Magasin vide + clé d'autorité locale (fondateur, ou **import d'une autorité unique existante**) : `initialize` à un votant, puis première entrée `Files`
+  = instantané de l'état local (IPAM, révocations, invitations, codes, OIDC, clé d'autorité). Aucun appareil à réenrôler : mesh_id, clé d'autorité, certificats et
+  CRL sont inchangés.
+- Le **leader** découvre (par les pairs du mesh portant le rôle `authority`, filtrés par `MESH_RAFT_PEERS`) les répliques absentes, les ajoute comme apprenantes (elles
+  reçoivent l'instantané, donc la clé d'autorité), puis les promeut votantes. Une réplique qui vient de recevoir la clé redémarre son moteur une fois pour servir le portail.
+- Élection : la direction Raft remplace le Lease Kubernetes pour le point d'entrée (`MESH_K8S_LEADER_LABEL=on` pose `rust-mesh.mortier.live/leader=true` selon Raft ;
+  `MESH_K8S_LEADER_LEASE` reste disponible mais ne doit plus être combiné). Portail et relais fonctionnent sur chaque réplique (codes répliqués).
+
+## Variables
+
+`MESH_RAFT=on`, `MESH_RAFT_ADDR`, `MESH_RAFT_PEERS` (noms des répliques), `MESH_RAFT_REPLICAS`, `MESH_STATE_KEY_FILE`, `MESH_K8S_LEADER_LABEL`.
+Statut : `PeerStatus.roles`.
+
+## Limites
+
+- Les écritures bloquent la boucle du moteur le temps d'un tour Raft (quelques ms ; jusqu'à 12 s sans quorum) : un moteur d'autorité sans quorum n'admet pas.
+- Renouvellement de la liste de membres : pas de retrait automatique d'une réplique (à faire à la main) ; adresses mesh supposées stables (IP mesh fixe par certificat).
+- Rejeu possible d'une commande si le processus meurt entre l'application et l'écriture de `last_applied` (admission idempotente par node_id).
+- FROST (clé d'autorité jamais entière) : étape suivante ; ici chaque réplique détient la clé d'autorité.
