@@ -265,18 +265,40 @@ struct Enroll {
     join_request: String,
 }
 
-pub(crate) async fn enroll(State(st): State<Arc<PortalState>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap, body: Bytes) -> Response {
+/// Taille maximale du corps de `/api/enroll` (Contrats v8) : une JoinRequest tient en quelques Ko.
+pub const ENROLL_MAX_BODY: usize = 16 * 1024;
+
+/// Lit un corps de taille bornée : refus (403 générique) AVANT lecture si `Content-Length` dépasse
+/// `max`, et arrêt de la lecture dès que `max` est franchi (corps sans longueur ou menteur).
+pub(crate) async fn read_bounded(h: &HeaderMap, body: axum::body::Body, max: usize) -> Result<Bytes, Response> {
+    let declared = h.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok());
+    if declared.is_some_and(|n| n > max) {
+        return Err(generic_error(StatusCode::FORBIDDEN));
+    }
+    axum::body::to_bytes(body, max).await.map_err(|_| generic_error(StatusCode::FORBIDDEN))
+}
+
+pub(crate) async fn enroll(State(st): State<Arc<PortalState>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap, body: axum::body::Body) -> Response {
+    // Fail fast (Contrats v8), du moins coûteux au plus coûteux : débit IP, taille, forme, code
+    // (lecture seule), PUIS seulement consommation du code et décodage de la JoinRequest.
     let ip = client_ip(&h, peer);
     let t = now();
     if !st.ip_rl.check(&ip, t) {
         warn!(%ip, "enrôlement : limite de débit (IP)");
         return generic_error(StatusCode::TOO_MANY_REQUESTS);
     }
-    let Ok(req) = serde_json::from_slice::<Enroll>(&body) else { return generic_error(StatusCode::BAD_REQUEST) };
+    let body = match read_bounded(&h, body, ENROLL_MAX_BODY).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let Ok(req) = serde_json::from_slice::<Enroll>(&body) else { return generic_error(StatusCode::FORBIDDEN) };
     let Some(code) = crate::codes::normalize_code(&req.code) else { return generic_error(StatusCode::FORBIDDEN) };
     if !st.code_rl.check(&code, t) {
         warn!(%ip, "enrôlement : limite de débit (code)");
         return generic_error(StatusCode::TOO_MANY_REQUESTS);
+    }
+    if !st.store.is_valid_code(&code, t) {
+        return generic_error(StatusCode::FORBIDDEN); // aucune écriture, aucun décodage
     }
     let redeemed = match st.store.redeem(&code, t) {
         Ok(r) => r,
@@ -546,5 +568,22 @@ mod tests {
         // une autre IP n'est pas affectée
         let h2: &'static [(&str, &str)] = &[("CF-Connecting-IP", "203.0.113.10")];
         assert_eq!(call(addr, "POST", "/api/enroll".into(), h2, r#"{"code":"0","join_request":"x"}"#.into()).await.0, 403);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn enrolement_fail_fast_sans_ecriture() {
+        let (addr, dir, _s) = start().await;
+        let v: serde_json::Value = serde_json::from_str(&call(addr, "POST", "/api/codes".into(), ALICE, r#"{"ttl_secs":900,"max_uses":1}"#.into()).await.1).unwrap();
+        let code = code_of(v["url"].as_str().unwrap());
+        let snap = || std::fs::read(dir.join("authority/portal-codes.json")).ok();
+        let before = snap();
+        let big = serde_json::json!({ "code": code, "join_request": "A".repeat(ENROLL_MAX_BODY) }).to_string();
+        let t = std::time::Instant::now();
+        // trop gros, JSON invalide, code inconnu (avec JoinRequest énorme mais sous la limite) : 403 immédiat
+        for body in [big, "pas du json".to_string(), serde_json::json!({ "code": "0".repeat(26), "join_request": "A".repeat(8000) }).to_string()] {
+            assert_eq!(call(addr, "POST", "/api/enroll".into(), &[], body).await.0, 403);
+        }
+        assert!(t.elapsed() < std::time::Duration::from_millis(500), "rejets rapides : {:?}", t.elapsed());
+        assert_eq!(snap(), before, "aucune écriture du magasin de codes");
     }
 }

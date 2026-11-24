@@ -12,8 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::Bytes;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
+use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -41,7 +40,7 @@ fn valid_code(c: &str) -> bool {
     !c.is_empty() && c.len() <= 64 && c.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
-async fn forward(st: Arc<RelayState>, peer: SocketAddr, method: Method, uri: Uri, h: HeaderMap, body: Bytes) -> Response {
+async fn forward(st: Arc<RelayState>, peer: SocketAddr, method: Method, uri: Uri, h: HeaderMap, body: axum::body::Body) -> Response {
     let path = uri.path().to_string();
     // Liste blanche stricte des chemins relayés.
     let allowed = match (method.as_str(), path.as_str()) {
@@ -58,6 +57,11 @@ async fn forward(st: Arc<RelayState>, peer: SocketAddr, method: Method, uri: Uri
         warn!(%ip, "relais : limite de débit");
         return generic_error(StatusCode::TOO_MANY_REQUESTS);
     }
+    // Taille bornée AVANT lecture complète (403 générique), puis seulement on contacte l'autorité.
+    let body = match crate::portal::read_bounded(&h, body, crate::portal::ENROLL_MAX_BODY).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
     let Some(auth) = (st.cfg.authority)() else {
         return generic_error(StatusCode::SERVICE_UNAVAILABLE);
     };
@@ -105,7 +109,7 @@ async fn forward(st: Arc<RelayState>, peer: SocketAddr, method: Method, uri: Uri
     }
 }
 
-async fn handler(State(st): State<Arc<RelayState>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, method: Method, uri: Uri, h: HeaderMap, body: Bytes) -> Response {
+async fn handler(State(st): State<Arc<RelayState>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, method: Method, uri: Uri, h: HeaderMap, body: axum::body::Body) -> Response {
     forward(st, peer, method, uri, h, body).await
 }
 
@@ -116,7 +120,6 @@ pub fn relay_router(cfg: RelayConfig) -> Router {
         .route("/api/info", get(handler))
         .route("/api/enroll", post(handler))
         .route("/.well-known/assetlinks.json", get(handler))
-        .layer(DefaultBodyLimit::max(64 * 1024))
         .with_state(st)
 }
 
@@ -140,6 +143,7 @@ pub async fn serve_relay(listener: tokio::net::TcpListener, cfg: RelayConfig, mu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Bytes;
     use crate::testutil::http;
     use axum::routing::any;
     use std::sync::Mutex;
@@ -267,5 +271,17 @@ mod tests {
         };
         let (r3, _s3) = relay(Some(dead)).await;
         assert_eq!(call(r3, "GET", "/api/info", &[], "").await.0, 502);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn corps_trop_gros_refuse_avant_lecture_et_sans_relayer() {
+        let (up, seen) = upstream().await;
+        let (r, _s) = relay(Some(up)).await;
+        let big = "x".repeat(crate::portal::ENROLL_MAX_BODY + 1);
+        let t = std::time::Instant::now();
+        let (c, body) = call(r, "POST", "/api/enroll", &[], &big).await;
+        assert_eq!((c, body.contains("demande refusée")), (403, true));
+        assert!(t.elapsed() < Duration::from_secs(1));
+        assert!(seen.lock().unwrap().is_empty(), "rien n'est relayé à l'autorité");
     }
 }

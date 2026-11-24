@@ -222,6 +222,12 @@ impl CodeStore {
         self.create(owner, owner_name, "qr", QR_TTL, 1, "QR", now)
     }
 
+    /// Lecture seule : le code existe-t-il et est-il actif ? (sans écriture ni décrément)
+    pub fn is_valid_code(&self, code: &str, now: u64) -> bool {
+        let Some(code) = normalize_code(code) else { return false };
+        self.lock().iter().any(|e| e.code == code && e.is_active(now))
+    }
+
     /// Consomme un usage (atomique). Toute raison de refus -> `Invalid`.
     pub fn redeem(&self, code: &str, now: u64) -> Result<Redeemed, CodeError> {
         let code = normalize_code(code).ok_or(CodeError::Invalid)?;

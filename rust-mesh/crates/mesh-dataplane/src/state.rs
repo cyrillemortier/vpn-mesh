@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use boringtun::noise::handshake::parse_handshake_anon;
+use boringtun::noise::rate_limiter::RateLimiter;
 use boringtun::noise::{Packet, Tunn, TunnResult};
 use ipnet::Ipv4Net;
 use mesh_core::{MemberCert, MeshParams, NodeId, RevocationList, SignedCert, SignedRevocationList};
@@ -37,12 +38,22 @@ enum Kind {
     Data,
 }
 
+enum Classified {
+    Peer(NodeId, Kind),
+    Cookie(Vec<u8>),
+    Drop,
+}
+
 pub struct State {
     mesh: MeshParams,
     node_id: NodeId,
     identity: Arc<DeviceIdentity>,
     wg_secret: StaticSecret,
     wg_public: PublicKey,
+    /// mac1 / cookies WireGuard (fail fast, Contrats v8) : vérifiés AVANT tout DH sur les initiations.
+    wg_rl: Arc<RateLimiter>,
+    /// Initiations rejetées avant tout DH (mac1 faux, ou sous charge sans cookie valide).
+    dropped_inits: u64,
     own_cert: SignedCert,
     own: MemberCert,
     keepalive: Option<u16>,
@@ -113,6 +124,8 @@ pub fn build_topology(
     v
 }
 
+/// Initiations WG par seconde au-delà desquelles un cookie (mac2) est exigé.
+const WG_INIT_LIMIT_PER_SEC: u64 = 50;
 const RENEW_BACKOFF_MIN: u64 = 5;
 const RENEW_BACKOFF_MAX: u64 = 300;
 
@@ -147,6 +160,8 @@ impl State {
             node_id: cfg.node_id,
             identity: cfg.identity,
             wg_secret,
+            wg_rl: Arc::new(RateLimiter::new(&wg_public, WG_INIT_LIMIT_PER_SEC)),
+            dropped_inits: 0,
             wg_public,
             own_cert: cfg.cert,
             own,
@@ -257,13 +272,25 @@ impl State {
         }
     }
 
-    fn classify(&self, data: &[u8]) -> Option<(NodeId, Kind)> {
-        let pkt = Tunn::parse_incoming_packet(data).ok()?;
-        match pkt {
+    /// Classe un datagramme WireGuard. Une initiation est d'abord filtrée par mac1 (BLAKE2s, sans DH)
+    /// puis par le limiteur de charge (cookie) ; seule une initiation au mac1 valide coûte un DH.
+    fn classify(&mut self, src: SocketAddr, data: &[u8]) -> Classified {
+        let Ok(pkt) = Tunn::parse_incoming_packet(data) else { return Classified::Drop };
+        let found = match pkt {
             Packet::HandshakeInit(init) => {
-                let half = parse_handshake_anon(&self.wg_secret, &self.wg_public, &init).ok()?;
-                let id = self.by_wg.get(&half.peer_static_public)?;
-                Some((*id, Kind::Init))
+                let mut cb = [0u8; 64];
+                match self.wg_rl.verify_packet(Some(src.ip()), data, &mut cb) {
+                    Ok(_) => {}
+                    Err(TunnResult::WriteToNetwork(c)) => return Classified::Cookie(c.to_vec()),
+                    Err(_) => {
+                        self.dropped_inits += 1;
+                        return Classified::Drop;
+                    }
+                }
+                let Ok(half) = parse_handshake_anon(&self.wg_secret, &self.wg_public, &init) else {
+                    return Classified::Drop;
+                };
+                self.by_wg.get(&half.peer_static_public).map(|id| (*id, Kind::Init))
             }
             Packet::HandshakeResponse(p) => {
                 self.by_index.get(&(p.receiver_idx >> 8)).map(|id| (*id, Kind::Response))
@@ -274,13 +301,21 @@ impl State {
             Packet::PacketData(p) => {
                 self.by_index.get(&(p.receiver_idx >> 8)).map(|id| (*id, Kind::Data))
             }
-        }
+        };
+        found.map_or(Classified::Drop, |(id, k)| Classified::Peer(id, k))
     }
 
     fn on_wireguard<I: PacketIo>(&mut self, src: SocketAddr, data: &[u8], out: &mut [u8], io: &mut I) {
-        let Some((id, kind)) = self.classify(data) else {
-            debug!(%src, "paquet WG inconnu");
-            return;
+        let (id, kind) = match self.classify(src, data) {
+            Classified::Peer(id, k) => (id, k),
+            Classified::Cookie(c) => {
+                io.udp(src, &c);
+                return;
+            }
+            Classified::Drop => {
+                debug!(%src, "paquet WG rejeté ou inconnu");
+                return;
+            }
         };
         let Some(peer) = self.peers.get_mut(&id) else { return };
         let ip = src.ip();
@@ -628,7 +663,7 @@ impl State {
     }
 
     fn new_tunn(&self, wg_key: &[u8; 32], index: u32) -> Tunn {
-        Tunn::new(self.wg_secret.clone(), PublicKey::from(*wg_key), None, self.keepalive, index, None)
+        Tunn::new(self.wg_secret.clone(), PublicKey::from(*wg_key), None, self.keepalive, index, Some(self.wg_rl.clone()))
     }
 
     fn handle_hello<I: PacketIo>(&mut self, src: SocketAddr, v: VerifiedHello, out: &mut [u8], io: &mut I) {
@@ -881,6 +916,7 @@ impl State {
 
     pub fn on_timer<I: PacketIo>(&mut self, out: &mut [u8], io: &mut I) {
         let now = Instant::now();
+        self.wg_rl.reset_count();
         for p in self.peers.values_mut() {
             let timer = p.shared.tunn().update_timers(out);
             match timer {
@@ -1420,5 +1456,24 @@ mod tests {
         let pkt = mesh_proto::encode_renew_response(&thief, NodeId([1; 16]), mesh_core::now_millis(), &r).unwrap();
         b.st.on_udp(a.addr, &pkt, &mut out, &mut b.io);
         assert_eq!(b.st.own_serial(), 1);
+    }
+
+    /// Fail fast (Contrats v8) : une initiation WG au mac1 faux est rejetée sans DH ni réponse.
+    #[test]
+    fn initiation_au_mac1_faux_rejetee_avant_tout_dh() {
+        let (mut a, _b) = mk_nodes();
+        let mut out = vec![0u8; 65536];
+        let mut pkt = vec![0x5au8; 148];
+        pkt[..4].copy_from_slice(&1u32.to_le_bytes());
+        let src: SocketAddr = "198.51.100.9:4000".parse().unwrap();
+        let t = Instant::now();
+        for _ in 0..1000 {
+            a.st.on_udp(src, &pkt, &mut out, &mut a.io);
+        }
+        let per = t.elapsed() / 1000;
+        assert_eq!(a.st.dropped_inits, 1000, "toutes rejetées par le contrôle mac1");
+        assert!(a.io.udp.is_empty(), "aucune réponse (ni cookie) à un mac1 faux");
+        assert_eq!(a.st.peer_count(), 0);
+        assert!(per < Duration::from_millis(1), "rejet en temps borné : {per:?}");
     }
 }
