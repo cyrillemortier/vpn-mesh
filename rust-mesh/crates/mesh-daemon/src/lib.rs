@@ -17,6 +17,17 @@ const DAEMON_FILE: &str = "daemon.toml";
 const DEFAULT_PORT: u16 = 51820;
 const DEFAULT_WEB_PORT: u16 = 8080;
 
+
+#[cfg(not(target_os = "macos"))]
+type RaftHandle = mesh_raft::RaftAuthority;
+/// macOS : aucune réplique Raft n'est jamais démarrée (voir `start_raft`).
+#[cfg(target_os = "macos")]
+struct RaftHandle;
+#[cfg(target_os = "macos")]
+impl RaftHandle {
+    async fn shutdown(&self) {}
+}
+
 pub struct DaemonOptions {
     pub state_dir: PathBuf,
     pub endpoint: String,
@@ -168,7 +179,7 @@ struct Daemon {
     portal: std::sync::Mutex<Option<Arc<mesh_web::PortalState>>>,
 relay_hub: std::sync::Mutex<Option<Arc<mesh_web::relay_ws::RelayHub>>>,
     /// Réplique Raft de cette autorité (si `MESH_RAFT`), arrêtée avec le moteur.
-    raft: std::sync::Mutex<Option<Arc<mesh_raft::RaftAuthority>>>,
+    raft: std::sync::Mutex<Option<Arc<RaftHandle>>>,
     /// Magasin de codes partagé (portail, API d'invitation, commandes répliquées).
     codes: Arc<mesh_web::codes::CodeStore>,
     /// Arrêt de la tâche qui suit la direction Raft pour le label du pod.
@@ -408,7 +419,20 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
         Ok(())
     }
 
+    /// macOS : pas d'autorité répliquée (voir Cargo.toml) ; un nœud macOS n'est jamais votant.
+    #[cfg(target_os = "macos")]
+    async fn start_raft(
+        self: &Arc<Self>,
+        _node: &mesh_node::LoadedNode,
+        _rc: &RaftEnv,
+        _mesh_ip: std::net::Ipv4Addr,
+        _status: watch::Receiver<Status>,
+    ) -> Result<()> {
+        anyhow::bail!("autorité répliquée (MESH_RAFT) non prise en charge sur macOS")
+    }
+
     /// Démarre la réplique Raft de cette autorité (refuse de démarrer sans clé d'état dès qu'il y a plusieurs répliques).
+    #[cfg(not(target_os = "macos"))]
     async fn start_raft(
         self: &Arc<Self>,
         node: &mesh_node::LoadedNode,
