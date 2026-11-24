@@ -136,3 +136,9 @@ docker exec rust-mesh mesh status
 ## Déploiement k3s
 
 Manifestes : `homelab-k8s/k8s/rust-mesh/` (Application ArgoCD `rust-mesh`). Nœud fondateur du mesh `homelab`, routeur de `192.168.60.0/24`, seed sur la VIP MetalLB `192.168.60.207:51820` (UDP). Réseau du pod, `NET_ADMIN` et `/dev/net/tun` ; `ip_forward` hérité du nœud (le démon ne l'écrit pas s'il vaut déjà 1, `/proc/sys` étant en lecture seule dans un pod). État et clé d'autorité sur un volume Longhorn.
+
+## Nœud de sortie Internet (pod ou conteneur)
+
+Un nœud peut offrir une sortie Internet (Contrats v11-exit) : rôle `exit` accordé par l'autorité (`mesh grant <nœud> exit`, puis `mesh renew` sur le nœud, ou `mesh invite --role exit` à l'enrôlement) et opt-in `MESH_EXIT_NODE=on` (optionnel : `MESH_EXIT_DNS=<ip>`, résolveur annoncé aux clients).
+Prérequis du conteneur : `NET_ADMIN` et `/dev/net/tun` (comme pour le subnet router), `ip_forward` actif (hérité du nœud k8s, le démon ne l'écrit pas s'il vaut déjà 1), outils `nft` et `ip` (présents dans l'image : `nftables`, `iproute2`). Le démon crée la table nft `inet rust_mesh` (forward + masquerade du CIDR du mesh vers tout ce qui n'est pas `mesh0`) et la retire à l'arrêt.
+Un pod exit ne doit pas lui-même choisir une sortie. Docker positionne la policy FORWARD à DROP : ajouter une règle `DOCKER-USER` si les paquets ne sortent pas.

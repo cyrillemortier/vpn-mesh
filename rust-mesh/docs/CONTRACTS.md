@@ -805,3 +805,76 @@ sauvegarde, ancien `node_id` perdu) obtenait un nouveau `node_id` et laissait l'
   est passé à `*.mortier.live`).
 - `MeshId::uuid()` (8-4-4-4-12). Exposé par `GET /api/info` (`mesh_uuid`, en plus de `mesh_id` hexadécimal), `Status.mesh_uuid`, `/api/status` (`mesh_uuid`),
   `mesh status` (ligne `UUID :`) et `mesh status --json` (`mesh.mesh_uuid`), pour que l'auteur GitOps nomme l'hôte. Voir « Déployer un mesh » dans `docker/README.md`.
+
+# Contrats v11-exit — nœud de sortie Internet (« exit node »)
+
+Un appareil (client) envoie TOUT son trafic Internet par un nœud de sortie du mesh choisi. Compatible 0.3.2 : tous les champs ajoutés ont une valeur par défaut
+serde ; un nœud 0.3.2 ignore l'annonce (champ inconnu) et n'en propose pas.
+
+## Offrir une sortie (rôle + opt-in)
+
+- **Rôle `exit`** (`mesh_core::ROLE_EXIT`, `MemberCert::can_exit`) : décerné UNIQUEMENT par l'autorité, jamais implicite (`admin` et `authority` ne le donnent pas).
+  À l'invitation : `mesh invite --role exit` (hors `--qr`). Sur un nœud existant : `mesh grant <nœud> exit` (`--remove` pour retirer ; aussi `invite`) sur l'autorité
+  -> `mesh_node::set_role` met à jour le rôle dans l'IPAM ; le certificat est ré-émis (nouvelle série) par le chemin de renouvellement existant (`renew_cert` reprend
+  les rôles de l'IPAM). Prise en compte au prochain renouvellement, ou tout de suite avec `mesh renew` sur le nœud cible (IPC `Renew` -> `EngineCmd::RenewNow` :
+  `needs_renewal` ignore la règle des 2/3 de vie). Pour l'autorité elle-même le certificat local est ré-émis immédiatement (redémarrer le démon).
+- **Opt-in local** : `MESH_EXIT_NODE=on|off` (prioritaire) ou `mesh exit offer on|off [--dns IP]` (persisté : `node.toml` `exit_offer`, `exit_dns` ; `MESH_EXIT_DNS` prioritaire).
+  Sans le rôle, `mesh exit offer on` est refusé (message clair) et le moteur n'annonce rien (avertissement au démarrage).
+- **Annonce** : `Hello.exit: Option<ExitOffer { v4: bool, v6: bool, dns: Option<IpAddr> }>` (`serde(default, skip_serializing_if = none)`). `v6` est réservé et toujours
+  `false` (le plan de données ne porte pas IPv6). `dns` : résolveur que les clients utilisent à travers le tunnel ; absent : ils gardent le leur, mais via le tunnel.
+- **Garde à la réception** (`mesh_dataplane::exit::accept_offer`) : l'annonce d'un pair n'est retenue que si le CERTIFICAT VÉRIFIÉ de l'émetteur porte le rôle `exit`
+  (et `v4`) ; sinon ignorée (test `exit_annonce_ignoree_sans_role`). `Peer.exit` est recalculé à chaque Hello (retrait de l'offre ou du rôle = sortie retirée de la liste).
+
+## Plan de données côté sortie (Linux seulement)
+
+- `mesh_platform::enable_subnet_router(.., exit = true)` : `ip_forward = 1` (non réécrit s'il vaut déjà 1 : pod) et table nft `inet rust_mesh` **recréée** (idempotente) :
+  `forward` accepte `iifname/oifname mesh0`, `postrouting` : `ip saddr <CIDR du mesh> oifname != "mesh0" masquerade` (une seule règle, englobe celle des sous-réseaux
+  annoncés). Retirée au Drop du garde (arrêt du démon). L'image `docker/Dockerfile` contient déjà `nftables` et `iproute2`.
+- Aucune règle d'allowed-IPs particulière : un paquet d'un pair est accepté si sa SOURCE est dans les allowed-IPs du pair ; la destination est libre (le noyau route et
+  masquerade). Le contrôle est donc côté offre (rôle + opt-in), pas côté paquet. Docker positionne la policy FORWARD à DROP : voir la note de `enable_subnet_router`.
+- Windows / macOS : offrir une sortie n'est pas pris en charge (erreur claire de `mesh exit offer on` ; ignoré au démarrage avec avertissement).
+
+## Liste et choix (client)
+
+- `Status` (serde default) : `exit_offering`, `exit_nodes: Vec<ExitNodeStatus { node_id, name, mesh_ip, online, path, rtt_ms, last_handshake_secs, dns, selected }>`,
+  `exit_selected` (node_id), `exit_route_on`, `exit_kill_switch`, `exit_allow_lan`. Les mêmes champs sont dans `/api/status` (page web : carte « Sorties Internet »),
+  `mesh exit list [--json]` (`*` devant la sortie choisie) et `mesh status` (ligne `Sortie :`) ; Android : Paramètres > « Nœud de sortie ».
+  `online` = tunnel établi et signe de vie < 10 min ; `path` = `lan` / `internet` (direct) ou `relay`.
+- IPC : `ExitUse { target }` (nom, node_id ou préfixe >= 4 car. d'un nœud de `exit_nodes`), `ExitOff`, `ExitOptions { kill_switch, allow_lan }`, `ExitOffer { on, dns }`,
+  `Grant { target, role, remove }`, `Renew`. Persisté dans `node.toml` : `exit_node` (hex), `exit_kill_switch` (défaut false), `exit_allow_lan` (défaut true) ;
+  appliqué à chaud par `EngineCmd::SetExit(ExitSelection)` (aucun redémarrage). `mesh exit use <nœud> [--kill-switch|--no-kill-switch] [--lan|--no-lan]`, `mesh exit off`.
+- **Table de routage** : la sortie choisie (annonce valide) reçoit `0.0.0.0/0` dans la table du moteur ET dans ses allowed-IPs (sans quoi le trafic de retour, de source
+  Internet, serait rejeté comme usurpé) ; le plus long préfixe gagne : le CIDR du mesh et les sous-réseaux des pairs gardent leur pair. Sans sortie choisie, `0.0.0.0/0` n'est dans aucune table.
+- **Route système** (`RouteSink::set_exit(&ExitRouting { default_route, dns, allow_lan })`, appelée seulement sur changement) : `exit::route_wanted` décide.
+  Rien de choisi : non. **Kill switch** : oui toujours (sortie perdue ou inconnue : l'Internet est bloqué, le moteur n'a pas de pair joignable). Sans kill switch : oui quand la
+  sortie est joignable (annonce valide + tunnel établi), conservé 15 s (`EXIT_GRACE`) après sa disparition, puis **repli direct** ; au démarrage et à chaque changement de sortie
+  ou de kill switch, la route ne repart que quand la sortie est joignable.
+- **Linux** (`mesh-platform`) : route `default dev mesh0` dans la table 5274 (règle `not fwmark 0x5274 -> table 5274`, après la règle `main` filtrée par
+  `suppress_prefixlength 0` : toute route spécifique de `main`, donc le réseau local et les routes connectées, l'emporte -> `allow_lan` y est **toujours** vrai ;
+  `--no-lan` n'a pas d'effet sous Linux). IPv6 : route `unreachable default` dans la table 5274 (et règles `-6`), car IPv6 n'est pas porté : sans elle il sortirait en clair.
+  Les sockets du démon sont marqués `SO_MARK 0x5274` et ne bouclent pas : UDP (`bind_udp`) et TCP du relais WSS (`mesh_dataplane::set_socket_protect(mesh_platform::protect_socket)`,
+  appelé avant `connect`, comme `VpnService.protect` sur Android). Dernières adresses résolues du relais gardées si le DNS échoue (il passe par la sortie).
+  Les clients HTTP d'enrôlement (ureq) ne sont pas marqués : ils n'ont lieu qu'avec le moteur arrêté, ou atteignent l'autorité PAR la sortie (aucune boucle : ils ne transportent pas le tunnel).
+  **DNS** : si la sortie annonce un résolveur et que `resolvectl` existe : `resolvectl dns mesh0 <ip>`, `domain mesh0 ~.`, `default-route mesh0 yes` ; retrait : `resolvectl revert mesh0`.
+  Sans systemd-resolved : avertissement, le résolveur courant est conservé (ses requêtes passent par le tunnel).
+  Limites : un nœud qui SERT des connexions publiques (relais WSS, portail) ne doit pas utiliser de sortie (ses réponses partiraient dans le tunnel) ; le DNS par lien n'est pas rétabli après crash du démon.
+- **Android** (`mesh-android`, Kotlin) : `nativeConfig` ajoute un bloc `exit` (`include` `0.0.0.0/0`, `exclude` = réseaux locaux RFC 1918/lien local/CGNAT/multicast privés de l'espace du mesh,
+  `complement` = routes équivalentes pour Android < 13, `dns`, `blockV6`). `VpnService` : `addRoute(0.0.0.0/0)` + `excludeRoute` (API 33+) ou routes complémentaires, `addRoute(::/0)` (IPv6 bloqué),
+  `addDnsServer` (DNS annoncé par la sortie, sinon `1.1.1.1` / `9.9.9.9` joints par le tunnel). `protect()` : socket UDP (Kotlin) ET sockets TCP du relais WSS
+  (`nativeSetProtector(service)` mémorise JavaVM + service ; le crochet `set_socket_protect` appelle `VpnService.protect(fd)` par JNI avant chaque `connect`). Changement de sortie ou d'options :
+  `nativeExitSet` (écrit `node.toml`) puis `ACTION_RESTART` (VPN reconstruit). Sans kill switch, le service surveille `exit_route_on` (toutes les 3 s, 2 relevés concordants) et reconstruit le
+  VPN sans/avec la route par défaut (repli direct / retour) ; il applique aussi le DNS annoncé. `EngineConfig.exit_route_assumed` aligne le moteur sur le VPN construit.
+  Les routes de sous-réseaux des pairs ne sont pas exclues du tunnel (déjà une limite d'Android : routes apprises seulement à l'établissement).
+- Windows / macOS : choisir une sortie n'est pas pris en charge (`mesh exit use` : « non pris en charge sur cet OS » ; un `exit_node` présent dans `node.toml` est ignoré avec avertissement).
+
+## Sécurité
+
+- Un nœud de sortie voit en CLAIR le trafic Internet de ses clients (comme un fournisseur de VPN) : d'où le rôle accordé par l'autorité (jamais implicite) PLUS l'opt-in local, et un
+  choix explicite côté client (rien n'est choisi par défaut ; les annonces d'un nœud sans rôle sont ignorées).
+- Aucune connexion entrante depuis Internet n'atteint le client (aucun port ouvert, infra-0004) : seules les réponses de ses flux sortants reviennent (NAT de la sortie, `ip saddr` = IP mesh du client).
+- Le trafic entre membres du mesh reste de bout en bout (WireGuard) : le CIDR du mesh et les sous-réseaux des pairs ne passent jamais par la sortie (plus long préfixe).
+- Le Hello reste signé, non chiffré : l'annonce (DNS, offre) est visible comme le reste des métadonnées.
+- Kill switch : sans lui, une sortie défaillante fait repasser le trafic EN DIRECT (comportement voulu, mais l'IP réelle réapparaît) ; l'activer pour garantir que rien ne sort hors du tunnel.
+- Tests : garde de rôle (`exit_annonce_ignoree_sans_role`, `garde_de_role`), table de routage (`exit_route_par_defaut_vers_la_sortie_choisie`, `sortie_par_defaut_et_routes_specifiques`),
+  exclusions du réseau local (`exclusions_du_reseau_local`, `complementaire_pour_android_ancien`), kill switch et repli (`kill_switch_et_repli`, `exit_kill_switch_et_repli_direct`),
+  persistance (`selection_de_sortie_persistee_et_roles`), compatibilité Hello 0.3.2 (`hello_exit_compatible_0_3_2`), règles nft et commandes `ip` / `resolvectl` (`mesh-platform`).
