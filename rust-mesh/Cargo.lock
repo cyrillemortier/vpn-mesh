@@ -1171,10 +1171,13 @@ dependencies = [
  "mesh-core",
  "mesh-dataplane",
  "mesh-node",
+ "mesh-web",
+ "qrcode",
  "serde_json",
  "tokio",
  "tracing",
  "tun-rs",
+ "ureq",
 ]
 
 [[package]]

@@ -26,6 +26,7 @@ Image publiée par la CI Gitea (`.gitea/workflows/`) sur Harbor :
 | `MESH_PUBLIC_URL`, `MESH_PRIVATE_URL` | URLs publique / privée du portail (ex. `https://mesh.mortier.live`, `https://mesh.priv.mortier.live`) : contenu des QR et liens, `/api/info` |
 | `MESH_ANDROID_CERT_SHA256` | empreinte(s) SHA-256 du certificat de signature de l'app Android (`/.well-known/assetlinks.json`) |
 | `MESH_PORTAL_ADMIN_GROUP` | groupe voyant/révoquant tous les liens (défaut `admins`) |
+| `MESH_RELAY_ADDR` | tout nœud : relais d'enrôlement (ex. `0.0.0.0:8081`), routes publiques relayées à l'autorité par le mesh (Contrats v7) |
 | `RUST_LOG` | niveau de journalisation |
 
 ## Portail d'enrôlement (Contrats v5)
@@ -35,6 +36,22 @@ Sur l'autorité : `MESH_PORTAL_ADDR=0.0.0.0:8081`. Le portail fait confiance aux
 `/.well-known/`, directement vers le portail, avec suppression des en-têtes `X-Forwarded-Email/User/Groups` ; le reste (`/`, `/api/qr`, `/api/codes`) seulement en privé
 derrière oauth2-proxy. La page de statut (port 8080 sur l'IP mesh) n'est pas publiée : elle n'est joignable que depuis le mesh.
 Client : `mesh join https://mesh.mortier.live/j/<code>#ak=<empreinte>` (ou `MESH_INVITE` avec ce lien).
+
+## Relais d'enrôlement : une seule URL publique, plusieurs pods (Contrats v7)
+
+`MESH_RELAY_ADDR=0.0.0.0:8081` sur **n'importe quel nœud** (les 2 membres k3s, en plus de l'autorité qui garde `MESH_PORTAL_ADDR=0.0.0.0:8081`) démarre un relais
+qui n'expose que `/j/<code>`, `/api/info`, `/api/enroll` et `/.well-known/assetlinks.json` et les transmet à l'autorité par le mesh
+(`http://<IP mesh de l'autorité>:8080`, découverte via le statut ; 503 tant que le mesh n'est pas établi). Il ne lit ni n'ajoute aucune identité
+(seuls `Content-Type`, `Accept` et `X-Forwarded-For` sont transmis), garde la limite de débit (10 enrôlements / min / IP) et répond 404 à tout le reste
+(jamais `/api/mesh/*`, `/api/codes`, `/`).
+
+Pour que `mesh.mortier.live` reste disponible si un pod tombe : un **Service unique** dont le sélecteur couvre l'autorité et les 2 membres
+(même label sur les 3 pods), port 8081 -> 8081, derrière l'IngressRoute / le Cloudflare Tunnel public. Quel que soit le pod atteint, la demande arrive à l'autorité par le tunnel mesh.
+Seule l'autorité porte `MESH_PUBLIC_URL`/`MESH_PRIVATE_URL` (c'est elle qui répond à `/api/info`). Sur les membres, le port 8081 ne doit être joignable que par Traefik / le tunnel
+(NetworkPolicy), comme celui du portail. Le portail privé (`/`, `/api/qr`, `/api/codes`) reste réservé à l'autorité derrière oauth2-proxy.
+
+L'API d'invitation par le mesh (`POST /api/mesh/codes`) est servie par l'autorité sur son IP mesh, port `MESH_WEB_PORT` (8080), aux seuls membres dont le certificat porte le droit d'inviter ;
+elle n'est pas publiée. Droit d'inviter : `mesh invite --role invite` (nœud admis par invitation en ligne) ou case « peut inviter » du portail (administrateurs).
 
 ## Prérequis
 

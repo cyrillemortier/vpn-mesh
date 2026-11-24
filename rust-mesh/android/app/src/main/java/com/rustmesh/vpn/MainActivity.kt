@@ -37,6 +37,7 @@ class MainActivity : Activity() {
     private lateinit var toggle: Button
     private lateinit var joinButton: Button
     private lateinit var scanButton: Button
+    private lateinit var inviteButton: Button
     private var dialog: AlertDialog? = null
     private lateinit var peersBox: LinearLayout
     private lateinit var card: LinearLayout
@@ -111,6 +112,13 @@ class MainActivity : Activity() {
             setOnClickListener { scanQr() }
         }
         root.addView(scanButton, LinearLayout.LayoutParams(-1, -2))
+        // Visible si le VPN est actif et que le certificat local porte le droit d'inviter.
+        inviteButton = Button(this).apply {
+            text = "Inviter un appareil"
+            visibility = View.GONE
+            setOnClickListener { startActivity(Intent(this@MainActivity, InviteActivity::class.java)) }
+        }
+        root.addView(inviteButton, LinearLayout.LayoutParams(-1, -2))
 
         // Débit global
         rateSection = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -414,6 +422,7 @@ class MainActivity : Activity() {
         toggle.text = if (running) "Déconnecter" else "Connecter"
         joinButton.visibility = if (running) View.GONE else View.VISIBLE
         scanButton.visibility = if (running) View.GONE else View.VISIBLE
+        inviteButton.visibility = if (running && st.optBoolean("can_invite")) View.VISIBLE else View.GONE
 
         val snap = TrafficMonitor.snapshot(this)
         rateSection.visibility = if (running) View.VISIBLE else View.GONE

@@ -3,6 +3,8 @@
 //! - portail d'enrôlement de l'autorité (`portal`), derrière oauth2-proxy ;
 //! - API d'invitation par le mesh (`mesh_api`, Contrats v7) et relais d'enrôlement (`relay`).
 
+#![allow(clippy::result_large_err)] // Err = Response axum (taille imposée par la bibliothèque)
+
 pub mod codes;
 pub mod identity;
 pub mod mesh_api;

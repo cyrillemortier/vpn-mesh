@@ -43,6 +43,11 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".InviteActivity"
+            android:exported="false"
+            android:launchMode="singleTop" />
+
         <service
             android:name=".MeshVpnService"
             android:exported="false"

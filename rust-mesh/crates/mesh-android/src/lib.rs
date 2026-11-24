@@ -143,6 +143,146 @@ fn op_create_socket(dir: &Path) -> i32 {
     }
 }
 
+/// Identité locale (certificat) : fonctionne VPN arrêté. `canInvite` = droit d'inviter (Contrats v7).
+fn op_identity(dir: &Path) -> String {
+    match mesh_node::load(dir) {
+        Ok(n) => serde_json::json!({
+            "ok": true,
+            "meshIp": n.cert_body.mesh_ip.to_string(),
+            "roles": n.cert_body.roles,
+            "canInvite": n.cert_body.can_invite(),
+            "isAuthority": n.mesh.authority_key == n.identity.public(),
+            "revoked": n.revoked.is_some(),
+        }),
+        Err(e) => serde_json::json!({ "ok": false, "error": format!("{e:#}") }),
+    }
+    .to_string()
+}
+
+const MESH_API_PORT: u16 = 8080;
+
+fn api_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(15)))
+        .build()
+        .into()
+}
+
+/// Appelle l'API d'invitation de l'autorité par le mesh (le socket sortant de l'app passe par le VPN :
+/// l'IP de l'autorité est dans le CIDR du mesh). `method` : POST (création) ou DELETE (révocation).
+fn op_invite_call(authority_ip: &str, method: &str, path: &str, body: Option<String>) -> String {
+    let err = |m: String| serde_json::json!({ "ok": false, "error": m }).to_string();
+    if authority_ip.parse::<std::net::Ipv4Addr>().is_err() {
+        return err("autorité inconnue (VPN non connecté ?)".into());
+    }
+    let url = format!("http://{authority_ip}:{MESH_API_PORT}{path}");
+    let agent = api_agent();
+    let res = match (method, body) {
+        ("POST", Some(b)) => agent.post(&url).header("X-Requested-With", "mesh-portal").content_type("application/json").send(b),
+        ("DELETE", _) => agent.delete(&url).header("X-Requested-With", "mesh-portal").call(),
+        _ => return err("méthode invalide".into()),
+    };
+    let mut resp = match res {
+        Ok(r) => r,
+        Err(e) => return err(format!("autorité injoignable : {e}")),
+    };
+    let status = resp.status().as_u16();
+    let text = resp.body_mut().read_to_string().unwrap_or_default();
+    if status != 200 {
+        let msg = match status {
+            403 => "l'autorité refuse : ce nœud n'a pas le droit d'inviter".to_string(),
+            404 => "l'autorité ne propose pas encore l'invitation par le mesh (version trop ancienne)".to_string(),
+            429 => "trop de codes actifs : révoquez-en avant d'en créer".to_string(),
+            s => format!("l'autorité a répondu HTTP {s}"),
+        };
+        return err(msg);
+    }
+    let mut v: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::json!({}));
+    v["ok"] = serde_json::json!(true);
+    v.to_string()
+}
+
+fn op_invite_create(authority_ip: &str, ttl_secs: u64, uses: u32, note: &str) -> String {
+    let body = serde_json::json!({ "ttl_secs": ttl_secs, "max_uses": uses, "note": note }).to_string();
+    op_invite_call(authority_ip, "POST", "/api/mesh/codes", Some(body))
+}
+
+fn op_invite_revoke(authority_ip: &str, id: &str) -> String {
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return serde_json::json!({ "ok": false, "error": "identifiant invalide" }).to_string();
+    }
+    op_invite_call(authority_ip, "DELETE", &format!("/api/mesh/codes/{id}"), None)
+}
+
+/// Matrice du QR : première ligne = largeur, puis une ligne de `0`/`1` par rangée (sans marge).
+fn op_qr(text: &str) -> String {
+    match qrcode::QrCode::new(text.as_bytes()) {
+        Ok(c) => {
+            let w = c.width();
+            let mut out = format!("{w}");
+            for row in c.to_colors().chunks(w) {
+                out.push('\n');
+                out.extend(row.iter().map(|c| if *c == qrcode::Color::Dark { '1' } else { '0' }));
+            }
+            out
+        }
+        Err(e) => format!("ERROR: {e}"),
+    }
+}
+
+/// Relais d'enrôlement en cours (arrêté à la fermeture du QR ou à l'expiration).
+struct RelayHandle {
+    stop: watch::Sender<bool>,
+    thread: JoinHandle<()>,
+}
+
+static RELAY: Mutex<Option<RelayHandle>> = Mutex::new(None);
+
+fn relay_stop() {
+    let h = RELAY.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(h) = h {
+        let _ = h.stop.send(true);
+        let _ = h.thread.join();
+    }
+}
+
+/// Démarre le relais sur `bind_ip` (adresse Wi-Fi du téléphone) : port `port` si libre, sinon éphémère.
+/// Il relaie `/j/…`, `/api/info`, `/api/enroll`, `assetlinks` à l'autorité par le tunnel mesh.
+fn op_relay_start(bind_ip: &str, port: u16, authority_ip: &str) -> String {
+    let err = |m: String| serde_json::json!({ "ok": false, "error": m }).to_string();
+    let Ok(bind) = bind_ip.parse::<std::net::Ipv4Addr>() else { return err("adresse Wi-Fi invalide".into()) };
+    let Ok(auth) = authority_ip.parse::<std::net::Ipv4Addr>() else { return err("autorité inconnue (VPN non connecté ?)".into()) };
+    relay_stop();
+    let listener = match std::net::TcpListener::bind((bind, port)).or_else(|_| std::net::TcpListener::bind((bind, 0))) {
+        Ok(l) => l,
+        Err(e) => return err(format!("relais impossible : {e}")),
+    };
+    let _ = listener.set_nonblocking(true);
+    let addr = match listener.local_addr() {
+        Ok(a) => a,
+        Err(e) => return err(format!("{e}")),
+    };
+    let (stop, rx) = watch::channel(false);
+    let thread = std::thread::Builder::new().name("mesh-relay".into()).spawn(move || {
+        let Ok(rt) = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() else { return };
+        rt.block_on(async move {
+            let Ok(l) = tokio::net::TcpListener::from_std(listener) else { return };
+            let cfg = mesh_web::RelayConfig { authority: std::sync::Arc::new(move || Some(std::net::SocketAddr::from((auth, MESH_API_PORT)))) };
+            if let Err(e) = mesh_web::serve_relay(l, cfg, rx).await {
+                tracing::warn!("relais : {e}");
+            }
+        });
+    });
+    match thread {
+        Ok(thread) => {
+            *RELAY.lock().unwrap_or_else(|e| e.into_inner()) = Some(RelayHandle { stop, thread });
+            serde_json::json!({ "ok": true, "addr": addr.to_string(), "port": addr.port() }).to_string()
+        }
+        Err(e) => err(format!("{e}")),
+    }
+}
+
 /// Instance en cours d'exécution.
 struct Running {
     shutdown: watch::Sender<bool>,
@@ -383,6 +523,92 @@ mod jni_glue {
     }
 
     #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_rustmesh_vpn_MeshBridge_nativeIdentity<'l>(
+        mut env: EnvUnowned<'l>,
+        _c: JClass<'l>,
+        state_dir: JString<'l>,
+    ) -> JString<'l> {
+        env.with_env(|env| -> JResult<_> {
+            let dir = dir_of(env, &state_dir)?;
+            JString::from_str(env, op_identity(&dir))
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_rustmesh_vpn_MeshBridge_nativeInviteCreate<'l>(
+        mut env: EnvUnowned<'l>,
+        _c: JClass<'l>,
+        authority_ip: JString<'l>,
+        ttl_secs: i64,
+        uses: i32,
+        note: JString<'l>,
+    ) -> JString<'l> {
+        env.with_env(|env| -> JResult<_> {
+            let ip = arg(env, &authority_ip)?;
+            let note = arg(env, &note)?;
+            JString::from_str(env, op_invite_create(&ip, ttl_secs.max(0) as u64, uses.max(1) as u32, &note))
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_rustmesh_vpn_MeshBridge_nativeInviteRevoke<'l>(
+        mut env: EnvUnowned<'l>,
+        _c: JClass<'l>,
+        authority_ip: JString<'l>,
+        id: JString<'l>,
+    ) -> JString<'l> {
+        env.with_env(|env| -> JResult<_> {
+            let ip = arg(env, &authority_ip)?;
+            let id = arg(env, &id)?;
+            JString::from_str(env, op_invite_revoke(&ip, &id))
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_rustmesh_vpn_MeshBridge_nativeQr<'l>(
+        mut env: EnvUnowned<'l>,
+        _c: JClass<'l>,
+        text: JString<'l>,
+    ) -> JString<'l> {
+        env.with_env(|env| -> JResult<_> {
+            let t = arg(env, &text)?;
+            JString::from_str(env, op_qr(&t))
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_rustmesh_vpn_MeshBridge_nativeRelayStart<'l>(
+        mut env: EnvUnowned<'l>,
+        _c: JClass<'l>,
+        bind_ip: JString<'l>,
+        port: i32,
+        authority_ip: JString<'l>,
+    ) -> JString<'l> {
+        env.with_env(|env| -> JResult<_> {
+            let b = arg(env, &bind_ip)?;
+            let a = arg(env, &authority_ip)?;
+            JString::from_str(env, op_relay_start(&b, port.clamp(0, 65535) as u16, &a))
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_rustmesh_vpn_MeshBridge_nativeRelayStop<'l>(
+        mut env: EnvUnowned<'l>,
+        _c: JClass<'l>,
+    ) {
+        env.with_env(|_env| -> JResult<_> {
+            relay_stop();
+            Ok(())
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+    }
+
+    #[unsafe(no_mangle)]
     pub extern "system" fn Java_com_rustmesh_vpn_MeshBridge_nativeConfig<'l>(
         mut env: EnvUnowned<'l>,
         _c: JClass<'l>,
@@ -467,6 +693,36 @@ mod tests {
         assert_eq!(v["mtu"], 1280);
         assert_eq!(v["routes"][0], "10.73.0.0/16");
         assert_eq!(v["listenPort"], 51820);
+    }
+
+    #[test]
+    fn qr_matrice() {
+        let m = op_qr("https://mesh.example.org/j/ABC#ak=00");
+        let mut lines = m.lines();
+        let w: usize = lines.next().unwrap().parse().unwrap();
+        let rows: Vec<&str> = lines.collect();
+        assert!(w >= 21 && rows.len() == w && rows.iter().all(|r| r.len() == w && r.bytes().all(|b| b == b'0' || b == b'1')));
+        assert!(op_qr(&"x".repeat(10_000)).starts_with("ERROR"));
+    }
+
+    #[test]
+    fn invitation_sans_autorite_connue() {
+        let v: serde_json::Value = serde_json::from_str(&op_invite_create("", 900, 1, "")).unwrap();
+        assert_eq!(v["ok"], false);
+        let v: serde_json::Value = serde_json::from_str(&op_invite_revoke("10.73.0.1", "../x")).unwrap();
+        assert_eq!(v["ok"], false);
+    }
+
+    #[test]
+    fn relais_demarre_et_s_arrete() {
+        let v: serde_json::Value = serde_json::from_str(&op_relay_start("127.0.0.1", 0, "127.0.0.1")).unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+        let addr = v["addr"].as_str().unwrap().to_string();
+        assert!(std::net::TcpStream::connect(&addr).is_ok());
+        relay_stop();
+        assert!(std::net::TcpStream::connect(&addr).is_err(), "le relais est arrêté");
+        let v: serde_json::Value = serde_json::from_str(&op_relay_start("pas-une-ip", 0, "127.0.0.1")).unwrap();
+        assert_eq!(v["ok"], false);
     }
 
     fn body(

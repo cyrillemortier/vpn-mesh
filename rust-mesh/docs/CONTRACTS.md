@@ -614,3 +614,60 @@ arêtes dédupliquées avec `a < b` (node_id hexadécimaux) ; les liens locaux l
 - Android : idem sur `MeshMapView` (liens annoncés en trait fin, débit pour les liens locaux) ; enrôlement par lien/QR (`nativeJoinUrl`,
   App Links `https://mesh.mortier.live/j/` et `https://mesh.priv.mortier.live/j/`, scanner Google Play Services) : voir `android/README.md`.
 - Test : `unshare -rn bash scripts/e2e-topology.sh` (3 nœuds, la topologie de C contient l'arête A–B annoncée).
+
+---
+
+# Contrats v7 — inviter depuis n'importe quel membre autorisé, QR multi-entrées, relais d'enrôlement
+
+## Droit d'inviter (`mesh-core`)
+Rôle `invite` dans `MemberCert.roles` (déjà un `Vec<String>` : aucun changement de format, anciens certificats lus tels quels).
+`mesh_core::roles_allow_invite(&roles)` / `MemberCert::can_invite()` : vrai pour `invite`, `admin` ou `authority` (les deux derniers l'impliquent).
+Attribution par l'autorité uniquement : `mesh invite --role invite` (alias `--roles`, invitation en ligne), `AdmitOptions.roles`, ou la case « peut inviter » du portail
+(`POST /api/codes {…, can_invite:true}`, **administrateurs seulement**, sinon 403) ; l'API mesh l'accepte aussi des seuls `admin`/`authority`. `CodeEntry.grant_invite` (`#[serde(default)]`)
+-> `Redeemed.grant_invite` -> `mesh_node::admit_portal(dir, req, owner, invite: bool)` (rôles `["member","invite"]`).
+`Status.authority_ip: Option<Ipv4Addr>` (IP mesh de l'autorité, la nôtre si nous le sommes) et `Status.can_invite: bool` (`#[serde(default)]`) ; exposés par `nativeStatus`.
+`mesh_node::NodeRecord.roles`, `invite_caller(dir, ip) -> Result<InviteCaller{name,node_id,owner,roles}, CallerError{NotMember|Revoked|Expired|NoInviteRight|Internal}>` (autorité : IPAM + liste de révocation + expiration).
+
+## API d'invitation par le mesh (autorité)
+Servie par le serveur de statut (`<IP mesh>:MESH_WEB_PORT`, clients du CIDR du mesh seulement, 403 sinon) ; démarrée avec le moteur si le nœud est l'autorité.
+| Route | Rôle |
+|---|---|
+| `POST /api/mesh/codes` | `{ttl_secs 60..604800, max_uses 1..10, note ≤ 80, can_invite?}` -> `{id, url, ak, mesh_name, expires_at, uses_left, max_uses, can_invite, note, …}` |
+| `GET /api/mesh/codes` | mes codes actifs (tous pour `admin`/`authority`) : `{mesh_name, user, is_admin, codes[]}` |
+| `DELETE /api/mesh/codes/{id}` | révocation (propriétaire, ou admin) ; 404 sinon |
+| `GET /api/info`, `POST /api/enroll`, `GET /j/{code}`, `GET /.well-known/assetlinks.json` | routes publiques du portail (sans identité), servies aussi ici |
+- **Identité = IP source mesh** (WireGuard garantit qu'elle correspond au pair) -> enregistrement IPAM -> certificat. 403 si non membre, révoqué, expiré ou sans droit d'inviter.
+- **Anti-CSRF** : `X-Requested-With: mesh-portal` obligatoire sur POST/DELETE (403 sinon), comme le portail.
+- **Propriétaire du code** = `owner` du certificat de l'appelant, sinon le nom du nœud ; le nœud admis hérite de ce propriétaire (`MemberCert.owner`). Les codes du portail (e-mail) et du mesh
+  (nom d'utilisateur) se retrouvent par `owner` **ou** `owner_name`. Les codes partagent `authority/portal-codes.json` avec le portail (un seul `PortalState` dans le démon).
+- Lien du code : `{MESH_PUBLIC_URL}/j/{code}#ak=…` ; sans `MESH_PUBLIC_URL`, `http://<IP mesh>:8080/j/…` (joignable seulement depuis le mesh : utiliser `lan`).
+
+## Relais d'enrôlement (`mesh-web::relay`)
+`MESH_RELAY_ADDR` (ex. `0.0.0.0:8081`) sur n'importe quel nœud, ou démarré à la demande (Android : `nativeRelayStart(bindIp, port, authorityIp)`, port 8099 sinon éphémère).
+Liste blanche **stricte** : `GET /j/{code}` (alphanumérique ≤ 64), `GET /api/info`, `POST /api/enroll`, `GET /.well-known/assetlinks.json` ; tout le reste -> 404 (jamais `/api/mesh/*`, `/api/codes`, `/`).
+Relayé vers `http://<authority_ip>:8080` (par le tunnel). **Aucune identité** : seuls `Content-Type`, `Accept` et `X-Forwarded-For` (IP cliente : `CF-Connecting-IP`, sinon 1er `X-Forwarded-For`, sinon pair TCP) sont transmis ;
+`X-Forwarded-Email/User/Groups`, `X-Auth-Request-*`, `Authorization`, cookies, `X-Requested-With` sont retirés. Limite de débit conservée côté relais (10 enrôlements / min / IP, 60 autres routes). Le statut HTTP de l'autorité est conservé ;
+503 si l'IP de l'autorité est inconnue (mesh non établi), 502 si elle ne répond pas. Corps ≤ 64 Ko, réponse ≤ 256 Ko. L'autorité est découverte via `Status.authority_ip` (fichier de statut du moteur pour le démon ; statut fixe côté Android).
+
+## QR « multi-entrées »
+`https://<public>/j/<code>#ak=<empreinte>&lan=<ip:port>[&sp=<port UDP>]` : paramètres dans le **fragment** (jamais envoyé au serveur), l'URL publique reste valide seule ; `ak` reste obligatoire (le refus s'applique même avec `lan`).
+`mesh_node::parse_join_url` -> `JoinUrl { base, code, ak, lan: Option<SocketAddrV4>, lan_udp_port }` (`lan` invalide ou non `ip:port` IPv4 : ignoré ; `sp` : port UDP WireGuard du relais, défaut 51820).
+`join_with_url` essaie dans l'ordre : 1. `lan` (si présent, délai 2 s ; `/api/info` doit annoncer `ak`, sinon entrée ignorée), 2. `private_url` annoncée par `/api/info` du lien (2 s, même contrôle), 3. URL publique (`/api/info` avec un `ak` différent : abandon avant tout envoi).
+Une erreur de transport passe à l'entrée suivante ; toute réponse HTTP (refus compris) met fin aux essais. Le bundle est de toute façon vérifié (`check_bundle_authority`). Si l'enrôlement a eu lieu par `lan`, `<ip>:<sp>` est ajouté aux seeds
+(le relais est un membre : premier pair à contacter, ses hints font découvrir le reste).
+
+## CLI
+`mesh invite --qr [--ttl 15m] [--uses 1] [--lan ip:port] [--can-invite] [--note …]` : crée le code par l'API mesh (autorité atteinte par son IP mesh, y compris depuis l'autorité elle-même ; mesh démarré requis), affiche le QR en caractères Unicode (stderr) et le lien (stdout).
+Refus lisibles : « ce nœud n'a pas le droit d'inviter », autorité injoignable / trop ancienne (404). `mesh invite --role invite` (sans `--qr`) émet une invitation en ligne dont le nœud aura le droit d'inviter.
+
+## Android (JNI)
+`nativeIdentity(stateDir)` (`{canInvite,isAuthority,…}`), `nativeInviteCreate(authorityIp, ttl, uses, note)`, `nativeInviteRevoke(authorityIp, id)`, `nativeQr(text)` (matrice `0`/`1`), `nativeRelayStart(bindIp, port, authorityIp)` / `nativeRelayStop()`.
+Écran « Inviter un appareil » (`InviteActivity`, bouton visible si VPN actif et `can_invite`) : code 15 min / 1 usage, relais sur l'IP Wi-Fi, QR plein écran (rendu Canvas de la matrice Rust), compte à rebours, « Partager le lien » (`ACTION_SEND`) ; relais arrêté et code révoqué à la fermeture ou à l'expiration.
+L'app n'est pas exclue de son propre VPN : le socket sortant du relais vers l'IP de l'autorité (dans le CIDR du mesh) emprunte le tunnel.
+
+## Sécurité (v7)
+- Un membre avec le droit d'inviter peut enrôler des appareils sous son identité : à n'accorder qu'aux appareils de confiance (révocation par `mesh revoke`, codes révocables, 50 codes actifs max par propriétaire).
+- L'API mesh ne repose que sur l'IP source mesh : elle n'est jamais publiée ni relayée (liste blanche du relais, test dédié).
+- Un relais malveillant (membre) peut lire code et `JoinRequest` en transit sur le LAN (HTTP clair) et consommer le code (déni de service) ; il ne peut ni forger de certificat ni changer d'autorité (`ak`).
+- Limites : HTTP clair sur le LAN (le code est à usage unique et court) ; `lan` IPv4 seulement ; l'autorité découverte par le relais suppose le même `MESH_WEB_PORT` sur tous les nœuds.
+- Tests : unitaires `mesh-core`, `mesh-node` (ordre lan -> privé -> public avec `ak`, `invite_caller`), `mesh-web` (API mesh refusée à un non-membre / sans droit / révoqué, CSRF, relais), `mesh-android` ; e2e `unshare -rn bash scripts/e2e-relay.sh`.

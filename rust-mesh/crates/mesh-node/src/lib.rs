@@ -861,10 +861,10 @@ impl<'a> BasePlan<'a> {
                             bail!("l'autorité annoncée par le serveur ne correspond pas à l'empreinte du lien (#ak) : adhésion refusée");
                         }
                         let private = v["private_url"].as_str().map(|s| s.trim_end_matches('/').to_string()).filter(|s| !s.is_empty() && *s != self.link.base);
-                        if let Some(p) = private {
-                            if (self.fetch)(&p, PRIVATE_TIMEOUT).is_ok_and(|i| info_matches(&i, &self.link.ak)) {
-                                return Ok(Some((p, false)));
-                            }
+                        if let Some(p) = private
+                            && (self.fetch)(&p, PRIVATE_TIMEOUT).is_ok_and(|i| info_matches(&i, &self.link.ak))
+                        {
+                            return Ok(Some((p, false)));
                         }
                     }
                     Err(e) => tracing::info!("{} : /api/info injoignable : {e}", self.link.base),
