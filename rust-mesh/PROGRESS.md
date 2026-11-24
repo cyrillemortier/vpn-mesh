@@ -93,8 +93,25 @@ Point de départ : 0,62 Gbit/s, 1 cœur saturé (WireGuard kernel : 2,81 Gbit/s)
 5. Phase 3 : voters/Raft (openraft), révocation répliquée, rotation de la clé d'autorité.
 6. Phase 4 : NAT traversal avancé (punch coordonné, keepalive adaptatif, diagnostics).
 
-## 0.3.0 en cours (interrompu par la limite d'usage Claude, 2026-11-24)
+## 0.3.0 en cours (repris le 2026-11-24, arrêt volontaire pour économiser la fenêtre d'usage)
 
-Fait et commité : fail fast WireGuard (mac1/cookies avant DH) et enrôlement (taille, code en lecture seule, 403 générique), Contrats v8 (invariant).
-Reste : relais WSS `/relay` (mesh-web), chemin `relay` côté data plane (adresses virtuelles 240.0.x.y, `RelayFrame`), perçage coordonné,
-Lease k8s (`MESH_K8S_LEADER_LEASE`, RBAC dans docker/README.md), `scripts/e2e-relay-ws.sh`, clippy/tests/build-android finaux.
+**Fait et commité** : fail fast WireGuard (mac1/cookies avant DH) et enrôlement ; Contrats v8 (invariant) ;
+**point 1, moitié WSS** : `crates/mesh-web/src/relay_ws.rs` (`RelayHub`, `relay_ws_router`, `build_hello`), route `/relay` fusionnée au serveur
+`MESH_RELAY_ADDR` si `MESH_RELAY_WS=on` (`serve_relay_with_ws`, câblé dans `mesh-daemon`). Ordre des vérifications : limite IP -> taille (4096 o) -> décodage ->
+fraîcheur ±30 s -> certificat (signature autorité, mesh, expiration) -> CRL (relue depuis `revocations.toml`) -> signature du défi -> nonce (mémorisé APRÈS la signature, cache borné 8192).
+Premier message sous 2 s sinon fermeture ; échec = fermeture 1008, log `debug`. Trames `[node_id dest:16][charge <= 2048]` -> livrées `[node_id src:16][charge]` ; 2 sessions/nœud,
+file 64, débit 4 Mio/s, inactivité 120 s. Crochet `RelayHub::set_forward(Fn(dest, src, payload) -> bool)` prévu pour le relais par l'UDP du mesh (NON câblé).
+Tests : 4 unitaires `relay_ws` (chaque rejet, aucune session/nonce créé, 1000 rejets < 100 ms, quotas, trames opaques, WS de bout en bout, rejet < 100 ms, silence fermé à ~2 s).
+**Point 4 FAIT** : `crates/mesh-daemon/src/k8s_leader.rs` (Lease coordination.k8s.io/v1 par ureq+rustls, bail 15 s, renouvellement 5 s, label `rust-mesh.mortier.live/leader`),
+RBAC et variables dans `docker/README.md`. Tests unitaires avec faux client Kubernetes (prise, renouvellement, expiration, conflit 409, horodatage RFC 3339). Non testé contre un vrai cluster (interdit).
+
+**Reste (prochaine étape précise : point 2)** :
+1. Client WSS dans le moteur : tâche tokio dans `mesh-dataplane` (ou crate dédié) avec `tokio-tungstenite` + rustls, URL `MESH_RELAY_URL` / champ d'enrôlement `relay_url`
+   (`/api/info` + bundle), envoi de `build_hello(identity, cert, mesh_id, now)` (déplacer `ClientHello`/`build_hello` dans `mesh-proto` pour que le client n'importe pas `mesh-web`), attente de `OK`, reconnexion avec backoff.
+2. Chemin `relay` dans `State` : adresse virtuelle par pair `240.0.x.y:port` (dérivée de l'index du pair) utilisée comme endpoint boringtun ; `PacketIo::udp(dst)` dont `dst` est dans 240.0.0.0/16
+   -> trame WSS `[node_id pair][paquet]` ; trame entrante `[src][paquet]` -> `on_udp(virtuelle(src), paquet)`. Activation si aucun handshake direct en N s (ex. 8) ou aucun seed UDP joignable ; désactivation dès qu'un handshake direct aboutit (`on_roam`).
+   `path_kind` : `relay` pour 240.0.0.0/16 ; `Status`/`PeerDto`/topologie/UI Android (couleur dédiée dans `MeshMapView`) à étendre ; `docs/CONTRACTS.md` v8 à compléter.
+3. Relais par le mesh : annoncer dans le Hello les `node_id` accrochés (`RelayHub::attached_nodes`) ; message de contrôle `RelayFrame` porté par UDP entre pods ; câbler `set_forward`.
+4. Perçage coordonné : message `PunchRequest{observed_addr, local_endpoints}` échangé via le relais, puis envoi simultané de Hello/initiations des deux côtés ; bascule `direct` automatique, relais conservé en secours.
+5. `scripts/e2e-relay-ws.sh` (`unshare -rn`, nft/iptables dans le netns de C pour couper l'UDP vers A/B), non-régression des e2e (portal, topology, relay), `bash scripts/build-android.sh`.
+Bilan : `cargo clippy --workspace --all-targets -- -D warnings` propre ; `cargo test --workspace` : 98 tests OK (25 lignes `test result`).

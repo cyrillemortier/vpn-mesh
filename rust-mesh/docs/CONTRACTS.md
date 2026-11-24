@@ -689,7 +689,13 @@ abandonné, aucune session ni tampon conservé, aucune écriture. Les vérificat
   JoinRequest. Échec : 403 générique, aucune écriture du magasin de codes. Tests : `enrolement_fail_fast_sans_ecriture`,
   `corps_trop_gros_refuse_avant_lecture_et_sans_relayer`.
 
-## Reste à faire (non implémenté dans ce commit)
+## Relais WSS `/relay` (implémenté côté serveur)
 
-Relais WSS `/relay` (preuve certificat + défi signé, anti-rejeu, quotas), chemin « relais » du data plane, perçage coordonné,
-élection par Lease Kubernetes, `scripts/e2e-relay-ws.sh`. Voir PROGRESS.md.
+Voir `crates/mesh-web/src/relay_ws.rs` et PROGRESS.md (« 0.3.0 en cours »). Premier message CBOR `ClientHello{cert, ts, nonce[16], sig}`
+(signature Ed25519 de `mesh_id || ts || nonce` avec le contexte `rust-mesh/relay-auth/v1\0`, clé = `cert.identity_key`) ; réponse `OK` ; trames binaires
+`[node_id:16][charge]`. Variables : `MESH_RELAY_WS=on` (avec `MESH_RELAY_ADDR`), `MESH_K8S_LEADER_LEASE`.
+
+## Reste à faire
+
+Client WSS et chemin « relais » du data plane (adresses virtuelles 240.0.x.y), relais entre pods par le mesh, perçage coordonné,
+`scripts/e2e-relay-ws.sh`. Voir PROGRESS.md.
