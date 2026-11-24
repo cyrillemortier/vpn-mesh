@@ -20,7 +20,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use axum::Router;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
@@ -28,8 +28,7 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use mesh_core::{Key32, MemberCert, MeshId, NodeId, SignedCert};
-use mesh_crypto::DeviceIdentity;
+use mesh_core::{Key32, MeshId, NodeId};
 use tokio::sync::mpsc;
 use tracing::debug;
 
@@ -297,7 +296,9 @@ pub fn relay_ws_router(hub: Arc<RelayHub>) -> Router {
 mod tests {
     use super::*;
     use futures_util::{SinkExt, StreamExt};
-    use mesh_core::MemberCert;
+    use mesh_core::{MemberCert, SignedCert};
+    use mesh_crypto::DeviceIdentity;
+    use std::time::Duration;
     use tokio_tungstenite::tungstenite::Message as Wm;
 
     struct Fx {
