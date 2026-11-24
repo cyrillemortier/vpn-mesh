@@ -747,3 +747,17 @@ pods k3s ; `mesh_node::DEFAULT_INTERNAL_CIDRS`). Liste vide = jamais à l'intér
 - API : `mesh_node::link_entries(relay, internal, observed)`, `mesh invite --qr --lan <ip:port du relais>` choisit `lan=` ou `pub=` selon `internal_network`;
   l'application Android fait de même (`InviteActivity`).
 - Limite : le port UDP annoncé dans `pub=` est `sp` (port d'écoute) et non le port traduit par le NAT ; un appareil sur CGNAT 4G n'est en pratique pas joignable de l'extérieur.
+
+## Amorçage par le relais : l'autorité connue dès l'enrôlement
+
+- `AdmissionBundle.authority_cert: Option<SignedCert>` (serde default, absent d'une autorité 0.3.0) : certificat de l'autorité (clé WG, IP mesh, node_id),
+  lu dans `cert.toml` de l'autorité à l'admission. Le membre le vérifie, l'écrit dans `authority_cert.toml` et le passe au moteur
+  (`EngineConfig.authority_cert`) : l'autorité est un **pair dès le démarrage** (`State::seed_authority`).
+- Nœud déjà enrôlé sans ce fichier : le premier Hello de l'autorité le fait apprendre et persister (`Persist::save_authority_cert`, jamais d'écrasement).
+- Un pair sans endpoint ni candidat direct (l'autorité du bundle, seeds injoignables) passe sur le relais d'emblée (`relay_fallback`) ; tant qu'il n'a jamais
+  fait de handshake, une initiation WG lui est envoyée par le relais toutes les 5 s (`on_hello_tick`). Son Hello part par le relais WSS : le pod qui porte
+  le client le transmet à l'autorité par une `RelayFrame` (un saut, Contrats v8) ; la réponse revient par le pod porteur (`carriers`).
+- Sans certificat d'autorité (ancien enrôlement) l'amorçage reste celui de v8 : Hello vers `0…0` (n'importe quel pod), puis hints.
+- Journal INFO : client (`premier paquet envoyé/reçu par le relais`, `première trame reçue du relais WSS`, `amorçage par le relais`, bascule), serveur
+  (`client authentifié`, `trame transmise à un autre nœud du mesh`). Un contrôle reçu par le relais et rejeté (ex. horloge décalée de plus de 2 min) est journalisé en WARN.
+- Compatibilité : le serveur (pods, autorité) n'a pas besoin d'être en 0.3.1 pour que le client relaie ; seul le bundle doit venir d'une autorité 0.3.1 pour porter `authority_cert`.

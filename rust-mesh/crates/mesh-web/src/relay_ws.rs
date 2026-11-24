@@ -30,7 +30,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use mesh_core::{Key32, MemberCert, MeshId, NodeId};
 use tokio::sync::mpsc;
-use tracing::debug;
+use tracing::{debug, info};
 
 use crate::portal::{client_ip, now};
 use crate::ratelimit::RateLimiter;
@@ -178,6 +178,11 @@ impl RelayHub {
         }
     }
 
+    /// Un client est-il accroché à CE relais sous cet identifiant ?
+    pub fn has_local(&self, dest: &NodeId) -> bool {
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).contains_key(dest)
+    }
+
     /// Livre une trame à un client accroché à CE relais seulement (jamais de crochet : évite les boucles avec le moteur).
     pub fn deliver_local(&self, dest: NodeId, src: NodeId, payload: &[u8]) -> bool {
         let local = {
@@ -254,6 +259,8 @@ async fn session(hub: Arc<RelayHub>, mut sock: WebSocket, ip: String) {
         hub.unregister(&me, sid);
         return;
     }
+    info!(node = %me.short(), name = %cert.name, %ip, "relais WSS : client authentifié");
+    let mut forward_logged = false;
     let mut bucket = Bucket::new(hub.cfg.bytes_per_sec);
     loop {
         tokio::select! {
@@ -269,13 +276,19 @@ async fn session(hub: Arc<RelayHub>, mut sock: WebSocket, ip: String) {
                     }
                     let mut d = [0u8; NODE_ID_LEN];
                     d.copy_from_slice(&b[..NODE_ID_LEN]);
-                    hub.deliver(NodeId(d), me, &b[NODE_ID_LEN..]);
+                    let dest = NodeId(d);
+                    if !forward_logged && !hub.has_local(&dest) {
+                        forward_logged = true;
+                        info!(node = %me.short(), dest = %dest.short(), "relais WSS : trame transmise à un autre nœud du mesh (hors de ce pod)");
+                    }
+                    hub.deliver(dest, me, &b[NODE_ID_LEN..]);
                 }
                 Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => {}
                 _ => break, // fermeture, erreur, texte inattendu ou inactivité
             },
         }
     }
+    info!(node = %me.short(), "relais WSS : client déconnecté");
     hub.unregister(&me, sid);
 }
 

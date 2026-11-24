@@ -20,6 +20,8 @@ const WG_FILE: &str = "wireguard.key";
 const NODE_FILE: &str = "node.toml";
 const MESH_FILE: &str = "mesh.toml";
 const CERT_FILE: &str = "cert.toml";
+/// Certificat de l'autorité (Contrats v9) : bundle d'admission, sinon appris d'un Hello.
+const AUTHORITY_CERT_FILE: &str = "authority_cert.toml";
 const IPAM_FILE: &str = "authority/ipam.toml";
 const REVOCATIONS_FILE: &str = "revocations.toml";
 const OIDC_FILE: &str = "authority/oidc.toml";
@@ -457,7 +459,9 @@ fn admit_body(authority_dir: &Path, body: &JoinRequestBody, o: &AdmitOptions) ->
     };
 
     write_toml(&authority_dir.join(IPAM_FILE), &ipam)?;
-    Ok(AdmissionBundle { version: 1, mesh, cert: signed, seeds })
+    // Contrats v9 : le certificat de l'autorité (clé WG, IP mesh) accompagne le bundle.
+    let authority_cert = read_toml::<SignedCert>(&authority_dir.join(CERT_FILE)).ok();
+    Ok(AdmissionBundle { version: 1, mesh, cert: signed, seeds, authority_cert })
 }
 
 // ---------------------------------------------------------------------------
@@ -515,6 +519,11 @@ fn apply_bundle(dir: &Path, bundle: &AdmissionBundle) -> Result<MemberCert> {
     write_toml(&dir.join(NODE_FILE), &cfg)?;
     write_toml(&mesh_path, &bundle.mesh)?;
     write_toml(&dir.join(CERT_FILE), &bundle.cert)?;
+    if let Some(ac) = &bundle.authority_cert
+        && mesh_crypto::verify_cert(&bundle.mesh.authority_key, &bundle.mesh.mesh_id, ac, mesh_core::now_secs()).is_ok()
+    {
+        let _ = write_toml(&dir.join(AUTHORITY_CERT_FILE), ac);
+    }
     Ok(cert)
 }
 
@@ -1254,6 +1263,11 @@ impl LoadedNode {
             commands: None,
             relay_url: std::env::var("MESH_RELAY_URL").ok().filter(|s| !s.trim().is_empty()).or_else(|| self.config.relay_url.clone()),
             announce_relay_url: self.announce_relay_url(),
+            authority_cert: if self.mesh.authority_key == self.identity.public() {
+                None
+            } else {
+                read_toml::<SignedCert>(&self.dir.join(AUTHORITY_CERT_FILE)).ok()
+            },
             internal_cidrs: self.internal_cidrs(),
             relay_out: None,
         }
@@ -1334,6 +1348,13 @@ impl mesh_dataplane::Persist for NodeStore {
     }
     fn save_cert(&self, cert: &SignedCert) -> std::result::Result<(), String> {
         write_toml(&self.dir.join(CERT_FILE), cert).map_err(|e| format!("{e:#}"))
+    }
+    fn save_authority_cert(&self, cert: &SignedCert) -> std::result::Result<(), String> {
+        let path = self.dir.join(AUTHORITY_CERT_FILE);
+        if path.exists() {
+            return Ok(());
+        }
+        write_toml(&path, cert).map_err(|e| format!("{e:#}"))
     }
     fn save_relay_url(&self, url: &str) -> std::result::Result<(), String> {
         set_relay_url_if_absent(&self.dir, url).map(|_| ()).map_err(|e| format!("{e:#}"))
@@ -1866,6 +1887,11 @@ mod tests {
         assert_eq!(nb.cert_body.mesh_ip, Ipv4Addr::new(10, 73, 0, 2));
         assert_eq!(na.cert_body.mesh_ip, Ipv4Addr::new(10, 73, 0, 1));
         assert_eq!(nb.config.seeds, vec!["1.2.3.4:51820".to_string()]);
+        // Contrats v9 : le certificat de l'autorité est stocké et transmis au moteur du membre, pas à celui de l'autorité.
+        let ac: SignedCert = read_toml(&b.join(AUTHORITY_CERT_FILE)).expect("authority_cert.toml écrit à l'enrôlement");
+        assert_eq!(mesh_crypto::verify_cert(&nb.mesh.authority_key, &nb.mesh.mesh_id, &ac, mesh_core::now_secs()).unwrap().mesh_ip, Ipv4Addr::new(10, 73, 0, 1));
+        assert!(nb.engine_config(None).authority_cert.is_some());
+        assert!(na.engine_config(None).authority_cert.is_none());
 
         // Ré-admission : même IP, nouveau serial.
         let (cert2, _) = admit(&a, &req, &AdmitOptions::default()).unwrap();

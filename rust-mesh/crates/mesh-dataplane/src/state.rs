@@ -118,6 +118,13 @@ pub struct State {
     /// Réseaux internes (Contrats v9) et état « à l'intérieur » : une adresse locale y tombe.
     internal_cidrs: Vec<Ipv4Net>,
     inside: bool,
+    /// Le certificat de l'autorité est connu et stocké (bundle ou Hello déjà persisté).
+    authority_known: bool,
+    /// Hello d'amorçage envoyés par le relais (journal INFO espacé).
+    boot_hellos: u32,
+    /// Premier paquet échangé par le relais, par pair (journal INFO unique).
+    relay_tx_logged: std::collections::HashSet<NodeId>,
+    relay_rx_logged: std::collections::HashSet<NodeId>,
 }
 
 /// Vrai si l'une des adresses locales appartient à un réseau interne (jamais pour une liste vide).
@@ -206,7 +213,8 @@ impl State {
         let self_revoked = crl.get(&cfg.node_id).map(|e| e.reason.clone());
         let wg_secret = cfg.wg.static_secret();
         let wg_public = PublicKey::from(&wg_secret);
-        Ok(Self {
+        let authority_cert = cfg.authority_cert;
+        let mut st = Self {
             mesh: cfg.mesh,
             node_id: cfg.node_id,
             identity: cfg.identity,
@@ -254,7 +262,41 @@ impl State {
             inside: is_inside(&local_eps, &cfg.internal_cidrs),
             internal_cidrs: cfg.internal_cidrs,
             local_eps,
-        })
+            authority_known: false,
+            boot_hellos: 0,
+            relay_tx_logged: std::collections::HashSet::new(),
+            relay_rx_logged: std::collections::HashSet::new(),
+        };
+        if let Some(sc) = authority_cert {
+            st.seed_authority(&sc);
+        }
+        Ok(st)
+    }
+
+    /// Contrats v9 : l'autorité est un pair dès le démarrage (certificat du bundle d'admission), sans attendre un Hello.
+    /// Sans endpoint ni candidat, elle passe sur le relais dès qu'il est disponible (`relay_fallback`).
+    fn seed_authority(&mut self, sc: &SignedCert) {
+        let Ok(cert) = mesh_crypto::verify_cert(&self.mesh.authority_key, &self.mesh.mesh_id, sc, mesh_core::now_secs()) else {
+            warn!("certificat de l'autorité (bundle) invalide : ignoré");
+            return;
+        };
+        if cert.node_id == self.node_id
+            || cert.identity_key != self.mesh.authority_key
+            || !self.mesh.address_space.contains(&cert.mesh_ip)
+            || self.crl.is_revoked(&cert.node_id)
+            || self.peers.contains_key(&cert.node_id)
+        {
+            return;
+        }
+        let index = self.alloc_index();
+        let tunn = self.new_tunn(&cert.wg_key.0, index);
+        info!(peer = %cert.node_id.short(), name = %cert.name, ip = %cert.mesh_ip, "autorité connue dès l'enrôlement");
+        self.by_index.insert(index, cert.node_id);
+        self.by_wg.insert(cert.wg_key.0, cert.node_id);
+        let id = cert.node_id;
+        self.peers.insert(id, Peer::new(cert, index, tunn));
+        self.authority_known = true;
+        self.refresh_routes();
     }
 
     /// Motif si ce nœud a appris qu'il est révoqué (le moteur doit alors s'arrêter).
@@ -370,14 +412,15 @@ impl State {
     /// Paquet écrit par ce nœud vers l'adresse virtuelle de `dest` : choisit le transport.
     pub fn route_out<I: PacketIo>(&mut self, dest: NodeId, data: &[u8], io: &mut I) {
         let me = self.node_id;
-        if io.relay_hub_deliver(dest, me, data) {
-            return;
-        }
-        if io.relay_wss(dest, data) {
-            return;
-        }
-        if let Some(c) = self.carrier_for(&dest) {
-            self.send_relay_frame(c, me, dest, data, io);
+        let sent = if io.relay_hub_deliver(dest, me, data) || io.relay_wss(dest, data) {
+            true
+        } else if let Some(c) = self.carrier_for(&dest) {
+            self.send_relay_frame(c, me, dest, data, io)
+        } else {
+            false
+        };
+        if sent && self.relay_tx_logged.insert(dest) {
+            info!(peer = %dest.short(), "premier paquet envoyé par le relais");
         }
     }
 
@@ -417,6 +460,12 @@ impl State {
         for p in self.peers.values() {
             let Some(rep) = p.shared.relay_ep() else { continue };
             if p.endpoint() == Some(rep) {
+                continue;
+            }
+            // Pair connu mais sans aucun endpoint ni candidat (autorité du bundle, UDP inutilisable) : relais d'emblée.
+            if p.endpoint().is_none() && p.candidates.is_empty() {
+                info!(peer = %p.node_id.short(), name = %p.cert.name, "aucun endpoint direct connu : passage par le relais");
+                p.shared.set_endpoint(Some(rep));
                 continue;
             }
             // Silence normal sur un lien au repos (keepalives toutes les ~25 s) : on ne bascule que si une
@@ -490,6 +539,11 @@ impl State {
     // ------------------------------------------------------------------ UDP
 
     pub fn on_udp<I: PacketIo>(&mut self, src: SocketAddr, data: &[u8], out: &mut [u8], io: &mut I) {
+        if let Some(id) = self.relay_addrs.get(&src).copied()
+            && self.relay_rx_logged.insert(id)
+        {
+            info!(peer = %id.short(), "premier paquet reçu par le relais");
+        }
         if mesh_proto::is_control(data) {
             self.on_control(src, data, out, io);
         } else {
@@ -672,7 +726,11 @@ impl State {
         let v = match mesh_proto::open(data, &self.mesh, mesh_core::now_millis()) {
             Ok(v) => v,
             Err(e) => {
-                debug!(%src, error = %e, "contrôle rejeté");
+                if self.relay_addrs.contains_key(&src) {
+                    warn!(%src, error = %e, "contrôle reçu par le relais rejeté (horloge de l'appareil décalée ?)");
+                } else {
+                    debug!(%src, error = %e, "contrôle rejeté");
+                }
                 return;
             }
         };
@@ -680,7 +738,7 @@ impl State {
             return;
         }
         if !self.replay.accept(v.sender, v.timestamp_ms) {
-            debug!(%src, "contrôle rejoué");
+            debug!(%src, sender = %v.sender.short(), "contrôle rejoué");
             return;
         }
         self.handle_hello(src, v, out, io);
@@ -787,6 +845,25 @@ impl State {
         }
         targets.extend(self.seed_addrs.iter().copied());
         targets.retain(|a| !self.local_eps.contains(a));
+        // Pair joint par le relais et jamais handshaké (ex. autorité du bundle) : initiation WG par le relais, toutes les 5 s.
+        if self.relay_up {
+            let mut buf = vec![0u8; 256];
+            for p in self.peers.values_mut() {
+                let on_relay = p.shared.relay_ep().is_some() && p.endpoint() == p.shared.relay_ep();
+                if on_relay
+                    && p.shared.last_handshake().is_none()
+                    && !p.is_connected(now)
+                    && p.last_upgrade.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(5))
+                {
+                    p.last_upgrade = Some(now);
+                    let init = p.shared.tunn().format_handshake_initiation(&mut buf, false);
+                    if let (TunnResult::WriteToNetwork(d), Some(ep)) = (init, p.endpoint()) {
+                        debug!(peer = %p.node_id.short(), "initiation WG par le relais");
+                        io.udp(ep, d);
+                    }
+                }
+            }
+        }
         targets.dedup();
         if targets.is_empty() {
             return;
@@ -911,6 +988,14 @@ impl State {
             return;
         }
         self.learn_relay_url(&cert.identity_key, hello.relay_url.as_deref());
+        if !self.authority_known && cert.identity_key == self.mesh.authority_key && cert.node_id != self.node_id {
+            self.authority_known = true;
+            if let Some(p) = &self.persist
+                && let Err(e) = p.save_authority_cert(&hello.cert)
+            {
+                warn!(error = %e, "certificat de l'autorité : écriture impossible");
+            }
+        }
         if !self.mesh.address_space.contains(&cert.mesh_ip) || cert.mesh_ip == self.own.mesh_ip {
             debug!(peer = %sender.short(), "mesh_ip invalide");
             return;
@@ -1204,7 +1289,11 @@ impl State {
             }
             if boot {
                 self.relay_boot = now;
-                io.relay_wss(RELAY_ANY, &pkt);
+                let sent = io.relay_wss(RELAY_ANY, &pkt);
+                self.boot_hellos += 1;
+                if self.boot_hellos == 1 || self.boot_hellos.is_multiple_of(15) {
+                    info!(n = self.boot_hellos, sent, "amorçage par le relais : Hello envoyé, aucun pair connecté");
+                }
             }
         }
     }
@@ -1458,6 +1547,7 @@ mod tests {
                 commands: None,
                 relay_url: None,
                 announce_relay_url: None,
+                authority_cert: None,
                 internal_cidrs: vec![],
                 relay_out: None,
             };
@@ -1637,6 +1727,275 @@ mod tests {
         assert!(!is_inside(&ep("100.72.1.2:51820"), &nets), "CGNAT 4G");
         assert!(!is_inside(&ep("192.168.1.20:51820"), &[]));
         assert!(!is_inside(&ep("[2001:db8::1]:51820"), &nets));
+    }
+
+    // ---- Banc « client sans UDP » : C (client WSS) <-> P (pod, relais WSS) <-> A (autorité, UDP avec P) ----
+
+    #[derive(Default)]
+    struct RIo {
+        udp: Vec<(SocketAddr, Vec<u8>)>,
+        wss_up: bool,
+        wss: Vec<(NodeId, Vec<u8>)>,
+        hub: std::collections::HashSet<NodeId>,
+        hub_out: Vec<(NodeId, NodeId, Vec<u8>)>,
+        inject: Vec<(NodeId, Vec<u8>)>,
+    }
+    impl PacketIo for RIo {
+        fn udp(&mut self, dst: SocketAddr, data: &[u8]) {
+            self.udp.push((dst, data.to_vec()));
+        }
+        fn tun(&mut self, _: &[u8]) {}
+        fn relay_inject(&mut self, src: NodeId, payload: &[u8]) {
+            self.inject.push((src, payload.to_vec()));
+        }
+        fn relay_hub_deliver(&mut self, dest: NodeId, src: NodeId, payload: &[u8]) -> bool {
+            if self.hub.contains(&dest) {
+                self.hub_out.push((dest, src, payload.to_vec()));
+                true
+            } else {
+                false
+            }
+        }
+        fn relay_wss(&mut self, dest: NodeId, payload: &[u8]) -> bool {
+            if self.wss_up {
+                self.wss.push((dest, payload.to_vec()));
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    struct RNode {
+        st: State,
+        io: RIo,
+        addr: SocketAddr,
+        id: NodeId,
+        shims: HashMap<NodeId, SocketAddr>,
+    }
+
+    impl RNode {
+        /// Comme le moteur : un socket virtuel par nœud distant, enregistré dans le `State`.
+        fn shim(&mut self, peer: NodeId) -> SocketAddr {
+            let n = self.shims.len() as u16 + 1;
+            let a = *self.shims.entry(peer).or_insert_with(|| SocketAddr::from(([127, 0, 0, 1], 40000 + n)));
+            self.st.register_relay_shim(peer, a);
+            a
+        }
+    }
+
+    fn mk_rnode(authority: &DeviceIdentity, mesh: &MeshParams, n: u8, authority_cert: Option<SignedCert>) -> (RNode, SignedCert) {
+        let id = if n == 1 { DeviceIdentity::from_seed(SEED) } else { DeviceIdentity::generate().unwrap() };
+        let wg = WgKeys::generate().unwrap();
+        let node_id = NodeId([n; 16]);
+        let cert = MemberCert {
+            version: 1,
+            mesh_id: mesh.mesh_id,
+            node_id,
+            name: format!("n{n}"),
+            identity_key: id.public(),
+            wg_key: wg.public(),
+            mesh_ip: Ipv4Addr::new(10, 73, 0, n),
+            routes: vec![],
+            roles: vec![],
+            serial: 1,
+            issued_at: 0,
+            expires_at: None,
+            owner: None,
+            owner_sub: None,
+        };
+        let signed = mesh_crypto::sign_cert(authority, &cert).unwrap();
+        let addr: SocketAddr = format!("192.0.2.{n}:1000").parse().unwrap();
+        let cfg = EngineConfig {
+            mesh: mesh.clone(),
+            node_id,
+            identity: Arc::new(id),
+            wg,
+            cert: signed.clone(),
+            seeds: vec![],
+            persistent_keepalive: 25,
+            status_file: None,
+            admission: None,
+            revocations: None,
+            persist: None,
+            commands: None,
+            relay_url: None,
+            announce_relay_url: None,
+            authority_cert,
+            internal_cidrs: vec![],
+            relay_out: None,
+        };
+        let st = State::new(cfg, Arc::new(NoRoutes), 1000, vec![addr]).unwrap();
+        (RNode { st, io: RIo::default(), addr, id: node_id, shims: HashMap::new() }, signed)
+    }
+
+    /// Un tour de simulation : acheminement des paquets entre C (WSS), P (relais + UDP vers A) et A.
+    fn world_round(c: &mut RNode, p: &mut RNode, a: &mut RNode) {
+        let mut out = vec![0u8; 65536];
+        // C : l'UDP vers une adresse virtuelle part par le relais WSS ; le reste (seeds injoignables) est perdu
+        for (dst, d) in std::mem::take(&mut c.io.udp) {
+            if let Some(id) = c.st.relay_addrs.get(&dst).copied() {
+                c.st.route_out(id, &d, &mut c.io);
+            }
+        }
+        // WSS C -> P : le relais de P remet à ses clients, sinon au moteur de P
+        for (dest, d) in std::mem::take(&mut c.io.wss) {
+            if p.io.hub.contains(&dest) {
+                p.io.hub_out.push((dest, c.id, d));
+            } else {
+                p.st.forward_from_client(c.id, dest, &d, &mut p.io);
+            }
+        }
+        // P : paquets injectés (reçus du client), UDP vers A, trames vers C
+        for (src, d) in std::mem::take(&mut p.io.inject) {
+            let sa = p.shim(src);
+            p.st.on_udp(sa, &d, &mut out, &mut p.io);
+        }
+        for (dst, d) in std::mem::take(&mut p.io.udp) {
+            if dst == a.addr {
+                a.st.on_udp(p.addr, &d, &mut out, &mut a.io);
+            } else if let Some(id) = p.st.relay_addrs.get(&dst).copied() {
+                p.st.route_out(id, &d, &mut p.io);
+            }
+        }
+        for (_dest, src, d) in std::mem::take(&mut p.io.hub_out) {
+            let sa = c.shim(src);
+            c.st.on_udp(sa, &d, &mut out, &mut c.io);
+        }
+        // A : paquets injectés (trames relayées), UDP vers P
+        for (src, d) in std::mem::take(&mut a.io.inject) {
+            let sa = a.shim(src);
+            a.st.on_udp(sa, &d, &mut out, &mut a.io);
+        }
+        for (dst, d) in std::mem::take(&mut a.io.udp) {
+            if dst == p.addr {
+                p.st.on_udp(a.addr, &d, &mut out, &mut p.io);
+            } else if let Some(id) = a.st.relay_addrs.get(&dst).copied() {
+                a.st.route_out(id, &d, &mut a.io);
+            }
+        }
+    }
+
+    /// Nœud fraîchement enrôlé, seeds injoignables (4G) : il ne connaît que le certificat de l'autorité (bundle) ;
+    /// connecté au relais WSS d'un pod MEMBRE, il doit faire son handshake avec l'AUTORITÉ par le relais (un saut par le mesh).
+    #[test]
+    fn noeud_frais_sans_udp_joint_l_autorite_par_le_relais_d_un_pod() {
+        let authority = DeviceIdentity::from_seed(SEED);
+        let mesh = MeshParams {
+            version: 1,
+            mesh_id: MeshId([1; 16]),
+            name: "t".into(),
+            epoch: 1,
+            address_space: "10.73.0.0/16".parse().unwrap(),
+            authority_key: authority.public(),
+            created_at: 0,
+        };
+        let (mut a, a_cert) = mk_rnode(&authority, &mesh, 1, None);
+        let (mut p, _) = mk_rnode(&authority, &mesh, 2, None);
+        let (mut c, _) = mk_rnode(&authority, &mesh, 3, Some(a_cert));
+        // A et P se connaissent déjà (UDP direct)
+        let hello = a.st.build_hello(false, None).unwrap();
+        let mut out = vec![0u8; 65536];
+        p.st.on_udp(a.addr, &hello, &mut out, &mut p.io);
+        for _ in 0..5 {
+            for (dst, d) in std::mem::take(&mut p.io.udp) {
+                if dst == a.addr {
+                    a.st.on_udp(p.addr, &d, &mut out, &mut a.io);
+                }
+            }
+            for (dst, d) in std::mem::take(&mut a.io.udp) {
+                if dst == p.addr {
+                    p.st.on_udp(a.addr, &d, &mut out, &mut p.io);
+                }
+            }
+        }
+        assert_eq!(a.st.peer_count(), 1);
+        // C : relais WSS établi vers P ; l'autorité est déjà un pair (bundle) mais sans endpoint
+        assert_eq!(c.st.peer_count(), 1, "l'autorité est un pair dès le démarrage");
+        c.st.set_relay_up(true);
+        c.io.wss_up = true;
+        p.st.set_relay_up(true);
+        p.io.hub.insert(c.id);
+        p.st.set_my_relay_clients(vec![c.id]);
+        a.st.set_relay_up(true);
+        let a_id = a.id;
+        let rep = c.shim(a_id);
+        for _ in 0..12 {
+            c.st.on_timer(&mut out, &mut c.io);
+            c.st.on_hello_tick(&mut c.io);
+            p.st.on_hello_tick(&mut p.io);
+            a.st.on_hello_tick(&mut a.io);
+            for _ in 0..6 {
+                world_round(&mut c, &mut p, &mut a);
+            }
+        }
+        let s = c.st.status();
+        let pa = s.peers.iter().find(|x| x.node_id == a_id.to_string()).expect("autorité dans le statut");
+        assert_eq!(pa.path, "relay", "chemin relais");
+        assert_eq!(pa.state, "connected", "handshake avec l'autorité par le relais : {pa:?}");
+        assert_eq!(c.st.peers[&a_id].endpoint(), Some(rep));
+        // l'autorité voit le nouveau nœud
+        assert!(a.st.peers.contains_key(&c.id), "l'autorité connaît C");
+    }
+
+    /// Sans certificat d'autorité (enrôlé par une autorité 0.3.0) : amorçage par RELAY_ANY puis hints.
+    #[test]
+    fn noeud_sans_certificat_d_autorite_decouvre_les_pairs_par_le_relais() {
+        let authority = DeviceIdentity::from_seed(SEED);
+        let mesh = MeshParams {
+            version: 1,
+            mesh_id: MeshId([1; 16]),
+            name: "t".into(),
+            epoch: 1,
+            address_space: "10.73.0.0/16".parse().unwrap(),
+            authority_key: authority.public(),
+            created_at: 0,
+        };
+        let (mut a, _a_cert) = mk_rnode(&authority, &mesh, 1, None);
+        let (mut p, _) = mk_rnode(&authority, &mesh, 2, None);
+        let (mut c, _) = mk_rnode(&authority, &mesh, 3, None);
+        // A et P se connaissent déjà (UDP direct)
+        let hello = a.st.build_hello(false, None).unwrap();
+        let mut out = vec![0u8; 65536];
+        p.st.on_udp(a.addr, &hello, &mut out, &mut p.io);
+        for _ in 0..5 {
+            for (dst, d) in std::mem::take(&mut p.io.udp) {
+                if dst == a.addr {
+                    a.st.on_udp(p.addr, &d, &mut out, &mut a.io);
+                }
+            }
+            for (dst, d) in std::mem::take(&mut a.io.udp) {
+                if dst == p.addr {
+                    p.st.on_udp(a.addr, &d, &mut out, &mut p.io);
+                }
+            }
+        }
+        assert_eq!(a.st.peer_count(), 1);
+        // C : relais WSS établi vers P ; l'autorité est déjà un pair (bundle) mais sans endpoint
+        assert_eq!(c.st.peer_count(), 0);
+        c.st.set_relay_up(true);
+        c.io.wss_up = true;
+        p.st.set_relay_up(true);
+        p.io.hub.insert(c.id);
+        p.st.set_my_relay_clients(vec![c.id]);
+        a.st.set_relay_up(true);
+        let a_id = a.id;
+        
+        for _ in 0..12 {
+            c.st.on_timer(&mut out, &mut c.io);
+            c.st.on_hello_tick(&mut c.io);
+            p.st.on_hello_tick(&mut p.io);
+            a.st.on_hello_tick(&mut a.io);
+            for _ in 0..6 {
+                world_round(&mut c, &mut p, &mut a);
+            }
+        }
+        let s = c.st.status();
+        let pa = s.peers.iter().find(|x| x.node_id == a_id.to_string()).expect("autorité dans le statut");
+        assert_eq!(pa.path, "relay", "chemin relais");
+        assert_eq!(pa.state, "connected", "handshake avec l'autorité par le relais : {pa:?}");
+        // l'autorité voit le nouveau nœud
+        assert!(a.st.peers.contains_key(&c.id), "l'autorité connaît C");
     }
 
     fn relay_pret(n: &mut Node, peer: NodeId) -> SocketAddr {
@@ -1849,7 +2208,7 @@ mod tests {
             mesh: mesh.clone(), node_id: nid, identity: Arc::new(id), wg,
             cert: mesh_crypto::sign_cert(&auth, &cert).unwrap(), seeds: vec![], persistent_keepalive: 0,
             status_file: None, admission: None, revocations: Some(crl(&auth, &mesh, 1, &[nid])),
-            persist: None, commands: None, relay_url: None, announce_relay_url: None, internal_cidrs: vec![], relay_out: None,
+            persist: None, commands: None, relay_url: None, announce_relay_url: None, authority_cert: None, internal_cidrs: vec![], relay_out: None,
         };
         let st = State::new(cfg, Arc::new(NoRoutes), 1, vec![]).unwrap();
         assert_eq!(st.self_revoked(), Some("test"));

@@ -404,6 +404,10 @@ pub struct AdmissionBundle {
     pub cert: SignedCert,
     /// Points de contact initiaux "hôte:port" (LAN, DNS, IP publique…).
     pub seeds: Vec<String>,
+    /// Certificat de l'autorité elle-même (Contrats v9) : identité, clé WireGuard et IP mesh connues dès l'enrôlement,
+    /// pour joindre l'autorité par le relais sans avoir reçu de Hello. Absent chez une autorité 0.3.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority_cert: Option<SignedCert>,
 }
 
 // ---------------------------------------------------------------------------

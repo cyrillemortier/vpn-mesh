@@ -158,6 +158,7 @@ impl Engine {
         let fast = false;
         drop(ev_tx);
 
+        let mut wss_rx_logged = false;
         let mut tun_buf = vec![0u8; 65536];
         let mut udp_buf = vec![0u8; 65536];
         let mut out_buf = vec![0u8; 65536];
@@ -244,6 +245,10 @@ impl Engine {
                         state.route_out(dest, &data, &mut io);
                     },
                     Some((src, data)) = wss_in_rx.recv() => {
+                        if !wss_rx_logged {
+                            wss_rx_logged = true;
+                            info!(src = %src.short(), len = data.len(), "première trame reçue du relais WSS");
+                        }
                         shims.inject(src, &data);
                         for (id, addr) in shims.take_created() { state.register_relay_shim(id, addr); }
                     },

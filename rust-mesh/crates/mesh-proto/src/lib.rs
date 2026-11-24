@@ -554,6 +554,34 @@ mod tests {
         })
     }
 
+    /// Compatibilité 0.3.0 : un Hello portant `relay_url` se décode dans l'ancienne forme (champ inconnu ignoré),
+    /// et un ancien Hello (sans le champ) se décode dans la nouvelle.
+    #[test]
+    fn hello_relay_url_compatible_0_3_0() {
+        #[derive(Serialize, Deserialize)]
+        struct HelloV030 {
+            cert: SignedCert,
+            reply: bool,
+            observed_addr: Option<SocketAddr>,
+            local_endpoints: Vec<SocketAddr>,
+            hints: Vec<PeerHint>,
+            #[serde(default)]
+            crl_version: u64,
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            links: Vec<LinkInfo>,
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            relay_clients: Vec<NodeId>,
+        }
+        let (_a, _mesh, _node, cert, _id) = setup();
+        let Message::Hello(mut h) = hello(cert) else { unreachable!() };
+        h.relay_url = Some("wss://mesh.example.org/relay".into());
+        let bytes = to_cbor(&h).unwrap();
+        let old: HelloV030 = from_cbor(&bytes).expect("0.3.0 ignore relay_url");
+        assert_eq!(old.local_endpoints, h.local_endpoints);
+        let back: Hello = from_cbor(&to_cbor(&old).unwrap()).unwrap();
+        assert_eq!(back.relay_url, None);
+    }
+
     #[test]
     fn roundtrip_and_not_wireguard() {
         let (_a, mesh, node, cert, id) = setup();

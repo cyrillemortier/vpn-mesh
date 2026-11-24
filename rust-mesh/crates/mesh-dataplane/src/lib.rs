@@ -38,6 +38,8 @@ pub struct EngineConfig {
     pub relay_url: Option<String>,
     /// URL publique du relais WSS que CE nœud annonce dans ses Hello (autorité : dérivée de `MESH_PUBLIC_URL`, Contrats v9).
     pub announce_relay_url: Option<String>,
+    /// Certificat de l'autorité connu dès le départ (bundle d'admission, Contrats v9) : l'autorité est un pair d'emblée.
+    pub authority_cert: Option<mesh_core::SignedCert>,
     /// Réseaux internes (Contrats v9) : un nœud dont une adresse locale y tombe ne publie pas son endpoint public.
     pub internal_cidrs: Vec<ipnet::Ipv4Net>,
     /// Relais WSS hébergé par CE nœud (démon avec `MESH_RELAY_WS=on`).
@@ -56,6 +58,10 @@ pub trait Persist: Send + Sync + 'static {
     fn save_revocations(&self, crl: &mesh_core::SignedRevocationList) -> Result<(), String>;
     fn save_cert(&self, cert: &mesh_core::SignedCert) -> Result<(), String>;
     /// URL de relais apprise de l'autorité (Contrats v9) ; à écrire dans `node.toml` si aucune n'y figure.
+    /// Certificat de l'autorité appris (Hello) alors que le bundle n'en portait pas (Contrats v9).
+    fn save_authority_cert(&self, _cert: &mesh_core::SignedCert) -> Result<(), String> {
+        Ok(())
+    }
     fn save_relay_url(&self, _url: &str) -> Result<(), String> {
         Ok(())
     }

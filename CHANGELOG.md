@@ -16,6 +16,7 @@ Versions [semver](https://semver.org/lang/fr/) : un tag `vX.Y.Z` publie la relea
 - **Android** : le journal du moteur Rust part vers logcat (tag `rust-mesh`, niveau INFO) ; client WSS durci (délais DNS/TCP/TLS par étape, IPv4 d'abord, en-tête `Host` sans port par défaut) et chaque échec de connexion au relais est journalisé en WARN.
 - **URL de relais annoncée** : l'autorité (`MESH_PUBLIC_URL`) publie l'URL du relais dans son Hello ; un nœud enrôlé avant 0.3.0 (sans `relay_url`) la retient, l'écrit dans `node.toml` et se connecte au relais sans réenrôlement.
 - **Politique d'endpoints** (`MESH_INTERNAL_CIDRS`, défaut `192.168.0.0/16` et `10.42.0.0/16`) : un nœud du réseau interne ne publie plus l'IP publique du homelab (entrée par le relais et `lan=`) ; un appareil hors réseau publie son endpoint public et ses liens d'invitation portent `pub=ip:port`. `internal_network` dans le statut.
+- **Amorçage par le relais** : le bundle d'enrôlement porte le certificat de l'autorité, qui devient un pair dès le départ et est joint par le relais WSS (un pod membre fait suivre) même sans aucun chemin UDP ; journaux INFO du relais côté client et serveur.
 - Contrats v9, compatible 0.3.0.
 
 ## 0.3.0 — 2026-11-24
