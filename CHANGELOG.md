@@ -10,6 +10,14 @@ Versions [semver](https://semver.org/lang/fr/) : un tag `vX.Y.Z` publie la relea
 
 ## Non publié
 
+## 0.3.1 — 2026-11-24
+
+- **Fin du battement direct/relais** : un lien sain au repos reste direct ; la bascule vers le relais n'a lieu que si une initiation de handshake directe reste sans réponse pendant 8 s (plus de « aucun trafic direct » toutes les 9 s).
+- **Android** : le journal du moteur Rust part vers logcat (tag `rust-mesh`, niveau INFO) ; client WSS durci (délais DNS/TCP/TLS par étape, IPv4 d'abord, en-tête `Host` sans port par défaut) et chaque échec de connexion au relais est journalisé en WARN.
+- **URL de relais annoncée** : l'autorité (`MESH_PUBLIC_URL`) publie l'URL du relais dans son Hello ; un nœud enrôlé avant 0.3.0 (sans `relay_url`) la retient, l'écrit dans `node.toml` et se connecte au relais sans réenrôlement.
+- **Politique d'endpoints** (`MESH_INTERNAL_CIDRS`, défaut `192.168.0.0/16` et `10.42.0.0/16`) : un nœud du réseau interne ne publie plus l'IP publique du homelab (entrée par le relais et `lan=`) ; un appareil hors réseau publie son endpoint public et ses liens d'invitation portent `pub=ip:port`. `internal_network` dans le statut.
+- Contrats v9, compatible 0.3.0.
+
 ## 0.3.0 — 2026-11-24
 
 - **Relais WSS** (`/relay`, `MESH_RELAY_WS=on`) : un nœud sans UDP vers les autres (4G, CGNAT, tunnel Cloudflare HTTP seulement) rejoint le mesh par WebSocket ; trames WireGuard opaques (chiffrées de bout en bout), relais entre pods par le mesh (un saut).
