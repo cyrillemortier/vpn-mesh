@@ -12,11 +12,12 @@ mod pages;
 pub mod portal;
 pub mod ratelimit;
 pub mod relay;
+pub mod relay_ws;
 pub mod status;
 #[cfg(test)]
 mod testutil;
 
 pub use mesh_api::mesh_api_router;
 pub use portal::{PortalConfig, PortalState, portal_router, public_router, run_portal, run_portal_with, serve_portal};
-pub use relay::{RelayConfig, relay_router, serve_relay};
+pub use relay::{RelayConfig, relay_router, relay_router_with_ws, serve_relay, serve_relay_with_ws};
 pub use status::{serve_status, start_status, status_router, status_router_with_api};

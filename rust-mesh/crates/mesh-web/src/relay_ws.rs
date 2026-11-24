@@ -1,0 +1,503 @@
+//! Relais WSS de type DERP (Contrats v8) : route publique `/relay` (WebSocket) pour les clients qui ne
+//! peuvent pas monter de tunnel UDP (4G / CGNAT, derrière un tunnel HTTP(S) seul).
+//!
+//! # Fail fast
+//! Le premier message (dans les 2 s, sinon fermeture) est un `ClientHello` CBOR : certificat de membre + défi
+//! signé Ed25519 (horodatage ± 30 s, nonce). Vérifications de la moins coûteuse à la plus coûteuse :
+//! limite par IP (avant l'upgrade) -> taille -> décodage -> fraîcheur de l'horodatage -> certificat signé par
+//! l'autorité (signature, mesh, expiration) -> liste de révocation -> signature du défi -> nonce jamais vu.
+//! Tout échec ferme la connexion tout de suite (code 1008) : aucune session, aucun tampon, aucune écriture.
+//! Le nonce n'est mémorisé qu'APRÈS la signature valide (un attaquant ne peut pas remplir le cache).
+//!
+//! # Trames
+//! Après l'accueil (`OK`), chaque message binaire client -> relais est `[node_id destinataire: 16][charge]`
+//! et est livré tel quel au destinataire sous la forme `[node_id source: 16][charge]` (la source est
+//! imposée par le relais : elle vient du certificat). La charge est opaque (paquets WireGuard chiffrés).
+//! Destinataire absent de ce relais : crochet `forward` (relais par l'UDP du mesh), sinon trame perdue.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use axum::Router;
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use mesh_core::{ByteBuf, Key32, MemberCert, MeshId, NodeId, Sig64, SignedCert, from_cbor, to_cbor};
+use mesh_crypto::DeviceIdentity;
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+use tracing::debug;
+
+use crate::portal::{client_ip, now};
+use crate::ratelimit::RateLimiter;
+
+/// Contexte de signature du défi (distinct de tous les autres contextes).
+pub const RELAY_CTX: &[u8] = b"rust-mesh/relay-auth/v1\0";
+/// Taille maximale du premier message.
+pub const MAX_HELLO_BYTES: usize = 4096;
+/// Charge utile maximale d'une trame (un paquet WireGuard tient dans un MTU).
+pub const MAX_PAYLOAD: usize = 2048;
+pub const NODE_ID_LEN: usize = 16;
+pub const HELLO_TIMEOUT: Duration = Duration::from_secs(2);
+pub const FRESHNESS_SECS: u64 = 30;
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_NONCES: usize = 8192;
+const QUEUE_LEN: usize = 64;
+const MAX_PENDING: usize = 256;
+const CLOSE_POLICY: u16 = 1008;
+
+/// Premier message : certificat + défi signé.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClientHello {
+    pub cert: SignedCert,
+    pub ts: u64,
+    pub nonce: ByteBuf,
+    pub sig: Sig64,
+}
+
+fn challenge_bytes(mesh_id: &MeshId, ts: u64, nonce: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(16 + 8 + nonce.len());
+    v.extend_from_slice(&mesh_id.0);
+    v.extend_from_slice(&ts.to_be_bytes());
+    v.extend_from_slice(nonce);
+    v
+}
+
+/// Construit le premier message (côté client).
+pub fn build_hello(identity: &DeviceIdentity, cert: &SignedCert, mesh_id: &MeshId, ts: u64) -> anyhow::Result<Vec<u8>> {
+    let nonce = mesh_core::random_bytes::<16>()?.to_vec();
+    let sig = identity.sign(RELAY_CTX, &challenge_bytes(mesh_id, ts, &nonce));
+    Ok(to_cbor(&ClientHello { cert: cert.clone(), ts, nonce: ByteBuf(nonce), sig })?)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reject {
+    TooLarge,
+    Malformed,
+    Stale,
+    BadCert,
+    Revoked,
+    BadSignature,
+    Replay,
+    CacheFull,
+}
+
+/// Paramètres de vérification et quotas.
+#[derive(Clone)]
+pub struct RelayWsConfig {
+    pub authority_key: Key32,
+    pub mesh_id: MeshId,
+    /// Vrai si le nœud est dans la liste de révocation courante.
+    pub is_revoked: Arc<dyn Fn(&NodeId) -> bool + Send + Sync>,
+    /// Sessions simultanées par nœud.
+    pub max_sessions_per_node: usize,
+    pub max_sessions_total: usize,
+    /// Connexions par IP cliente et par fenêtre de 10 s.
+    pub ip_burst: usize,
+    /// Débit maximal par session (octets/s).
+    pub bytes_per_sec: f64,
+}
+
+impl RelayWsConfig {
+    pub fn new(authority_key: Key32, mesh_id: MeshId, is_revoked: Arc<dyn Fn(&NodeId) -> bool + Send + Sync>) -> Self {
+        Self { authority_key, mesh_id, is_revoked, max_sessions_per_node: 2, max_sessions_total: 1024, ip_burst: 20, bytes_per_sec: 4.0 * 1024.0 * 1024.0 }
+    }
+}
+
+/// Crochet de relais vers le mesh (UDP) pour un destinataire absent de ce relais : `(destinataire, source, charge)`.
+pub type Forward = Arc<dyn Fn(NodeId, NodeId, Vec<u8>) -> bool + Send + Sync>;
+
+type Sessions = HashMap<NodeId, Vec<(u64, mpsc::Sender<Vec<u8>>)>>;
+
+pub struct RelayHub {
+    cfg: RelayWsConfig,
+    nonces: Mutex<HashMap<[u8; 16], u64>>,
+    sessions: Mutex<Sessions>,
+    next_id: AtomicUsize,
+    pending: AtomicUsize,
+    ip_rl: RateLimiter,
+    forward: Mutex<Option<Forward>>,
+}
+
+impl RelayHub {
+    pub fn new(cfg: RelayWsConfig) -> Arc<Self> {
+        let ip_rl = RateLimiter::new(cfg.ip_burst, 10);
+        Arc::new(Self {
+            cfg,
+            nonces: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
+            next_id: AtomicUsize::new(1),
+            pending: AtomicUsize::new(0),
+            ip_rl,
+            forward: Mutex::new(None),
+        })
+    }
+
+    pub fn set_forward(&self, f: Forward) {
+        *self.forward.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+    }
+
+    /// Nombre de sessions ouvertes (tests, statut).
+    pub fn session_count(&self) -> usize {
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).values().map(Vec::len).sum()
+    }
+
+    /// Nœuds actuellement accrochés à ce relais.
+    pub fn attached_nodes(&self) -> Vec<NodeId> {
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).keys().copied().collect()
+    }
+
+    /// Vérifie le premier message ; ne modifie aucun état tant que tout n'est pas valide (sauf le nonce, en dernier).
+    pub fn authenticate(&self, raw: &[u8], now_secs: u64) -> Result<MemberCert, Reject> {
+        if raw.len() > MAX_HELLO_BYTES {
+            return Err(Reject::TooLarge);
+        }
+        let hello: ClientHello = from_cbor(raw).map_err(|_| Reject::Malformed)?;
+        if hello.nonce.0.len() != 16 {
+            return Err(Reject::Malformed);
+        }
+        if hello.ts.abs_diff(now_secs) > FRESHNESS_SECS {
+            return Err(Reject::Stale);
+        }
+        let cert = mesh_crypto::verify_cert(&self.cfg.authority_key, &self.cfg.mesh_id, &hello.cert, now_secs).map_err(|_| Reject::BadCert)?;
+        if (self.cfg.is_revoked)(&cert.node_id) {
+            return Err(Reject::Revoked);
+        }
+        mesh_crypto::verify(&cert.identity_key, RELAY_CTX, &challenge_bytes(&self.cfg.mesh_id, hello.ts, &hello.nonce.0), &hello.sig)
+            .map_err(|_| Reject::BadSignature)?;
+        let mut nonce = [0u8; 16];
+        nonce.copy_from_slice(&hello.nonce.0);
+        let mut n = self.nonces.lock().unwrap_or_else(|e| e.into_inner());
+        if n.len() >= MAX_NONCES {
+            n.retain(|_, ts| ts.abs_diff(now_secs) <= 2 * FRESHNESS_SECS);
+            if n.len() >= MAX_NONCES {
+                return Err(Reject::CacheFull);
+            }
+        }
+        if n.insert(nonce, hello.ts).is_some() {
+            return Err(Reject::Replay);
+        }
+        Ok(cert)
+    }
+
+    fn register(&self, node: NodeId) -> Option<(u64, mpsc::Receiver<Vec<u8>>)> {
+        let mut s = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if s.values().map(Vec::len).sum::<usize>() >= self.cfg.max_sessions_total {
+            return None;
+        }
+        let list = s.entry(node).or_default();
+        if list.len() >= self.cfg.max_sessions_per_node {
+            return None;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) as u64;
+        let (tx, rx) = mpsc::channel(QUEUE_LEN);
+        list.push((id, tx));
+        Some((id, rx))
+    }
+
+    fn unregister(&self, node: &NodeId, id: u64) {
+        let mut s = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(l) = s.get_mut(node) {
+            l.retain(|(i, _)| *i != id);
+            if l.is_empty() {
+                s.remove(node);
+            }
+        }
+    }
+
+    /// Livre une trame `[src][charge]` : à un client de ce relais, sinon au crochet `forward`. Jamais bloquant.
+    pub fn deliver(&self, dest: NodeId, src: NodeId, payload: &[u8]) -> bool {
+        let local = {
+            let s = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            s.get(&dest).and_then(|l| l.first().map(|(_, tx)| tx.clone()))
+        };
+        if let Some(tx) = local {
+            let mut f = Vec::with_capacity(NODE_ID_LEN + payload.len());
+            f.extend_from_slice(&src.0);
+            f.extend_from_slice(payload);
+            return tx.try_send(f).is_ok(); // file pleine : trame perdue (le transport sous-jacent est non fiable)
+        }
+        let fwd = self.forward.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        fwd.is_some_and(|f| f(dest, src, payload.to_vec()))
+    }
+}
+
+struct Bucket {
+    tokens: f64,
+    cap: f64,
+    rate: f64,
+    last: Instant,
+}
+
+impl Bucket {
+    fn new(rate: f64) -> Self {
+        Self { tokens: rate, cap: rate, rate, last: Instant::now() }
+    }
+    fn take(&mut self, n: usize) -> bool {
+        let t = Instant::now();
+        self.tokens = (self.tokens + t.duration_since(self.last).as_secs_f64() * self.rate).min(self.cap);
+        self.last = t;
+        if self.tokens < n as f64 {
+            return false;
+        }
+        self.tokens -= n as f64;
+        true
+    }
+}
+
+async fn reject(mut sock: WebSocket) {
+    let _ = sock.send(Message::Close(Some(CloseFrame { code: CLOSE_POLICY, reason: "".into() }))).await;
+}
+
+async fn session(hub: Arc<RelayHub>, mut sock: WebSocket, ip: String) {
+    let first = tokio::time::timeout(HELLO_TIMEOUT, sock.recv()).await;
+    hub.pending.fetch_sub(1, Ordering::Relaxed);
+    let raw = match first {
+        Ok(Some(Ok(Message::Binary(b)))) => b,
+        _ => {
+            debug!(%ip, "relais WSS : pas de défi valide à temps");
+            return reject(sock).await;
+        }
+    };
+    let cert = match hub.authenticate(&raw, now()) {
+        Ok(c) => c,
+        Err(r) => {
+            debug!(%ip, ?r, "relais WSS : rejeté");
+            return reject(sock).await;
+        }
+    };
+    let me = cert.node_id;
+    let Some((sid, mut rx)) = hub.register(me) else {
+        debug!(%ip, "relais WSS : quota de sessions atteint");
+        return reject(sock).await;
+    };
+    if sock.send(Message::Binary(b"OK"[..].into())).await.is_err() {
+        hub.unregister(&me, sid);
+        return;
+    }
+    let mut bucket = Bucket::new(hub.cfg.bytes_per_sec);
+    loop {
+        tokio::select! {
+            out = rx.recv() => match out {
+                Some(f) => if sock.send(Message::Binary(f.into())).await.is_err() { break },
+                None => break,
+            },
+            inc = tokio::time::timeout(IDLE_TIMEOUT, sock.recv()) => match inc {
+                Ok(Some(Ok(Message::Binary(b)))) => {
+                    if b.len() <= NODE_ID_LEN || b.len() > NODE_ID_LEN + MAX_PAYLOAD || !bucket.take(b.len()) {
+                        let _ = sock.send(Message::Close(Some(CloseFrame { code: CLOSE_POLICY, reason: "".into() }))).await;
+                        break;
+                    }
+                    let mut d = [0u8; NODE_ID_LEN];
+                    d.copy_from_slice(&b[..NODE_ID_LEN]);
+                    hub.deliver(NodeId(d), me, &b[NODE_ID_LEN..]);
+                }
+                Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => {}
+                _ => break, // fermeture, erreur, texte inattendu ou inactivité
+            },
+        }
+    }
+    hub.unregister(&me, sid);
+}
+
+async fn ws_route(State(hub): State<Arc<RelayHub>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap, ws: WebSocketUpgrade) -> Response {
+    let ip = client_ip(&h, peer);
+    if !hub.ip_rl.check(&ip, now()) {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    if hub.pending.fetch_add(1, Ordering::Relaxed) >= MAX_PENDING {
+        hub.pending.fetch_sub(1, Ordering::Relaxed);
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    ws.max_message_size(NODE_ID_LEN + MAX_PAYLOAD + 64)
+        .max_frame_size(NODE_ID_LEN + MAX_PAYLOAD + 64)
+        .on_upgrade(move |s| session(hub, s, ip))
+}
+
+/// Route publique `/relay` (à fusionner dans le routeur public du relais).
+pub fn relay_ws_router(hub: Arc<RelayHub>) -> Router {
+    Router::new().route("/relay", get(ws_route)).with_state(hub)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use mesh_core::MemberCert;
+    use tokio_tungstenite::tungstenite::Message as Wm;
+
+    struct Fx {
+        authority: DeviceIdentity,
+        mesh_id: MeshId,
+    }
+
+    impl Fx {
+        fn new() -> Self {
+            Self { authority: DeviceIdentity::generate().unwrap(), mesh_id: MeshId([7; 16]) }
+        }
+        fn member(&self, expires: Option<u64>) -> (DeviceIdentity, SignedCert, NodeId) {
+            let id = DeviceIdentity::generate().unwrap();
+            let node_id = NodeId::random().unwrap();
+            let cert = MemberCert {
+                version: 1,
+                mesh_id: self.mesh_id,
+                node_id,
+                name: "n".into(),
+                identity_key: id.public(),
+                wg_key: Key32([1; 32]),
+                mesh_ip: "10.73.0.9".parse().unwrap(),
+                routes: vec![],
+                roles: vec!["member".into()],
+                serial: 1,
+                issued_at: now(),
+                expires_at: expires,
+                owner: None,
+                owner_sub: None,
+            };
+            let signed = mesh_crypto::sign_cert(&self.authority, &cert).unwrap();
+            (id, signed, node_id)
+        }
+        fn hub(&self, revoked: Vec<NodeId>) -> Arc<RelayHub> {
+            RelayHub::new(RelayWsConfig::new(self.authority.public(), self.mesh_id, Arc::new(move |n| revoked.contains(n))))
+        }
+    }
+
+    #[test]
+    fn chaque_rejet_et_aucune_session_creee() {
+        let fx = Fx::new();
+        let (id, cert, node) = fx.member(None);
+        let hub = fx.hub(vec![]);
+        let n = now();
+        let good = build_hello(&id, &cert, &fx.mesh_id, n).unwrap();
+        // taille
+        assert_eq!(hub.authenticate(&vec![0u8; MAX_HELLO_BYTES + 1], n).unwrap_err(), Reject::TooLarge);
+        // décodage
+        assert_eq!(hub.authenticate(b"\xff\xff garbage", n).unwrap_err(), Reject::Malformed);
+        // horodatage périmé et futur
+        let old = build_hello(&id, &cert, &fx.mesh_id, n - 31).unwrap();
+        assert_eq!(hub.authenticate(&old, n).unwrap_err(), Reject::Stale);
+        let fut = build_hello(&id, &cert, &fx.mesh_id, n + 31).unwrap();
+        assert_eq!(hub.authenticate(&fut, n).unwrap_err(), Reject::Stale);
+        // certificat d'une autre autorité
+        let other = Fx::new();
+        let (oid, ocert, _) = other.member(None);
+        let h = build_hello(&oid, &ocert, &other.mesh_id, n).unwrap();
+        assert_eq!(hub.authenticate(&h, n).unwrap_err(), Reject::BadCert);
+        // certificat expiré
+        let (eid, ecert, _) = fx.member(Some(n - 1));
+        let h = build_hello(&eid, &ecert, &fx.mesh_id, n).unwrap();
+        assert_eq!(hub.authenticate(&h, n).unwrap_err(), Reject::BadCert);
+        // révoqué
+        let rhub = fx.hub(vec![node]);
+        assert_eq!(rhub.authenticate(&good, n).unwrap_err(), Reject::Revoked);
+        // défi signé par une autre clé que celle du certificat
+        let thief = DeviceIdentity::generate().unwrap();
+        let h = build_hello(&thief, &cert, &fx.mesh_id, n).unwrap();
+        assert_eq!(hub.authenticate(&h, n).unwrap_err(), Reject::BadSignature);
+        // aucun rejet n'a mémorisé de nonce ni créé de session
+        assert!(hub.nonces.lock().unwrap().is_empty());
+        assert_eq!(hub.session_count(), 0);
+        // succès puis rejeu
+        assert_eq!(hub.authenticate(&good, n).unwrap().node_id, node);
+        assert_eq!(hub.authenticate(&good, n).unwrap_err(), Reject::Replay);
+    }
+
+    #[test]
+    fn rejet_mesure_sous_la_milliseconde_par_defaut() {
+        let fx = Fx::new();
+        let hub = fx.hub(vec![]);
+        let junk = vec![0xAAu8; 3000];
+        let t = Instant::now();
+        for _ in 0..1000 {
+            assert!(hub.authenticate(&junk, now()).is_err());
+        }
+        assert!(t.elapsed() < Duration::from_millis(100), "1000 rejets en {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn quotas_de_sessions_et_trames_opaques() {
+        let fx = Fx::new();
+        let hub = fx.hub(vec![]);
+        let (a, b) = (NodeId([1; 16]), NodeId([2; 16]));
+        let (_s1, _r1) = hub.register(a).unwrap();
+        let (_s2, _r2) = hub.register(a).unwrap();
+        assert!(hub.register(a).is_none(), "2 sessions max par nœud");
+        let (_sb, mut rb) = hub.register(b).unwrap();
+        assert!(hub.deliver(b, a, b"\x00opaque\xff"));
+        let f = rb.try_recv().unwrap();
+        assert_eq!(&f[..16], &a.0);
+        assert_eq!(&f[16..], b"\x00opaque\xff", "charge inchangée");
+        assert!(!hub.deliver(NodeId([9; 16]), a, b"x"), "destinataire inconnu, pas de crochet : perdue");
+        for _ in 0..QUEUE_LEN {
+            hub.deliver(b, a, b"x");
+        }
+        assert!(!hub.deliver(b, a, b"x"), "file bornée");
+    }
+
+    async fn serve(hub: Arc<RelayHub>) -> SocketAddr {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(l, relay_ws_router(hub).into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
+        });
+        addr
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ws_de_bout_en_bout_et_rejets_immediats() {
+        let fx = Fx::new();
+        let hub = fx.hub(vec![]);
+        let addr = serve(hub.clone()).await;
+        let url = format!("ws://{addr}/relay");
+        let connect = |hello: Vec<u8>| {
+            let url = url.clone();
+            async move {
+                let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+                ws.send(Wm::Binary(hello.into())).await.unwrap();
+                ws
+            }
+        };
+        let (ia, ca, na) = fx.member(None);
+        let (ib, cb, nb) = fx.member(None);
+        let mut wa = connect(build_hello(&ia, &ca, &fx.mesh_id, now()).unwrap()).await;
+        let mut wb = connect(build_hello(&ib, &cb, &fx.mesh_id, now()).unwrap()).await;
+        assert_eq!(wa.next().await.unwrap().unwrap(), Wm::Binary(b"OK"[..].into()));
+        assert_eq!(wb.next().await.unwrap().unwrap(), Wm::Binary(b"OK"[..].into()));
+        let mut frame = nb.0.to_vec();
+        frame.extend_from_slice(b"paquet-wg");
+        wa.send(Wm::Binary(frame.into())).await.unwrap();
+        match wb.next().await.unwrap().unwrap() {
+            Wm::Binary(b) => {
+                assert_eq!(&b[..16], &na.0);
+                assert_eq!(&b[16..], b"paquet-wg");
+            }
+            m => panic!("inattendu : {m:?}"),
+        }
+        assert_eq!(hub.session_count(), 2);
+
+        // Client sans certificat valide : fermeture immédiate (< 100 ms), aucune session créée.
+        let thief = DeviceIdentity::generate().unwrap();
+        let bad = build_hello(&thief, &ca, &fx.mesh_id, now()).unwrap();
+        let t = Instant::now();
+        let mut w = connect(bad).await;
+        let r = w.next().await;
+        assert!(matches!(r, Some(Ok(Wm::Close(_))) | None | Some(Err(_))), "{r:?}");
+        assert!(t.elapsed() < Duration::from_millis(100), "rejet en {:?}", t.elapsed());
+        assert_eq!(hub.session_count(), 2, "aucune session créée");
+
+        // Silence : fermé après ~2 s.
+        let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        let t = Instant::now();
+        let r = ws.next().await;
+        assert!(matches!(r, Some(Ok(Wm::Close(_))) | None | Some(Err(_))));
+        assert!(t.elapsed() >= Duration::from_millis(1500) && t.elapsed() < Duration::from_secs(4));
+        assert_eq!(hub.session_count(), 2);
+        assert_eq!(hub.pending.load(Ordering::Relaxed), 0);
+    }
+}

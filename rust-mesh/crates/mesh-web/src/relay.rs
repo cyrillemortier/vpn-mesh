@@ -114,21 +114,39 @@ async fn handler(State(st): State<Arc<RelayState>>, ConnectInfo(peer): ConnectIn
 }
 
 pub fn relay_router(cfg: RelayConfig) -> Router {
+    relay_router_with_ws(cfg, None)
+}
+
+/// Comme `relay_router`, avec en plus la route `/relay` (WebSocket, Contrats v8) si un `RelayHub` est fourni.
+pub fn relay_router_with_ws(cfg: RelayConfig, hub: Option<Arc<crate::relay_ws::RelayHub>>) -> Router {
     let st = Arc::new(RelayState { cfg, enroll_rl: RateLimiter::new(10, 60), other_rl: RateLimiter::new(60, 60) });
-    Router::new()
+    let app = Router::new()
         .route("/j/{code}", get(handler))
         .route("/api/info", get(handler))
         .route("/api/enroll", post(handler))
         .route("/.well-known/assetlinks.json", get(handler))
-        .with_state(st)
+        .with_state(st);
+    match hub {
+        Some(h) => app.merge(crate::relay_ws::relay_ws_router(h)),
+        None => app,
+    }
 }
 
 /// Sert le relais jusqu'à `shutdown`.
-pub async fn serve_relay(listener: tokio::net::TcpListener, cfg: RelayConfig, mut shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
+pub async fn serve_relay(listener: tokio::net::TcpListener, cfg: RelayConfig, shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
+    serve_relay_with_ws(listener, cfg, None, shutdown).await
+}
+
+pub async fn serve_relay_with_ws(
+    listener: tokio::net::TcpListener,
+    cfg: RelayConfig,
+    hub: Option<Arc<crate::relay_ws::RelayHub>>,
+    mut shutdown: watch::Receiver<bool>,
+) -> anyhow::Result<()> {
     if let Ok(a) = listener.local_addr() {
         info!(addr = %a, "relais d'enrôlement à l'écoute (routes publiques seulement)");
     }
-    axum::serve(listener, relay_router(cfg).into_make_service_with_connect_info::<SocketAddr>())
+    axum::serve(listener, relay_router_with_ws(cfg, hub).into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(async move {
             while !*shutdown.borrow() {
                 if shutdown.changed().await.is_err() {

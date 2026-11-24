@@ -41,6 +41,8 @@ pub struct EnvConfig {
     pub portal: Option<mesh_web::PortalConfig>,
     /// Relais d'enrôlement (`MESH_RELAY_ADDR`, ex. `0.0.0.0:8081`) : routes publiques relayées à l'autorité par le mesh.
     pub relay_addr: Option<String>,
+    /// `MESH_RELAY_WS=on` : relais WSS (route publique `/relay` du serveur `MESH_RELAY_ADDR`, Contrats v8).
+    pub relay_ws: bool,
 }
 
 fn env_str(k: &str) -> Option<String> {
@@ -66,6 +68,7 @@ impl EnvConfig {
             web_port: env_str("MESH_WEB_PORT").and_then(|s| s.parse().ok()),
             portal: None,
             relay_addr: env_str("MESH_RELAY_ADDR"),
+            relay_ws: env_str("MESH_RELAY_WS").is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")),
         }
     }
 
@@ -642,10 +645,26 @@ pub async fn run(opts: DaemonOptions, mut shutdown: watch::Receiver<bool>) -> Re
         let status_path = mesh_node::status_file(&dir);
         let port = env.web_port.unwrap_or(DEFAULT_WEB_PORT);
         let authority: mesh_web::relay::AuthorityAddr = Arc::new(move || authority_from_status_file(&status_path, port));
+        let hub = if env.relay_ws {
+            match mesh_node::load(&dir) {
+                Ok(n) => {
+                    let (dir2, mesh2) = (dir.clone(), n.mesh.clone());
+                    let is_revoked: Arc<dyn Fn(&mesh_core::NodeId) -> bool + Send + Sync> =
+                        Arc::new(move |id| mesh_node::load_revocations(&dir2, &mesh2).0.is_revoked(id));
+                    Some(mesh_web::relay_ws::RelayHub::new(mesh_web::relay_ws::RelayWsConfig::new(n.mesh.authority_key, n.mesh.mesh_id, is_revoked)))
+                }
+                Err(e) => {
+                    warn!(error = %e, "MESH_RELAY_WS : aucun mesh, relais WSS non démarré");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         match tokio::net::TcpListener::bind(&addr).await {
             Ok(l) => {
                 tokio::spawn(async move {
-                    if let Err(e) = mesh_web::serve_relay(l, mesh_web::RelayConfig { authority }, relay_stop_rx).await {
+                    if let Err(e) = mesh_web::serve_relay_with_ws(l, mesh_web::RelayConfig { authority }, hub, relay_stop_rx).await {
                         error!(error = %e, "relais d'enrôlement");
                     }
                 });
