@@ -9,6 +9,7 @@
 //! Chaque message est signé par la clé d'identité Ed25519 de l'émetteur, et
 //! transporte son certificat de membre signé par l'autorité du mesh.
 
+pub mod relay;
 use std::net::SocketAddr;
 
 use mesh_core::{

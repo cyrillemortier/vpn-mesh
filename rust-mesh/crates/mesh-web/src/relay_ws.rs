@@ -28,53 +28,21 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use mesh_core::{ByteBuf, Key32, MemberCert, MeshId, NodeId, Sig64, SignedCert, from_cbor, to_cbor};
+use mesh_core::{Key32, MemberCert, MeshId, NodeId, SignedCert};
 use mesh_crypto::DeviceIdentity;
-use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tracing::debug;
 
 use crate::portal::{client_ip, now};
 use crate::ratelimit::RateLimiter;
 
-/// Contexte de signature du défi (distinct de tous les autres contextes).
-pub const RELAY_CTX: &[u8] = b"rust-mesh/relay-auth/v1\0";
-/// Taille maximale du premier message.
-pub const MAX_HELLO_BYTES: usize = 4096;
-/// Charge utile maximale d'une trame (un paquet WireGuard tient dans un MTU).
-pub const MAX_PAYLOAD: usize = 2048;
-pub const NODE_ID_LEN: usize = 16;
-pub const HELLO_TIMEOUT: Duration = Duration::from_secs(2);
-pub const FRESHNESS_SECS: u64 = 30;
-pub const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+pub use mesh_proto::relay::{
+    ClientHello, FRESHNESS_SECS, HELLO_TIMEOUT, IDLE_TIMEOUT, MAX_HELLO_BYTES, MAX_PAYLOAD, NODE_ID_LEN, RELAY_CTX, build_hello, challenge_bytes,
+};
 const MAX_NONCES: usize = 8192;
 const QUEUE_LEN: usize = 64;
 const MAX_PENDING: usize = 256;
 const CLOSE_POLICY: u16 = 1008;
-
-/// Premier message : certificat + défi signé.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ClientHello {
-    pub cert: SignedCert,
-    pub ts: u64,
-    pub nonce: ByteBuf,
-    pub sig: Sig64,
-}
-
-fn challenge_bytes(mesh_id: &MeshId, ts: u64, nonce: &[u8]) -> Vec<u8> {
-    let mut v = Vec::with_capacity(16 + 8 + nonce.len());
-    v.extend_from_slice(&mesh_id.0);
-    v.extend_from_slice(&ts.to_be_bytes());
-    v.extend_from_slice(nonce);
-    v
-}
-
-/// Construit le premier message (côté client).
-pub fn build_hello(identity: &DeviceIdentity, cert: &SignedCert, mesh_id: &MeshId, ts: u64) -> anyhow::Result<Vec<u8>> {
-    let nonce = mesh_core::random_bytes::<16>()?.to_vec();
-    let sig = identity.sign(RELAY_CTX, &challenge_bytes(mesh_id, ts, &nonce));
-    Ok(to_cbor(&ClientHello { cert: cert.clone(), ts, nonce: ByteBuf(nonce), sig })?)
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reject {
@@ -158,7 +126,7 @@ impl RelayHub {
         if raw.len() > MAX_HELLO_BYTES {
             return Err(Reject::TooLarge);
         }
-        let hello: ClientHello = from_cbor(raw).map_err(|_| Reject::Malformed)?;
+        let hello = mesh_proto::relay::decode_hello(raw).map_err(|_| Reject::Malformed)?;
         if hello.nonce.0.len() != 16 {
             return Err(Reject::Malformed);
         }

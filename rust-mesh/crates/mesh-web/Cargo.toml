@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 mesh-core.workspace = true
+mesh-proto.workspace = true
 mesh-node.workspace = true
 mesh-dataplane.workspace = true
 anyhow.workspace = true

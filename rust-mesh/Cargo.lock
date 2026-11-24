@@ -1356,6 +1356,7 @@ dependencies = [
  "mesh-crypto",
  "mesh-dataplane",
  "mesh-node",
+ "mesh-proto",
  "qrcode",
  "serde",
  "serde_json",
