@@ -8,6 +8,7 @@ members = [
     "crates/mesh-platform",
     "crates/mesh-oidc",
     "crates/mesh-node",
+    "crates/mesh-raft",
     "crates/mesh-ipc",
     "crates/mesh-web",
     "crates/mesh-daemon",

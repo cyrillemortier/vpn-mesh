@@ -91,6 +91,8 @@ pub struct State {
     sink: Arc<dyn RouteSink>,
     sink_routes: Option<Vec<Ipv4Net>>,
     admission: Option<Arc<dyn crate::Admission>>,
+    /// Signataire des réponses d'autorité (clé d'autorité d'une réplique, sinon l'identité du nœud).
+    signer: Arc<mesh_crypto::DeviceIdentity>,
     join_limits: HashMap<std::net::IpAddr, (Instant, u32)>,
     /// Liste de révocation appliquée (vide = version 0) et sa forme signée (à relayer).
     crl: RevocationList,
@@ -214,6 +216,7 @@ impl State {
         let wg_secret = cfg.wg.static_secret();
         let wg_public = PublicKey::from(&wg_secret);
         let authority_cert = cfg.authority_cert;
+        let signer = cfg.authority_signer.clone().unwrap_or_else(|| cfg.identity.clone());
         let mut st = Self {
             mesh: cfg.mesh,
             node_id: cfg.node_id,
@@ -240,6 +243,7 @@ impl State {
             last_ts: 0,
             sink,
             sink_routes: None,
+            signer,
             admission: cfg.admission,
             join_limits: HashMap::new(),
             crl,
@@ -275,13 +279,19 @@ impl State {
 
     /// Contrats v9 : l'autorité est un pair dès le démarrage (certificat du bundle d'admission), sans attendre un Hello.
     /// Sans endpoint ni candidat, elle passe sur le relais dès qu'il est disponible (`relay_fallback`).
+    /// Certificat d'une autorité : la clé d'autorité elle-même (autorité unique) ou une réplique portant le rôle `authority`
+    /// (le certificat a déjà été vérifié : signé par l'autorité, donc ses rôles sont fiables).
+    fn is_authority_cert(&self, c: &MemberCert) -> bool {
+        c.identity_key == self.mesh.authority_key || c.roles.iter().any(|r| r == "authority")
+    }
+
     fn seed_authority(&mut self, sc: &SignedCert) {
         let Ok(cert) = mesh_crypto::verify_cert(&self.mesh.authority_key, &self.mesh.mesh_id, sc, mesh_core::now_secs()) else {
             warn!("certificat de l'autorité (bundle) invalide : ignoré");
             return;
         };
         if cert.node_id == self.node_id
-            || cert.identity_key != self.mesh.authority_key
+            || !self.is_authority_cert(&cert)
             || !self.mesh.address_space.contains(&cert.mesh_ip)
             || self.crl.is_revoked(&cert.node_id)
             || self.peers.contains_key(&cert.node_id)
@@ -353,9 +363,9 @@ impl State {
     }
 
     /// Contrats v9 : un nœud sans `relay_url` retient celle que l'AUTORITÉ annonce dans son Hello (jamais celle d'un autre pair).
-    fn learn_relay_url(&mut self, sender_key: &mesh_core::Key32, url: Option<&str>) {
+    fn learn_relay_url(&mut self, sender_is_authority: bool, url: Option<&str>) {
         let Some(u) = url else { return };
-        if self.relay_url.is_some() || *sender_key != self.mesh.authority_key || !valid_relay_url(u) {
+        if self.relay_url.is_some() || !sender_is_authority || !valid_relay_url(u) {
             return;
         }
         if let Some(p) = &self.persist
@@ -695,7 +705,7 @@ impl State {
                 mesh_proto::JoinResult { bundle: None, error: Some(e) }
             }
         };
-        match mesh_proto::encode_join_response(&self.identity, self.node_id, now, &result) {
+        match mesh_proto::encode_join_response(&self.signer, self.node_id, now, &result) {
             Ok(pkt) => io.udp(src, &pkt),
             Err(e) => debug!(error = %e, "JoinResponse"),
         }
@@ -845,7 +855,7 @@ impl State {
         self.renew_next = now + std::time::Duration::from_secs(self.renew_backoff);
         self.renew_backoff = (self.renew_backoff * 2).min(RENEW_BACKOFF_MAX);
         let mut targets: Vec<SocketAddr> = Vec::new();
-        for p in self.peers.values().filter(|p| p.cert.identity_key == self.mesh.authority_key) {
+        for p in self.peers.values().filter(|p| self.is_authority_cert(&p.cert)) {
             targets.extend(p.endpoint());
             targets.extend(p.candidates.iter().copied());
         }
@@ -915,7 +925,7 @@ impl State {
                 mesh_proto::RenewResult { cert: None, error: Some(e) }
             }
         };
-        match mesh_proto::encode_renew_response(&self.identity, self.node_id, now, &result) {
+        match mesh_proto::encode_renew_response(&self.signer, self.node_id, now, &result) {
             Ok(pkt) => io.udp(src, &pkt),
             Err(e) => debug!(error = %e, "RenewResponse"),
         }
@@ -993,8 +1003,9 @@ impl State {
             }
             return;
         }
-        self.learn_relay_url(&cert.identity_key, hello.relay_url.as_deref());
-        if !self.authority_known && cert.identity_key == self.mesh.authority_key && cert.node_id != self.node_id {
+        let from_authority = self.is_authority_cert(&cert);
+        self.learn_relay_url(from_authority, hello.relay_url.as_deref());
+        if !self.authority_known && from_authority && cert.node_id != self.node_id {
             self.authority_known = true;
             if let Some(p) = &self.persist
                 && let Err(e) = p.save_authority_cert(&hello.cert)
@@ -1470,7 +1481,7 @@ impl State {
             authority_ip: if self.identity.public() == self.mesh.authority_key {
                 Some(self.own.mesh_ip)
             } else {
-                self.peers.values().find(|p| p.cert.identity_key == self.mesh.authority_key).map(|p| p.cert.mesh_ip)
+                self.peers.values().find(|p| self.is_authority_cert(&p.cert)).map(|p| p.cert.mesh_ip)
             },
             can_invite: self.own.can_invite(),
             internal_network: self.inside,
@@ -1593,6 +1604,7 @@ mod tests {
                 authority_cert: None,
                 internal_cidrs: vec![],
                 relay_out: None,
+                authority_signer: None,
             };
             let st = State::new(cfg, Arc::new(NoRoutes), port, vec![addr]).unwrap();
             Node { st, io: TestIo::default(), addr }
@@ -1691,34 +1703,34 @@ mod tests {
     /// Contrats v9 : seule l'URL annoncée par l'autorité est retenue, une fois, et persistée.
     #[test]
     fn url_de_relais_apprise_de_l_autorite_seulement() {
-        let (_a, mut b, _auth, mesh) = mk_full(None);
+        let (_a, mut b, _auth, _mesh) = mk_full(None);
         let rec = Arc::new(RecPersist(Default::default()));
         b.st.persist = Some(rec.clone());
         let url = "wss://mesh.example.org/relay";
         // un pair quelconque : ignoré
-        b.st.learn_relay_url(&mesh_core::Key32([9; 32]), Some(url));
+        b.st.learn_relay_url(false, Some(url));
         assert!(b.st.take_learned_relay_url().is_none());
         // URL invalides de l'autorité : ignorées
         for bad in ["http://x/relay", "wss://", "wss://a b/relay", &format!("wss://{}", "a".repeat(300))] {
-            b.st.learn_relay_url(&mesh.authority_key, Some(bad));
+            b.st.learn_relay_url(true, Some(bad));
         }
         assert!(b.st.take_learned_relay_url().is_none());
         // l'autorité : retenue, persistée, signalée une seule fois
-        b.st.learn_relay_url(&mesh.authority_key, Some(url));
+        b.st.learn_relay_url(true, Some(url));
         assert_eq!(b.st.take_learned_relay_url().as_deref(), Some(url));
         assert!(b.st.take_learned_relay_url().is_none());
         assert_eq!(*rec.0.lock().unwrap(), vec![url.to_string()]);
         // déjà une URL : une autre annonce ne la remplace pas
-        b.st.learn_relay_url(&mesh.authority_key, Some("wss://autre.example/relay"));
+        b.st.learn_relay_url(true, Some("wss://autre.example/relay"));
         assert_eq!(rec.0.lock().unwrap().len(), 1);
     }
 
     /// Un nœud qui a déjà une `relay_url` (config) ne la remplace pas.
     #[test]
     fn url_de_relais_configuree_prime() {
-        let (_a, mut b, _auth, mesh) = mk_full(None);
+        let (_a, mut b, _auth, _mesh) = mk_full(None);
         b.st.relay_url = Some("wss://config.example/relay".into());
-        b.st.learn_relay_url(&mesh.authority_key, Some("wss://mesh.example.org/relay"));
+        b.st.learn_relay_url(true, Some("wss://mesh.example.org/relay"));
         assert!(b.st.take_learned_relay_url().is_none());
     }
 
@@ -1867,6 +1879,7 @@ mod tests {
             authority_cert,
             internal_cidrs: vec![],
             relay_out: None,
+            authority_signer: None,
         };
         let st = State::new(cfg, Arc::new(NoRoutes), 1000, vec![addr]).unwrap();
         (RNode { st, io: RIo::default(), addr, id: node_id, shims: HashMap::new() }, signed)
@@ -2269,7 +2282,7 @@ mod tests {
             mesh: mesh.clone(), node_id: nid, identity: Arc::new(id), wg,
             cert: mesh_crypto::sign_cert(&auth, &cert).unwrap(), seeds: vec![], persistent_keepalive: 0,
             status_file: None, admission: None, revocations: Some(crl(&auth, &mesh, 1, &[nid])),
-            persist: None, commands: None, relay_url: None, announce_relay_url: None, authority_cert: None, internal_cidrs: vec![], relay_out: None,
+            persist: None, commands: None, relay_url: None, announce_relay_url: None, authority_cert: None, internal_cidrs: vec![], relay_out: None, authority_signer: None,
         };
         let st = State::new(cfg, Arc::new(NoRoutes), 1, vec![]).unwrap();
         assert_eq!(st.self_revoked(), Some("test"));

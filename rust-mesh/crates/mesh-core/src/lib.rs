@@ -41,6 +41,8 @@ pub mod sig_context {
     pub const REVOCATION_LIST: &[u8] = b"rust-mesh/revocation-list/v1\0";
     pub const RENEW: &[u8] = b"rust-mesh/renew/v1\0";
     /// Preuve de remplacement d'une ancienne identité (Contrats v10).
+    /// Authentification mutuelle du transport Raft entre répliques d'autorité (Contrats v11).
+    pub const RAFT_AUTH: &[u8] = b"rust-mesh/raft-auth/v1\0";
     pub const REPLACE: &[u8] = b"rust-mesh/replace/v1\0";
 }
 

@@ -1,0 +1,232 @@
+//! Grappe de 3 répliques en processus (TCP sur 127.0.0.1, vrais certificats, vrai magasin chiffré).
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use mesh_core::NodeId;
+use mesh_node::{AdmitOptions, InitOptions};
+use mesh_raft::{raft_id, PeerAddr, RaftAuthority, RaftSettings};
+
+const KEY: [u8; 32] = [42; 32];
+
+/// `MESH_STATE_KEY_FILE` est global au processus : une seule clé pour tous les tests (la clé fautive est passée en paramètre).
+fn env_key() {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        let p = std::env::temp_dir().join(format!("mesh-raft-key-{}", std::process::id()));
+        std::fs::write(&p, mesh_core::b64_encode(&KEY)).unwrap();
+        // SAFETY: appelé une seule fois avant tout autre fil qui lit l'environnement dans ces tests.
+        unsafe { std::env::set_var("MESH_STATE_KEY_FILE", &p) };
+    });
+}
+
+fn tmp() -> PathBuf {
+    let p = std::env::temp_dir().join(format!("mesh-raft-test-{}", NodeId::random().unwrap().short()));
+    std::fs::create_dir_all(&p).unwrap();
+    p
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+fn enroll(a: &Path, b: &Path, name: &str, roles: &[&str]) -> mesh_core::MemberCert {
+    let req = mesh_node::create_join_request(b, name, 51820).unwrap();
+    let (cert, tok) = mesh_node::admit(a, &req, &AdmitOptions { roles: roles.iter().map(|s| s.to_string()).collect(), ..Default::default() }).unwrap();
+    mesh_node::join(b, &tok).unwrap();
+    cert
+}
+
+struct Replica {
+    dir: PathBuf,
+    port: u16,
+    node_id: NodeId,
+    raft: Option<Arc<RaftAuthority>>,
+}
+
+fn settings(dir: &Path, port: u16, key: Option<mesh_crypto::StateKey>, replicas: usize, bootstrap: bool, peers: Arc<Mutex<Vec<PeerAddr>>>) -> RaftSettings {
+    let n = mesh_node::load(dir).unwrap();
+    let (d2, m2) = (dir.to_path_buf(), n.mesh.clone());
+    RaftSettings {
+        dir: dir.to_path_buf(),
+        node_id: n.config.node_id,
+        listen: format!("127.0.0.1:{port}").parse().unwrap(),
+        advertise: format!("127.0.0.1:{port}"),
+        identity: n.identity.clone(),
+        cert: n.cert.clone(),
+        mesh: n.mesh.clone(),
+        key,
+        replicas,
+        bootstrap,
+        is_revoked: Arc::new(move |id| mesh_node::load_revocations(&d2, &m2).0.is_revoked(id)),
+        discover: Arc::new(move || peers.lock().unwrap().clone()),
+        heartbeat_ms: 100,
+        election_min_ms: 400,
+        election_max_ms: 800,
+        snapshot_every: 6,
+    }
+}
+
+async fn wait<F: FnMut() -> bool>(what: &str, secs: u64, mut f: F) {
+    let end = std::time::Instant::now() + Duration::from_secs(secs);
+    while !f() {
+        assert!(std::time::Instant::now() < end, "délai dépassé : {what}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Fondateur (A) avec `pre` nœuds déjà enrôlés avant Raft, plus deux réplicas B et C enrôlés avec le rôle `authority`.
+async fn cluster(pre: usize) -> (Vec<Replica>, Arc<Mutex<Vec<PeerAddr>>>) {
+    env_key();
+    let a = tmp();
+    mesh_node::init_mesh(&a, &InitOptions { mesh_name: "m".into(), cidr: "10.73.0.0/16".parse().unwrap(), node_name: "r0".into(), listen_port: 51820, routes: vec![] }).unwrap();
+    for i in 0..pre {
+        enroll(&a, &tmp(), &format!("pre{i}"), &[]);
+    }
+    let (b, c) = (tmp(), tmp());
+    enroll(&a, &b, "r1", &["member", "authority"]);
+    enroll(&a, &c, "r2", &["member", "authority"]);
+    let mut reps = Vec::new();
+    for d in [a, b, c] {
+        reps.push(Replica { node_id: mesh_node::load(&d).unwrap().config.node_id, dir: d, port: free_port(), raft: None });
+    }
+    let peers = Arc::new(Mutex::new(Vec::new()));
+    for (i, r) in reps.iter_mut().enumerate() {
+        let st = settings(&r.dir, r.port, Some(mesh_crypto::StateKey::from_bytes(KEY)), 3, i == 0, peers.clone());
+        r.raft = Some(RaftAuthority::start(st).await.unwrap());
+    }
+    *peers.lock().unwrap() = reps.iter().map(|r| PeerAddr { node_id: r.node_id, addr: format!("127.0.0.1:{}", r.port) }).collect();
+    let rafts: Vec<_> = reps.iter().map(|r| r.raft.clone().unwrap()).collect();
+    wait("3 votants", 30, || rafts[0].voters().len() == 3 && rafts.iter().all(|r| r.voters().len() == 3)).await;
+    wait("un leader", 15, || rafts.iter().any(|r| r.is_leader())).await;
+    (reps, peers)
+}
+
+fn ipam_has(dir: &Path, name: &str) -> bool {
+    mesh_node::list_nodes(dir).map(|v| v.iter().any(|n| n.name == name)).unwrap_or(false)
+}
+
+fn portal_enroll(dir: &Path, name: &str) -> Result<mesh_core::MemberCert, String> {
+    let n = tmp();
+    let req = mesh_node::create_join_request(&n, name, 51820).unwrap();
+    let dir = dir.to_path_buf();
+    mesh_node::admit_portal(&dir, &req, ("o".into(), "o".into()), false).map(|(c, _, _)| c).map_err(|e| e.to_string())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grappe_import_suiveur_transmet_et_bascule_du_leader() {
+    let (mut reps, _peers) = cluster(2).await;
+    let leader = reps.iter().position(|r| r.raft.as_ref().unwrap().is_leader()).unwrap();
+    let follower = (0..3).find(|i| *i != leader).unwrap();
+
+    // Import : les 2 nœuds enrôlés AVANT Raft sont dans l'état de chaque réplique, et les répliques B et C ont la clé d'autorité.
+    for r in &reps {
+        wait("import de l'état existant", 20, || ipam_has(&r.dir, "pre0") && ipam_has(&r.dir, "pre1")).await;
+    }
+    for r in &reps[1..] {
+        let n = mesh_node::load(&r.dir).unwrap();
+        assert!(mesh_node::load_authority_key(&r.dir, &n.mesh).is_ok(), "réplique sans clé d'autorité");
+        assert!(r.dir.join("authority/authority.key.sealed").exists() && !r.dir.join("authority/authority.key").exists());
+    }
+
+    // Un suiveur transmet l'écriture au leader.
+    let d = reps[follower].dir.clone();
+    let cert = tokio::task::spawn_blocking(move || portal_enroll(&d, "via-suiveur")).await.unwrap().unwrap();
+    assert_eq!(cert.name, "via-suiveur");
+    for r in &reps {
+        wait("réplication", 20, || ipam_has(&r.dir, "via-suiveur")).await;
+    }
+
+    // Bascule : le leader tombe, l'enrôlement continue sur les deux autres.
+    reps[leader].raft.take().unwrap().shutdown().await;
+    let alive: Vec<usize> = (0..3).filter(|i| *i != leader).collect();
+    wait("nouveau leader", 30, || alive.iter().any(|i| reps[*i].raft.as_ref().unwrap().is_leader())).await;
+    let d = reps[alive[0]].dir.clone();
+    let cert = tokio::task::spawn_blocking(move || portal_enroll(&d, "apres-bascule")).await.unwrap().unwrap();
+    assert_eq!(cert.name, "apres-bascule");
+    for i in &alive {
+        wait("réplication après bascule", 20, || ipam_has(&reps[*i].dir, "apres-bascule")).await;
+    }
+    for r in reps.iter_mut() {
+        if let Some(x) = r.raft.take() {
+            x.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn redemarrage_depuis_un_magasin_chiffre_et_instantane() {
+    let (mut reps, peers) = cluster(0).await;
+    let rafts: Vec<_> = reps.iter().map(|r| r.raft.clone().unwrap()).collect();
+    // Plus d'écritures que le seuil d'instantané (6) : le journal est compacté.
+    let leader_dir = reps[rafts.iter().position(|r| r.is_leader()).unwrap()].dir.clone();
+    for i in 0..9 {
+        let d = leader_dir.clone();
+        tokio::task::spawn_blocking(move || portal_enroll(&d, &format!("n{i}"))).await.unwrap().unwrap();
+    }
+    let last = reps.iter().position(|r| !r.raft.as_ref().unwrap().is_leader()).unwrap();
+    wait("réplication", 20, || ipam_has(&reps[last].dir, "n8")).await;
+    // Le magasin est scellé : aucun nom de nœud en clair.
+    let raw = std::fs::read(reps[last].dir.join("raft/raft.state")).unwrap();
+    assert!(mesh_crypto::atrest::is_sealed(&raw), "magasin Raft non chiffré");
+    assert!(!raw.windows(2).any(|w| w == b"n8") || !String::from_utf8_lossy(&raw).contains("\"n8\""));
+    assert!(!String::from_utf8_lossy(&raw).contains("ipam"));
+
+    // Redémarrage de cette réplique avec la bonne clé : l'état revient, elle rejoint la grappe sans réimport.
+    reps[last].raft.take().unwrap().shutdown().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let st = settings(&reps[last].dir, reps[last].port, Some(mesh_crypto::StateKey::from_bytes(KEY)), 3, false, peers.clone());
+    let again = RaftAuthority::start(st).await.unwrap();
+    wait("réplique relancée à jour", 20, || again.voters().len() == 3 && again.last_applied_index().is_some()).await;
+    assert!(ipam_has(&reps[last].dir, "n8"));
+    let d = leader_dir.clone();
+    tokio::task::spawn_blocking(move || portal_enroll(&d, "apres-redemarrage")).await.unwrap().unwrap();
+    wait("rattrapage", 20, || ipam_has(&reps[last].dir, "apres-redemarrage")).await;
+
+    // Mauvaise clé, absence de clé : démarrage refusé sur ce magasin chiffré.
+    again.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let bad = settings(&reps[last].dir, free_port(), Some(mesh_crypto::StateKey::from_bytes([1; 32])), 3, false, peers.clone());
+    let e = RaftAuthority::start(bad).await.err().expect("mauvaise clé acceptée").to_string();
+    assert!(e.contains("clé"), "{e}");
+    let none = settings(&reps[last].dir, free_port(), None, 1, false, peers.clone());
+    let e = RaftAuthority::start(none).await.err().expect("absence de clé acceptée").to_string();
+    assert!(e.contains("clé"), "{e}");
+    // Plusieurs répliques sans clé : refusé d'emblée.
+    let multi = settings(&tmp_replica().await, free_port(), None, 3, true, peers.clone());
+    let e = RaftAuthority::start(multi).await.err().expect("3 répliques sans clé acceptées").to_string();
+    assert!(e.contains("MESH_STATE_KEY_FILE"), "{e}");
+    for r in reps.iter_mut() {
+        if let Some(x) = r.raft.take() {
+            x.shutdown().await;
+        }
+    }
+}
+
+async fn tmp_replica() -> PathBuf {
+    env_key();
+    let a = tmp();
+    mesh_node::init_mesh(&a, &InitOptions { mesh_name: "x".into(), cidr: "10.74.0.0/16".parse().unwrap(), node_name: "solo".into(), listen_port: 51820, routes: vec![] }).unwrap();
+    a
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn autorite_unique_importee_sans_cle_comme_avant() {
+    // Un mesh à une seule réplique fonctionne sans clé d'état, magasin en clair, état existant importé.
+    let a = tmp_replica().await;
+    enroll(&a, &tmp(), "avant", &[]);
+    let peers = Arc::new(Mutex::new(Vec::new()));
+    let r = RaftAuthority::start(settings(&a, free_port(), None, 1, true, peers)).await.unwrap();
+    wait("leader", 15, || r.is_leader()).await;
+    let d = a.clone();
+    tokio::task::spawn_blocking(move || portal_enroll(&d, "apres")).await.unwrap().unwrap();
+    assert!(ipam_has(&a, "avant") && ipam_has(&a, "apres"));
+    assert!(!mesh_crypto::atrest::is_sealed(&std::fs::read(a.join("raft/raft.state")).unwrap()));
+    assert_eq!(raft_id(&r_node(&a)), r.id());
+    r.shutdown().await;
+}
+
+fn r_node(dir: &Path) -> NodeId {
+    mesh_node::load(dir).unwrap().config.node_id
+}

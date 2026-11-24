@@ -44,6 +44,9 @@ pub struct EngineConfig {
     pub internal_cidrs: Vec<ipnet::Ipv4Net>,
     /// Relais WSS hébergé par CE nœud (démon avec `MESH_RELAY_WS=on`).
     pub relay_out: Option<Arc<dyn RelayOut>>,
+    /// Réplique d'autorité (Contrats v11) : clé d'autorité qui signe JoinResponse et RenewResponse à la place de l'identité du nœud
+    /// (chaque réplique garde sa propre identité de nœud). Absent : l'identité du nœud signe (autorité unique, membres).
+    pub authority_signer: Option<Arc<mesh_crypto::DeviceIdentity>>,
 }
 
 pub enum EngineCmd {
