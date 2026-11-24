@@ -54,6 +54,9 @@ pub struct NodeConfig {
     /// (rétro-compatible ; 30 jours = 2 592 000 est recommandé, le renouvellement est automatique).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert_ttl_secs: Option<u64>,
+    /// URL du relais WSS (Contrats v8), déduite du lien d'enrôlement ; `MESH_RELAY_URL` l'emporte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -216,6 +219,7 @@ fn ensure_node_config(dir: &Path, name: &str, port: u16) -> Result<NodeConfig> {
             seeds: vec![],
             persistent_keepalive: default_keepalive(),
             cert_ttl_secs: None,
+            relay_url: None,
         }
     };
     write_toml(&path, &cfg)?;
@@ -933,12 +937,26 @@ pub async fn join_with_url(dir: &Path, url: &str, node_name: &str, listen_port: 
     check_bundle_authority(&bundle, &link.ak)?;
     let cert = apply_bundle(dir, &bundle)?;
     add_seeds(dir, extra_seeds)?;
+    if let Some(u) = relay_url_from_base(&link.base) {
+        let path = dir.join(NODE_FILE);
+        if let Ok(mut c) = read_toml::<NodeConfig>(&path) {
+            c.relay_url = Some(u);
+            let _ = write_toml(&path, &c);
+        }
+    }
     if via_lan && let Some(lan) = link.lan {
         // Le relais LAN est un membre du mesh : premier pair à contacter (les seeds de l'autorité
         // peuvent être injoignables d'ici ; ses hints nous feront découvrir le reste).
         add_seeds(dir, &[format!("{}:{}", lan.ip(), link.lan_udp_port)])?;
     }
     Ok(cert)
+}
+
+/// `https://hôte[:port]` -> `wss://hôte[:port]/relay` (idem `http` -> `ws`).
+pub fn relay_url_from_base(base: &str) -> Option<String> {
+    let b = base.trim_end_matches('/');
+    let u = if let Some(r) = b.strip_prefix("https://") { format!("wss://{r}") } else { format!("ws://{}", b.strip_prefix("http://")?) };
+    Some(format!("{u}/relay"))
 }
 
 /// Rejoint un mesh à partir d'une invitation : contacte les seeds en UDP.
@@ -1179,6 +1197,8 @@ impl LoadedNode {
             revocations: self.revocations.clone(),
             persist: Some(Arc::new(NodeStore::new(self.dir.clone()))),
             commands: None,
+            relay_url: std::env::var("MESH_RELAY_URL").ok().filter(|s| !s.trim().is_empty()).or_else(|| self.config.relay_url.clone()),
+            relay_out: None,
         }
     }
 }

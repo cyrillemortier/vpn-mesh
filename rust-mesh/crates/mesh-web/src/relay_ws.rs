@@ -178,17 +178,23 @@ impl RelayHub {
         }
     }
 
-    /// Livre une trame `[src][charge]` : à un client de ce relais, sinon au crochet `forward`. Jamais bloquant.
-    pub fn deliver(&self, dest: NodeId, src: NodeId, payload: &[u8]) -> bool {
+    /// Livre une trame à un client accroché à CE relais seulement (jamais de crochet : évite les boucles avec le moteur).
+    pub fn deliver_local(&self, dest: NodeId, src: NodeId, payload: &[u8]) -> bool {
         let local = {
             let s = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             s.get(&dest).and_then(|l| l.first().map(|(_, tx)| tx.clone()))
         };
-        if let Some(tx) = local {
-            let mut f = Vec::with_capacity(NODE_ID_LEN + payload.len());
-            f.extend_from_slice(&src.0);
-            f.extend_from_slice(payload);
-            return tx.try_send(f).is_ok(); // file pleine : trame perdue (le transport sous-jacent est non fiable)
+        let Some(tx) = local else { return false };
+        let mut f = Vec::with_capacity(NODE_ID_LEN + payload.len());
+        f.extend_from_slice(&src.0);
+        f.extend_from_slice(payload);
+        tx.try_send(f).is_ok() // file pleine : trame perdue (le transport sous-jacent est non fiable)
+    }
+
+    /// Livre une trame `[src][charge]` : à un client de ce relais, sinon au crochet `forward` (moteur / mesh).
+    pub fn deliver(&self, dest: NodeId, src: NodeId, payload: &[u8]) -> bool {
+        if self.deliver_local(dest, src, payload) {
+            return true;
         }
         let fwd = self.forward.lock().unwrap_or_else(|e| e.into_inner()).clone();
         fwd.is_some_and(|f| f(dest, src, payload.to_vec()))

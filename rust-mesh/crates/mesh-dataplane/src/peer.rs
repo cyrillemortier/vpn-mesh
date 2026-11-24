@@ -50,7 +50,14 @@ pub struct Shared {
     /// Dernier handshake mené à terme (0 = jamais). Indépendant de l'état interne de boringtun,
     /// dont l'âge disparaît quand la session expire ou n'est pas encore « courante ».
     last_handshake: AtomicU64,
+    /// Adresse virtuelle (socket local du relais) de ce pair, si le relais est disponible.
+    relay_ep: Mutex<Option<SocketAddr>>,
+    /// Dernière réception authentifiée par un chemin DIRECT (hors relais).
+    last_direct_rx: AtomicU64,
 }
+
+/// Un chemin direct vivant (réception authentifiée depuis moins de ce délai) n'est pas supplanté par le relais.
+pub const DIRECT_ALIVE: Duration = Duration::from_secs(5);
 
 impl Shared {
     pub fn new(tunn: Tunn) -> Self {
@@ -60,7 +67,21 @@ impl Shared {
             last_seen: AtomicU64::new(0),
             last_wg_rx: AtomicU64::new(0),
             last_handshake: AtomicU64::new(0),
+            relay_ep: Mutex::new(None),
+            last_direct_rx: AtomicU64::new(0),
         }
+    }
+    pub fn relay_ep(&self) -> Option<SocketAddr> {
+        *self.relay_ep.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub fn set_relay_ep(&self, e: Option<SocketAddr>) {
+        *self.relay_ep.lock().unwrap_or_else(|e| e.into_inner()) = e;
+    }
+    pub fn last_direct_rx(&self) -> Option<Instant> {
+        unstamp(self.last_direct_rx.load(Ordering::Relaxed))
+    }
+    pub fn direct_alive(&self, now: Instant) -> bool {
+        self.last_direct_rx().is_some_and(|t| now.saturating_duration_since(t) < DIRECT_ALIVE)
     }
     pub fn tunn(&self) -> MutexGuard<'_, Tunn> {
         self.tunn.lock().unwrap_or_else(|e| e.into_inner())
@@ -92,7 +113,16 @@ impl Shared {
         let s = stamp(now);
         self.last_wg_rx.store(s, Ordering::Relaxed);
         self.last_seen.store(s, Ordering::Relaxed);
+        let relay = self.relay_ep();
+        let via_relay = relay == Some(src);
+        let direct_alive = self.direct_alive(now);
+        if !via_relay {
+            self.last_direct_rx.store(s, Ordering::Relaxed);
+        }
         let mut ep = self.endpoint.lock().unwrap_or_else(|e| e.into_inner());
+        if via_relay && direct_alive && ep.is_some() {
+            return false; // le chemin direct vit : le relais ne le supplante pas
+        }
         if *ep != Some(src) {
             *ep = Some(src);
             true
@@ -125,6 +155,11 @@ pub struct Peer {
     /// Liens annoncés par ce pair dans son dernier Hello valide, et leur horodatage.
     pub links: Vec<LinkInfo>,
     pub links_at: Option<Instant>,
+    pub born: Instant,
+    /// Nœuds accrochés au relais WSS de ce pair (annoncés dans son Hello).
+    pub relay_clients: Vec<NodeId>,
+    /// Dernière tentative de passage en direct (limite de débit).
+    pub last_upgrade: Option<Instant>,
 }
 
 /// Endpoint plausible (ni port 0, ni adresse non spécifiée/multicast).
@@ -144,6 +179,9 @@ impl Peer {
             up: false,
             links: Vec::new(),
             links_at: None,
+            born: Instant::now(),
+            relay_clients: Vec::new(),
+            last_upgrade: None,
         }
     }
 

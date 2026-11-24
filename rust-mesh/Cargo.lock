@@ -1251,16 +1251,21 @@ version = "0.2.1"
 dependencies = [
  "anyhow",
  "boringtun",
+ "futures-util",
  "ipnet",
  "libc",
  "mesh-core",
  "mesh-crypto",
  "mesh-proto",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
  "tracing",
  "tun-rs",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -2171,6 +2176,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "tokio-rustls"
+version = "0.26.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
+dependencies = [
+ "rustls",
+ "tokio",
 ]
 
 [[package]]

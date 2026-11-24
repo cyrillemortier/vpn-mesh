@@ -28,7 +28,23 @@ use crate::{EngineConfig, RouteSink};
 pub trait PacketIo {
     fn udp(&mut self, dst: SocketAddr, data: &[u8]);
     fn tun(&mut self, data: &[u8]);
+    /// Relais (Contrats v8) : livre `payload` venant de `src` au socket virtuel de ce nœud (traité comme reçu du relais).
+    fn relay_inject(&mut self, _src: NodeId, _payload: &[u8]) {}
+    /// Livre une trame à un client accroché au relais WSS de CE nœud ; faux s'il n'y est pas.
+    fn relay_hub_deliver(&mut self, _dest: NodeId, _src: NodeId, _payload: &[u8]) -> bool {
+        false
+    }
+    /// Envoie une trame au relais WSS distant (client) ; faux si la connexion n'est pas établie.
+    fn relay_wss(&mut self, _dest: NodeId, _payload: &[u8]) -> bool {
+        false
+    }
 }
+
+/// Destinataire spécial : « n'importe quel nœud du relais » (amorçage d'un client sans pair connu).
+pub const RELAY_ANY: NodeId = NodeId([0; 16]);
+/// Sans réception directe depuis ce délai, le trafic bascule sur le relais.
+pub const RELAY_AFTER: Duration = Duration::from_secs(8);
+const CARRIER_TTL: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -84,6 +100,16 @@ pub struct State {
     self_revoked: Option<String>,
     renew_next: Instant,
     renew_backoff: u64,
+    /// Relais (Contrats v8) : adresse virtuelle -> nœud, nœud -> adresse virtuelle, connexion WSS établie.
+    relay_addrs: HashMap<SocketAddr, NodeId>,
+    relay_eps: HashMap<NodeId, SocketAddr>,
+    relay_up: bool,
+    /// Nœud porteur (pod) par lequel passent les trames d'un nœud distant, appris des RelayFrame reçues.
+    carriers: HashMap<NodeId, (NodeId, Instant)>,
+    /// Clients accrochés à notre relais WSS (annoncés dans le Hello).
+    my_relay_clients: Vec<NodeId>,
+    relay_probed: HashMap<NodeId, Instant>,
+    relay_boot: Instant,
 }
 
 /// Fusionne liens locaux et liens annoncés en arêtes dédupliquées (a < b) ; le local l'emporte.
@@ -114,6 +140,7 @@ pub fn build_topology(
             let path = match l.1 {
                 LINK_LAN => "lan",
                 LINK_INTERNET => "internet",
+                mesh_proto::LINK_RELAY => "relay",
                 _ => "inconnu",
             };
             put(*from, l.0, path, l.2, "annonce");
@@ -191,6 +218,13 @@ impl State {
             self_revoked,
             renew_next: Instant::now(),
             renew_backoff: RENEW_BACKOFF_MIN,
+            relay_addrs: HashMap::new(),
+            relay_eps: HashMap::new(),
+            relay_up: false,
+            carriers: HashMap::new(),
+            my_relay_clients: Vec::new(),
+            relay_probed: HashMap::new(),
+            relay_boot: Instant::now() - Duration::from_secs(60),
         })
     }
 
@@ -216,12 +250,147 @@ impl State {
         }
     }
 
+    // ------------------------------------------------------------ relais
+
+    pub fn peer_ids(&self) -> Vec<NodeId> {
+        self.peers.keys().copied().collect()
+    }
+
+    pub fn node_id(&self) -> NodeId {
+        self.node_id
+    }
+
+    pub fn is_relay_addr(&self, a: &SocketAddr) -> bool {
+        self.relay_addrs.contains_key(a)
+    }
+
+    /// Enregistre l'adresse virtuelle (socket local du relais) d'un nœud distant.
+    pub fn register_relay_shim(&mut self, id: NodeId, addr: SocketAddr) {
+        self.relay_addrs.insert(addr, id);
+        self.relay_eps.insert(id, addr);
+        if let Some(p) = self.peers.get(&id) {
+            p.shared.set_relay_ep(Some(addr));
+        }
+    }
+
+    pub fn set_relay_up(&mut self, up: bool) {
+        if up != self.relay_up {
+            info!(up, "relais WSS");
+        }
+        self.relay_up = up;
+    }
+
+    pub fn set_my_relay_clients(&mut self, v: Vec<NodeId>) {
+        self.my_relay_clients = v;
+    }
+
+    /// Chemin affiché pour un endpoint : `relay` pour une adresse virtuelle.
+    fn path_of(&self, ep: Option<SocketAddr>) -> &'static str {
+        match ep {
+            Some(a) if self.relay_addrs.contains_key(&a) => "relay",
+            other => path_kind(other),
+        }
+    }
+
+    /// Pair par lequel passer pour joindre `dest` : porteur appris, sinon pair qui annonce `dest` dans son Hello.
+    fn carrier_for(&self, dest: &NodeId) -> Option<NodeId> {
+        let now = Instant::now();
+        if let Some((c, t)) = self.carriers.get(dest)
+            && now.saturating_duration_since(*t) < CARRIER_TTL
+            && self.peers.contains_key(c)
+        {
+            return Some(*c);
+        }
+        self.peers.values().find(|p| p.relay_clients.contains(dest) && p.endpoint().is_some()).map(|p| p.node_id)
+    }
+
+    /// Envoie une trame `src -> dest` portée par le pair `carrier` (UDP du mesh, enveloppe signée).
+    fn send_relay_frame<I: PacketIo>(&mut self, carrier: NodeId, src: NodeId, dest: NodeId, payload: &[u8], io: &mut I) -> bool {
+        let Some(ep) = self.peers.get(&carrier).and_then(|p| p.endpoint()) else { return false };
+        let ts = self.next_ts();
+        let f = mesh_proto::RelayFrame { src, dest, payload: mesh_core::ByteBuf(payload.to_vec()) };
+        match mesh_proto::encode_relay_frame(&self.identity, self.node_id, ts, &f) {
+            Ok(pkt) => {
+                io.udp(ep, &pkt);
+                true
+            }
+            Err(e) => {
+                debug!(error = %e, "encode RelayFrame");
+                false
+            }
+        }
+    }
+
+    /// Paquet écrit par ce nœud vers l'adresse virtuelle de `dest` : choisit le transport.
+    pub fn route_out<I: PacketIo>(&mut self, dest: NodeId, data: &[u8], io: &mut I) {
+        let me = self.node_id;
+        if io.relay_hub_deliver(dest, me, data) {
+            return;
+        }
+        if io.relay_wss(dest, data) {
+            return;
+        }
+        if let Some(c) = self.carrier_for(&dest) {
+            self.send_relay_frame(c, me, dest, data, io);
+        }
+    }
+
+    /// Trame venant d'un client accroché à NOTRE relais WSS (commande du démon).
+    pub fn forward_from_client<I: PacketIo>(&mut self, src: NodeId, dest: NodeId, payload: &[u8], io: &mut I) {
+        if dest == self.node_id || dest == RELAY_ANY {
+            io.relay_inject(src, payload);
+        } else if self.peers.get(&dest).is_some_and(|p| p.endpoint().is_some()) {
+            self.send_relay_frame(dest, src, dest, payload, io);
+        } else if let Some(c) = self.peers.values().find(|p| p.relay_clients.contains(&dest) && p.endpoint().is_some()).map(|p| p.node_id) {
+            self.send_relay_frame(c, src, dest, payload, io);
+        }
+    }
+
+    fn on_relay_frame<I: PacketIo>(&mut self, src_addr: SocketAddr, data: &[u8], io: &mut I) {
+        let peers = &self.peers;
+        let Ok((carrier, f)) =
+            mesh_proto::open_relay_frame(data, mesh_core::now_millis(), |id| peers.get(id).map(|p| p.cert.identity_key))
+        else {
+            debug!(%src_addr, "RelayFrame rejetée");
+            return;
+        };
+        if f.dest == self.node_id {
+            self.carriers.insert(f.src, (carrier, Instant::now()));
+            io.relay_inject(f.src, &f.payload.0);
+        } else {
+            // Un seul saut : on ne relaie qu'aux clients de NOTRE relais WSS.
+            io.relay_hub_deliver(f.dest, f.src, &f.payload.0);
+        }
+    }
+
+    /// Bascule sur le relais quand aucun trafic direct authentifié n'est arrivé depuis `RELAY_AFTER`.
+    fn relay_fallback(&mut self, now: Instant) {
+        if !self.relay_up {
+            return;
+        }
+        for p in self.peers.values() {
+            let Some(rep) = p.shared.relay_ep() else { continue };
+            if p.endpoint() == Some(rep) {
+                continue;
+            }
+            let silent = p.shared.last_direct_rx().map_or(now.saturating_duration_since(p.born) > RELAY_AFTER, |t| now.saturating_duration_since(t) > RELAY_AFTER);
+            if silent {
+                info!(peer = %p.node_id.short(), "aucun trafic direct : bascule sur le relais");
+                p.shared.set_endpoint(Some(rep));
+            }
+        }
+    }
+
     pub fn set_seed_addrs(&mut self, a: Vec<SocketAddr>) {
         self.seed_addrs = a;
     }
 
     pub fn set_local_endpoints(&mut self, a: Vec<SocketAddr>) {
         self.local_eps = a;
+    }
+
+    pub fn any_relayed(&self) -> bool {
+        self.peers.values().any(|p| p.shared.relay_ep().is_some() && p.endpoint() == p.shared.relay_ep())
     }
 
     pub fn any_connected(&self) -> bool {
@@ -436,6 +605,10 @@ impl State {
             }
             Some(mesh_proto::Kind::RenewResponse) => {
                 self.on_renew_response(data);
+                return;
+            }
+            Some(mesh_proto::Kind::RelayFrame) => {
+                self.on_relay_frame(src, data, io);
                 return;
             }
             _ => return,
@@ -685,7 +858,10 @@ impl State {
             debug!(peer = %sender.short(), "mesh_ip invalide");
             return;
         }
-        if let Some(a) = hello.observed_addr {
+        let via_relay = self.is_relay_addr(&src);
+        if let Some(a) = hello.observed_addr
+            && !via_relay
+        {
             self.note_observed(a);
         }
         self.punch.remove(&src);
@@ -708,7 +884,9 @@ impl State {
                 info!(peer = %sender.short(), name = %cert.name, ip = %cert.mesh_ip, "nouveau pair");
                 self.by_index.insert(index, sender);
                 self.by_wg.insert(cert.wg_key.0, sender);
-                self.peers.insert(sender, Peer::new(cert, index, tunn));
+                let peer = Peer::new(cert, index, tunn);
+                peer.shared.set_relay_ep(self.relay_eps.get(&sender).copied());
+                self.peers.insert(sender, peer);
                 fresh = true;
                 self.refresh_routes();
             }
@@ -725,6 +903,7 @@ impl State {
                     let ep = old.shared.endpoint();
                     old.shared = Arc::new(Shared::new(tunn));
                     old.shared.set_endpoint(ep);
+                    old.shared.set_relay_ep(self.relay_eps.get(&sender).copied());
                     old.allowed = crate::routing::allowed_ips(&cert);
                     old.cert = cert;
                     fresh = true;
@@ -745,9 +924,33 @@ impl State {
         {
             let Some(peer) = self.peers.get_mut(&sender) else { return };
             let active = peer.endpoint_active(now);
-            peer.add_candidate(src);
+            if !via_relay {
+                peer.add_candidate(src);
+            }
             for e in hello.local_endpoints.iter().take(MAX_ENDPOINTS) {
                 peer.add_candidate(*e);
+            }
+            peer.relay_clients = hello.relay_clients.iter().take(64).copied().collect();
+            // Perçage coordonné : un Hello reçu par le relais révèle les endpoints publics du pair ; on les
+            // sonde tout de suite (le pair fait de même en recevant le nôtre : envoi quasi simultané).
+            if via_relay {
+                for e in hello.local_endpoints.iter().take(MAX_ENDPOINTS) {
+                    if valid_endpoint(e) && !self.local_eps.contains(e) {
+                        self.punch.add(*e, now);
+                    }
+                }
+            }
+            // Un Hello DIRECT alors que le trafic passe par le relais : on tente le handshake direct.
+            let on_relay = peer.shared.relay_ep().is_some() && peer.endpoint() == peer.shared.relay_ep();
+            if !via_relay
+                && on_relay
+                && peer.last_upgrade.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(3))
+            {
+                peer.last_upgrade = Some(now);
+                if let TunnResult::WriteToNetwork(d) = peer.shared.tunn().format_handshake_initiation(out, false) {
+                    info!(peer = %sender.short(), endpoint = %src, "chemin direct possible : handshake direct");
+                    io.udp(src, d);
+                }
             }
             if !active {
                 if peer.endpoint() != Some(src) {
@@ -781,9 +984,30 @@ impl State {
                 self.punch.add(a, now);
             }
         }
+        // Pairs inconnus cités en hints : on les sonde par le relais (Hello opaque, 10 s entre deux essais par nœud).
+        if self.relay_up {
+            let unknown: Vec<NodeId> = hello
+                .hints
+                .iter()
+                .take(MAX_HINTS)
+                .map(|h| h.node_id)
+                .filter(|id| *id != self.node_id && !self.peers.contains_key(id))
+                .collect();
+            for id in unknown {
+                if self.relay_probed.get(&id).is_none_or(|t| now.saturating_duration_since(*t) >= Duration::from_secs(10)) {
+                    self.relay_probed.insert(id, now);
+                    if let Some(pkt) = self.build_hello(false, None) {
+                        io.relay_wss(id, &pkt);
+                    }
+                }
+            }
+            if self.relay_probed.len() > 256 {
+                self.relay_probed.retain(|_, t| now.saturating_duration_since(*t) < Duration::from_secs(60));
+            }
+        }
 
         if !hello.reply
-            && let Some(pkt) = self.build_hello(true, Some(src)) {
+            && let Some(pkt) = self.build_hello(true, if via_relay { None } else { Some(src) }) {
                 io.udp(src, &pkt);
             }
     }
@@ -840,7 +1064,7 @@ impl State {
             .filter(|p| p.endpoint_active(now))
             .take(MAX_HINTS)
             .map(|p| {
-                let mut eps: Vec<SocketAddr> = p.endpoint().into_iter().collect();
+                let mut eps: Vec<SocketAddr> = p.endpoint().into_iter().filter(|e| !self.relay_addrs.contains_key(e)).collect();
                 for c in &p.candidates {
                     if !eps.contains(c) {
                         eps.push(*c);
@@ -855,7 +1079,7 @@ impl State {
             .into_iter()
             .take(MAX_LINKS)
             .map(|(id, path, rtt)| {
-                LinkInfo(id, match path { "lan" => LINK_LAN, "internet" => LINK_INTERNET, _ => LINK_UNKNOWN }, rtt)
+                LinkInfo(id, match path { "lan" => LINK_LAN, "internet" => LINK_INTERNET, "relay" => mesh_proto::LINK_RELAY, _ => LINK_UNKNOWN }, rtt)
             })
             .collect();
         let msg = Hello {
@@ -866,6 +1090,7 @@ impl State {
             hints,
             crl_version: self.crl.version,
             links,
+            relay_clients: self.my_relay_clients.iter().take(64).copied().collect(),
         };
         let ts = self.next_ts();
         match mesh_proto::encode_hello(&self.identity, self.node_id, ts, msg) {
@@ -891,7 +1116,8 @@ impl State {
             if let Some(ep) = p.endpoint() {
                 push(ep, &mut targets);
             }
-            if !p.endpoint_active(now) {
+            let on_relay = p.shared.relay_ep().is_some() && p.endpoint() == p.shared.relay_ep();
+            if !p.endpoint_active(now) || on_relay {
                 for c in &p.candidates {
                     push(*c, &mut targets);
                 }
@@ -904,12 +1130,18 @@ impl State {
             push(*a, &mut targets);
         }
         targets.retain(|a| !self.local_eps.contains(a));
-        if targets.is_empty() {
+        // Amorçage par le relais WSS : aucun pair connu ou aucun pair ne répond en direct.
+        let boot = self.relay_up && !self.any_connected() && now.saturating_duration_since(self.relay_boot) >= Duration::from_secs(2);
+        if targets.is_empty() && !boot {
             return;
         }
         if let Some(pkt) = self.build_hello(false, None) {
             for t in targets {
                 io.udp(t, &pkt);
+            }
+            if boot {
+                self.relay_boot = now;
+                io.relay_wss(RELAY_ANY, &pkt);
             }
         }
     }
@@ -917,6 +1149,7 @@ impl State {
     pub fn on_timer<I: PacketIo>(&mut self, out: &mut [u8], io: &mut I) {
         let now = Instant::now();
         self.wg_rl.reset_count();
+        self.relay_fallback(now);
         for p in self.peers.values_mut() {
             let timer = p.shared.tunn().update_timers(out);
             match timer {
@@ -979,7 +1212,7 @@ impl State {
             .filter_map(|p| {
                 let (hs, _, _, _, rtt) = p.shared.tunn().stats();
                 let age = handshake_age(hs, p.shared.last_handshake(), now)?;
-                (age < crate::peer::LINK_FRESH).then(|| (p.node_id, path_kind(p.endpoint()), rtt))
+                (age < crate::peer::LINK_FRESH).then(|| (p.node_id, self.path_of(p.endpoint()), rtt))
             })
             .collect();
         v.sort_by_key(|l| l.0);
@@ -1004,7 +1237,8 @@ impl State {
                     node_id: p.node_id.to_string(),
                     name: p.cert.name.clone(),
                     mesh_ip: Some(p.cert.mesh_ip),
-                    endpoint: p.endpoint(),
+                    endpoint: p.endpoint().filter(|e| !self.relay_addrs.contains_key(e)),
+                    path: self.path_of(p.endpoint()).to_string(),
                     state: state.to_string(),
                     last_handshake_secs: handshake_age(hs, p.shared.last_handshake(), now).map(|d| d.as_secs()),
                     tx_bytes: tx as u64,
@@ -1156,6 +1390,8 @@ mod tests {
                 revocations: None,
                 persist: None,
                 commands: None,
+                relay_url: None,
+                relay_out: None,
             };
             let st = State::new(cfg, Arc::new(NoRoutes), port, vec![addr]).unwrap();
             Node { st, io: TestIo::default(), addr }
@@ -1400,7 +1636,7 @@ mod tests {
             mesh: mesh.clone(), node_id: nid, identity: Arc::new(id), wg,
             cert: mesh_crypto::sign_cert(&auth, &cert).unwrap(), seeds: vec![], persistent_keepalive: 0,
             status_file: None, admission: None, revocations: Some(crl(&auth, &mesh, 1, &[nid])),
-            persist: None, commands: None,
+            persist: None, commands: None, relay_url: None, relay_out: None,
         };
         let st = State::new(cfg, Arc::new(NoRoutes), 1, vec![]).unwrap();
         assert_eq!(st.self_revoked(), Some("test"));

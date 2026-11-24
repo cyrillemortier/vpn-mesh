@@ -83,6 +83,9 @@ pub struct PeerStatus {
     pub rx_bytes: u64,
     pub rtt_ms: Option<u32>,
     pub routes: Vec<Ipv4Net>,
+    /// `lan`, `internet`, `relay` ou `inconnu` (vide chez les anciens statuts : déduit de `endpoint`).
+    #[serde(default)]
+    pub path: String,
 }
 
 /// Écrit tmp puis renomme.

@@ -141,6 +141,7 @@ struct Daemon {
     cmd: Mutex<()>,
     /// État partagé (codes d'enrôlement) du portail HTTP et de l'API d'invitation par le mesh ; autorité seulement.
     portal: std::sync::Mutex<Option<Arc<mesh_web::PortalState>>>,
+relay_hub: std::sync::Mutex<Option<Arc<mesh_web::relay_ws::RelayHub>>>,
 }
 
 fn revoked_message(e: &mesh_core::RevokedEntry) -> String {
@@ -175,7 +176,27 @@ fn write_want_up(dir: &Path, want_up: bool) {
 impl Daemon {
     /// État partagé du portail / de l'API d'invitation ; `None` si ce nœud n'est pas l'autorité.
     /// `mesh_ip` : adresse du serveur mesh (URL de repli des liens quand `MESH_PUBLIC_URL` est absent).
-    fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_web::PortalState>> {
+    /// Relais WSS de ce nœud (`MESH_RELAY_WS=on` + `MESH_RELAY_ADDR`), créé une fois le mesh connu.
+fn relay_hub(&self) -> Option<Arc<mesh_web::relay_ws::RelayHub>> {
+if !self.env.relay_ws || self.env.relay_addr.is_none() {
+return None;
+}
+let mut g = self.relay_hub.lock().unwrap_or_else(|e| e.into_inner());
+if g.is_none() {
+match mesh_node::load(&self.dir) {
+Ok(n) => {
+let (dir2, mesh2) = (self.dir.clone(), n.mesh.clone());
+let is_revoked: Arc<dyn Fn(&mesh_core::NodeId) -> bool + Send + Sync> =
+Arc::new(move |id| mesh_node::load_revocations(&dir2, &mesh2).0.is_revoked(id));
+*g = Some(mesh_web::relay_ws::RelayHub::new(mesh_web::relay_ws::RelayWsConfig::new(n.mesh.authority_key, n.mesh.mesh_id, is_revoked)));
+}
+Err(e) => warn!(error = %e, "MESH_RELAY_WS : aucun mesh, relais WSS non démarré"),
+}
+}
+g.clone()
+}
+
+fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_web::PortalState>> {
         let mut g = self.portal.lock().unwrap_or_else(|e| e.into_inner());
         if g.is_none() {
             let cfg = match (&self.env.portal, mesh_ip) {
@@ -276,6 +297,13 @@ impl Daemon {
         let mut cfg = node.engine_config(Some(mesh_node::status_file(&self.dir)));
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         cfg.commands = Some(cmd_rx);
+        if let Some(hub) = self.relay_hub() {
+            let tx = cmd_tx.clone();
+            hub.set_forward(Arc::new(move |dest, src, payload| {
+                tx.send(mesh_dataplane::EngineCmd::RelayFromClient { src, dest, payload }).is_ok()
+            }));
+            cfg.relay_out = Some(Arc::new(HubOut(hub)));
+        }
         let (status_tx, status_rx) = watch::channel(Status::default());
         let (stop_tx, stop_rx) = watch::channel(false);
 
@@ -574,6 +602,7 @@ pub async fn run(opts: DaemonOptions, mut shutdown: watch::Receiver<bool>) -> Re
         inner: Mutex::new(Inner { st: St::Stopped, engine: None, generation: 0, joining: None, join_error: None }),
         cmd: Mutex::new(()),
         portal: std::sync::Mutex::new(None),
+        relay_hub: std::sync::Mutex::new(None),
     });
 
     // IPC d'abord : les clients peuvent interroger l'état pendant l'amorçage.
@@ -650,22 +679,7 @@ pub async fn run(opts: DaemonOptions, mut shutdown: watch::Receiver<bool>) -> Re
         let status_path = mesh_node::status_file(&dir);
         let port = env.web_port.unwrap_or(DEFAULT_WEB_PORT);
         let authority: mesh_web::relay::AuthorityAddr = Arc::new(move || authority_from_status_file(&status_path, port));
-        let hub = if env.relay_ws {
-            match mesh_node::load(&dir) {
-                Ok(n) => {
-                    let (dir2, mesh2) = (dir.clone(), n.mesh.clone());
-                    let is_revoked: Arc<dyn Fn(&mesh_core::NodeId) -> bool + Send + Sync> =
-                        Arc::new(move |id| mesh_node::load_revocations(&dir2, &mesh2).0.is_revoked(id));
-                    Some(mesh_web::relay_ws::RelayHub::new(mesh_web::relay_ws::RelayWsConfig::new(n.mesh.authority_key, n.mesh.mesh_id, is_revoked)))
-                }
-                Err(e) => {
-                    warn!(error = %e, "MESH_RELAY_WS : aucun mesh, relais WSS non démarré");
-                    None
-                }
-            }
-        } else {
-            None
-        };
+        let hub = d.relay_hub();
         match tokio::net::TcpListener::bind(&addr).await {
             Ok(l) => {
                 tokio::spawn(async move {
@@ -707,4 +721,16 @@ pub async fn run(opts: DaemonOptions, mut shutdown: watch::Receiver<bool>) -> Re
     d.stop().await;
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ipc).await;
     res
+}
+
+/// Pont entre le relais WSS de ce nœud et le moteur.
+struct HubOut(Arc<mesh_web::relay_ws::RelayHub>);
+
+impl mesh_dataplane::RelayOut for HubOut {
+    fn deliver(&self, dest: mesh_core::NodeId, src: mesh_core::NodeId, payload: &[u8]) -> bool {
+        self.0.deliver_local(dest, src, payload)
+    }
+    fn attached(&self) -> Vec<mesh_core::NodeId> {
+        self.0.attached_nodes()
+    }
 }

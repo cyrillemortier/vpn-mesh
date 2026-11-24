@@ -34,6 +34,8 @@ pub const MAX_HELLO_BYTES: usize = 1200;
 pub const LINK_UNKNOWN: u8 = 0;
 pub const LINK_LAN: u8 = 1;
 pub const LINK_INTERNET: u8 = 2;
+/// Lien porté par un relais (WSS ou RelayFrame), Contrats v8.
+pub const LINK_RELAY: u8 = 3;
 /// Tolérance d'horloge pour les messages de contrôle.
 pub const MAX_CLOCK_SKEW_MS: u64 = 120_000;
 
@@ -80,6 +82,8 @@ pub enum Message {
     Revocations(SignedRevocationList),
     RenewRequest(RenewRequest),
     RenewResponse(RenewResult),
+    /// Trame opaque relayée entre deux nœuds par un troisième (Contrats v8).
+    RelayFrame(RelayFrame),
 }
 
 /// Demande de renouvellement : le certificat COURANT du nœud ; l'enveloppe est signée
@@ -121,6 +125,7 @@ pub enum Kind {
     Revocations,
     RenewRequest,
     RenewResponse,
+    RelayFrame,
 }
 
 /// Type du message d'un paquet de contrôle, SANS aucune vérification
@@ -137,6 +142,7 @@ pub fn peek_kind(packet: &[u8]) -> Option<Kind> {
         Message::Revocations(_) => Some(Kind::Revocations),
         Message::RenewRequest(_) => Some(Kind::RenewRequest),
         Message::RenewResponse(_) => Some(Kind::RenewResponse),
+        Message::RelayFrame(_) => Some(Kind::RelayFrame),
     }
 }
 
@@ -164,6 +170,46 @@ pub struct Hello {
     /// Absent chez les nœuds 0.1.0 (qui ignorent aussi ce champ).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<LinkInfo>,
+    /// Nœuds accrochés au relais WSS de l'émetteur (Contrats v8) : permet aux autres pods de leur router des trames.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relay_clients: Vec<NodeId>,
+}
+
+/// Trame opaque (paquet WireGuard ou Hello) de `src` à `dest`, portée par l'émetteur de l'enveloppe.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RelayFrame {
+    pub src: NodeId,
+    pub dest: NodeId,
+    pub payload: ByteBuf,
+}
+
+pub const MAX_RELAY_PAYLOAD: usize = 2048;
+
+pub fn encode_relay_frame(identity: &DeviceIdentity, sender: NodeId, ts_ms: u64, f: &RelayFrame) -> Result<Vec<u8>> {
+    encode(identity, sender, ts_ms, &Message::RelayFrame(f.clone()))
+}
+
+/// Vérifie une trame relayée, de la moins coûteuse à la plus coûteuse : taille, magique/décodage, horodatage,
+/// émetteur connu (`key_of` donne la clé d'identité d'un pair DÉJÀ vérifié, `None` = inconnu -> rejet), taille de la charge, puis signature.
+pub fn open_relay_frame(
+    packet: &[u8],
+    now_ms: u64,
+    key_of: impl Fn(&NodeId) -> Option<Key32>,
+) -> Result<(NodeId, RelayFrame)> {
+    if packet.len() > MAX_RELAY_PAYLOAD + 256 {
+        return Err(ProtoError::Decode("trame trop grande".into()));
+    }
+    let (env, msg) = open_envelope(packet, now_ms)?;
+    let Message::RelayFrame(f) = msg else {
+        return Err(ProtoError::Decode("RelayFrame attendu".into()));
+    };
+    let key = key_of(&env.sender).ok_or(ProtoError::SenderMismatch)?;
+    if f.payload.0.len() > MAX_RELAY_PAYLOAD {
+        return Err(ProtoError::Decode("charge trop grande".into()));
+    }
+    mesh_crypto::verify(&key, sig_context::CONTROL, &signed_bytes(&env.sender, env.timestamp_ms, &env.payload.0), &env.signature)
+        .map_err(|_| ProtoError::BadSignature)?;
+    Ok((env.sender, f))
 }
 
 /// Lien annoncé : `(node_id du pair, chemin LINK_*, RTT en ms)`. Encodé en tableau CBOR (~23 o).
@@ -499,6 +545,7 @@ mod tests {
             hints: vec![PeerHint { node_id: NodeId([7; 16]), endpoints: vec![] }],
             crl_version: 0,
             links: vec![],
+            relay_clients: vec![],
         })
     }
 

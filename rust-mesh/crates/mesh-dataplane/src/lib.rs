@@ -3,6 +3,7 @@
 mod engine;
 mod peer;
 mod pump;
+mod relay;
 mod routing;
 mod state;
 mod status;
@@ -13,6 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub use engine::Engine;
+pub use relay::RelayOut;
 pub use status::{Edge, PeerStatus, Status, path_kind};
 
 pub struct EngineConfig {
@@ -32,11 +34,17 @@ pub struct EngineConfig {
     pub persist: Option<Arc<dyn Persist>>,
     /// Commandes du démon vers le moteur (poussée d'une nouvelle liste sur l'autorité).
     pub commands: Option<tokio::sync::mpsc::UnboundedReceiver<EngineCmd>>,
+    /// URL du relais WSS (`wss://hôte/relay`, `MESH_RELAY_URL`) : chemin de repli sans UDP.
+    pub relay_url: Option<String>,
+    /// Relais WSS hébergé par CE nœud (démon avec `MESH_RELAY_WS=on`).
+    pub relay_out: Option<Arc<dyn RelayOut>>,
 }
 
 pub enum EngineCmd {
     /// Nouvelle liste (déjà signée et persistée par l'autorité) : l'appliquer et la pousser à tous les pairs.
     Revocations(mesh_core::SignedRevocationList),
+    /// Trame d'un client accroché à notre relais WSS, à destination d'un autre nœud (ou de nous : `dest` nul ou notre id).
+    RelayFromClient { src: mesh_core::NodeId, dest: mesh_core::NodeId, payload: Vec<u8> },
 }
 
 /// Stockage durable côté nœud (écrit avant d'appliquer, pour survivre à un redémarrage).
