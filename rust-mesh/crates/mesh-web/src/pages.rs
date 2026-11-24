@@ -40,7 +40,7 @@ function nodesOf(s){const m=new Map();m.set(s.node_id,{id:s.node_id,name:s.node_
 for(const p of s.peers)m.set(p.node_id,{id:p.node_id,name:p.name,ip:p.mesh_ip,self:false,p});
 for(const e of s.topology||[])for(const k of [e.a,e.b])if(!m.has(k))m.set(k,{id:k,name:k.slice(0,8),ip:null,self:false,far:true});
 return [...m.values()]}
-const col=e=>e.path=='lan'?'#16a34a':e.path=='internet'?'#2563eb':'#98a2b3';
+const col=e=>e.path=='lan'?'#16a34a':e.path=='internet'?'#2563eb':e.path=='relay'?'#d97706':'#98a2b3';
 function draw(s){last=s;const m=$('map');m.replaceChildren();const ns=nodesOf(s);if(!sel||!ns.some(n=>n.id==sel))sel=s.node_id;
 const cx=300,cy=165,n=ns.length;ns.forEach((o,i)=>{const a=2*Math.PI*i/Math.max(n,1)-Math.PI/2;o.x=cx+190*Math.cos(a);o.y=cy+120*Math.sin(a)});
 const by=new Map(ns.map(o=>[o.id,o]));const es=s.topology||[];
@@ -57,14 +57,14 @@ const h=document.createElement('strong');h.textContent=o.name+(o.ip?' ('+o.ip+')
 const es=(s.topology||[]).filter(e=>e.a==sel||e.b==sel);
 if(!es.length){const p=document.createElement('div');p.className='mut';p.textContent='aucun lien connu';d.appendChild(p);return}
 const ul=document.createElement('ul');for(const e of es){const q=by.get(e.a==sel?e.b:e.a),li=document.createElement('li');
-li.textContent=(q?q.name+(q.ip?' ('+q.ip+')':''):'?')+' · '+(e.path=='lan'?'LAN':e.path=='internet'?'Internet':'chemin inconnu')+(e.rtt_ms!=null?' · '+e.rtt_ms+' ms':'')+(e.source=='local'?'':' · annoncé par un pair');ul.appendChild(li)}d.appendChild(ul)}
+li.textContent=(q?q.name+(q.ip?' ('+q.ip+')':''):'?')+' · '+(e.path=='lan'?'LAN':e.path=='internet'?'Internet':e.path=='relay'?'Relais':'chemin inconnu')+(e.rtt_ms!=null?' · '+e.rtt_ms+' ms':'')+(e.source=='local'?'':' · annoncé par un pair');ul.appendChild(li)}d.appendChild(ul)}
 async function tick(){try{const s=await(await fetch('/api/status',{cache:'no-store'})).json(),now=Date.now()/1000;
 $('t').textContent='Nœud '+s.node_name+' — '+s.mesh_name;
 $('sub').textContent='IP mesh '+(s.mesh_ip||'—')+' · port UDP '+s.listen_port+' · '+s.peers.length+' pair(s)'+(s.cert_expires_at?' · certificat expire le '+new Date(s.cert_expires_at*1000).toLocaleDateString():'');
 const tb=$('peers');tb.replaceChildren();
 for(const p of s.peers){const o=prev[p.node_id];let dr=null,du=null;if(o&&now>o.t){dr=(p.rx_bytes-o.rx)/(now-o.t);du=(p.tx_bytes-o.tx)/(now-o.t);if(dr<0||du<0){dr=du=null}}
 prev[p.node_id]={t:now,rx:p.rx_bytes,tx:p.tx_bytes};
-const tr=document.createElement('tr');td(tr,p.name);td(tr,p.mesh_ip||'—','mono');td(tr,p.endpoint||'—','mono');td(tr,p.path=='lan'?'LAN':p.path=='internet'?'Internet':'—');
+const tr=document.createElement('tr');td(tr,p.name);td(tr,p.mesh_ip||'—','mono');td(tr,p.endpoint||'—','mono');td(tr,p.path=='lan'?'LAN':p.path=='internet'?'Internet':p.path=='relay'?'Relais':'—');
 td(tr,p.rtt_ms!=null?p.rtt_ms+' ms':'—');td(tr,p.last_handshake_secs!=null?'il y a '+p.last_handshake_secs+' s':'—',p.last_handshake_secs!=null&&p.last_handshake_secs<180?'ok':'warn');
 td(tr,fb(p.rx_bytes));td(tr,fb(p.tx_bytes));td(tr,fr(dr));td(tr,fr(du));tb.appendChild(tr)}
 draw(s)}catch(e){$('sub').textContent='statut indisponible'}}

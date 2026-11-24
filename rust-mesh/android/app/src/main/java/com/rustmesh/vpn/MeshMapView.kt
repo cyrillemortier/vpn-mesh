@@ -34,6 +34,7 @@ class MeshMapView(ctx: Context) : View(ctx) {
     private val sub = if (night) 0xFFB0B0B0.toInt() else 0xFF616161.toInt()
     private val bg = if (night) 0xFF1E1E1E.toInt() else 0xFFF5F5F5.toInt()
     private val cLan = if (night) 0xFF66BB6A.toInt() else 0xFF2E7D32.toInt()
+    private val cRelay = if (night) 0xFFFFB74D.toInt() else 0xFFEF6C00.toInt()
     private val cDirect = if (night) 0xFF64B5F6.toInt() else 0xFF1565C0.toInt()
     private val cSelf = if (night) 0xFFBA68C8.toInt() else 0xFF6A1B9A.toInt()
     private val cDown = if (night) 0xFF757575.toInt() else 0xFF9E9E9E.toInt()
@@ -69,6 +70,7 @@ class MeshMapView(ctx: Context) : View(ctx) {
     private fun colorOf(path: String) = when (path) {
         "lan" -> cLan
         "internet" -> cDirect
+        "relay" -> cRelay
         else -> cDown
     }
 

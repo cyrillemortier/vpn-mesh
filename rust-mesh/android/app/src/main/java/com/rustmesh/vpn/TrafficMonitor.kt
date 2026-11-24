@@ -22,6 +22,7 @@ enum class Underlay(val key: String, val label: String) {
 enum class PathKind(val label: String) {
     LAN("LAN"),
     DIRECT("Internet direct"),
+    RELAY("Relais"),
     DOWN("Pas de handshake récent"),
     NONE("Pas d'endpoint");
 
@@ -29,7 +30,10 @@ enum class PathKind(val label: String) {
         /** Handshake considéré récent en dessous de cette ancienneté (REJECT_AFTER_TIME WireGuard). */
         const val FRESH_SECS = 180L
 
-        fun of(endpoint: String?, state: String, handshakeSecs: Long?): PathKind {
+        fun of(endpoint: String?, state: String, handshakeSecs: Long?, wire: String = ""): PathKind {
+            if (wire == "relay") {
+                return if (state != "connected" || handshakeSecs == null || handshakeSecs > FRESH_SECS) DOWN else RELAY
+            }
             if (endpoint.isNullOrEmpty()) return NONE
             if (state != "connected" || handshakeSecs == null || handshakeSecs > FRESH_SECS) return DOWN
             return if (isLocalAddress(hostOf(endpoint))) LAN else DIRECT
@@ -71,8 +75,10 @@ class PeerSample(
     val rxBytes: Long,
     var upBps: Double = 0.0,
     var downBps: Double = 0.0,
+    /** Chemin annoncé par le moteur (`lan`, `internet`, `relay`, `inconnu`). */
+    val wirePath: String = "",
 ) {
-    val path: PathKind get() = PathKind.of(endpoint, state, handshakeSecs)
+    val path: PathKind get() = PathKind.of(endpoint, state, handshakeSecs, wirePath)
 }
 
 /** Arête de la topologie (a < b, node_id hexadécimaux) : lien local ou annoncé par un pair. */
@@ -326,6 +332,7 @@ object TrafficMonitor {
         rttMs = if (o.isNull("rtt_ms")) null else o.optInt("rtt_ms"),
         txBytes = o.optLong("tx_bytes"),
         rxBytes = o.optLong("rx_bytes"),
+        wirePath = o.optString("path"),
     )
 
     // ------------------------------------------------------------ réseau sous-jacent

@@ -32,7 +32,7 @@ pub struct PeerDto {
     pub mesh_ip: Option<Ipv4Addr>,
     pub endpoint: Option<String>,
     /// `lan`, `internet` ou `inconnu`.
-    pub path: &'static str,
+    pub path: String,
     pub state: String,
     pub last_handshake_secs: Option<u64>,
     pub tx_bytes: u64,
@@ -80,7 +80,7 @@ pub fn to_dto(s: &Status) -> StatusDto {
                 name: p.name.clone(),
                 mesh_ip: p.mesh_ip,
                 endpoint: p.endpoint.map(|e| e.to_string()),
-                path: path_kind(p.endpoint),
+                path: if p.path.is_empty() { path_kind(p.endpoint).to_string() } else { p.path.clone() },
                 state: p.state.clone(),
                 last_handshake_secs: p.last_handshake_secs,
                 tx_bytes: p.tx_bytes,

@@ -515,7 +515,11 @@ fn status(endpoint: &str, json: bool) -> Result<()> {
     println!("{:<16} {:<15} {:<22} {:<12} {:<16} {:>10} {:>10}", "PAIR", "IP MESH", "ENDPOINT", "ÉTAT", "HANDSHAKE", "RX", "TX");
     for p in &st.peers {
         let ip = p.mesh_ip.map(|i| i.to_string()).unwrap_or_else(|| "-".into());
-        let ep = p.endpoint.map(|e| e.to_string()).unwrap_or_else(|| "-".into());
+        let ep = match (p.endpoint, p.path.as_str()) {
+            (_, "relay") => "(relais)".to_string(),
+            (Some(e), _) => e.to_string(),
+            (None, _) => "-".to_string(),
+        };
         let hs = p.last_handshake_secs.map(human_age).unwrap_or_else(|| "jamais".into());
         println!("{:<16} {:<15} {:<22} {:<12} {:<16} {:>10} {:>10}", p.name, ip, ep, p.state, hs, human_bytes(p.rx_bytes), human_bytes(p.tx_bytes));
     }

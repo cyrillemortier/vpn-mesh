@@ -528,7 +528,7 @@ class MainActivity : Activity() {
             sb.append("Relié à :")
             for (e in links.sortedBy { label(it.other(id)) }) {
                 val o = e.other(id)
-                val path = when (e.path) { "lan" -> "LAN"; "internet" -> "Internet"; else -> "chemin inconnu" }
+                val path = when (e.path) { "lan" -> "LAN"; "internet" -> "Internet"; "relay" -> "Relais"; else -> "chemin inconnu" }
                 sb.append("\n• ${label(o)} · $path")
                 e.rttMs?.let { sb.append(" · $it ms") }
                 if (e.local && (id == me || o == me)) {
