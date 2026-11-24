@@ -30,9 +30,9 @@ jobs:
   linux:
     needs: [version]
     runs-on: z640
-    container: rust:1.100-bookworm
     steps:
       - uses: actions/checkout@v4
+      - run: rust-mesh/scripts/ci-rust.sh
       - run: cd rust-mesh && cargo build --release -p mesh-agent
       - run: |
           mkdir -p out
@@ -44,11 +44,10 @@ jobs:
   windows:
     needs: [version]
     runs-on: z640
-    container: rust:1.100-bookworm
     steps:
       - uses: actions/checkout@v4
       - run: apt-get update && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 zip unzip curl
-      - run: rustup target add x86_64-pc-windows-gnu
+      - run: rust-mesh/scripts/ci-rust.sh x86_64-pc-windows-gnu
       - run: cd rust-mesh && cargo build --release --target x86_64-pc-windows-gnu -p mesh-agent -p mesh-winsvc -p mesh-tray
       - name: Paquet Windows (exe + wintun + scripts)
         run: |

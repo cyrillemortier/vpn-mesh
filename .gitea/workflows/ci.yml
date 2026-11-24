@@ -25,7 +25,6 @@ env:
 jobs:
   clippy:
     runs-on: z640
-    container: rust:1.100-bookworm
     defaults:
       run:
         working-directory: rust-mesh
@@ -35,16 +34,17 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            /usr/local/cargo/registry
+            ~/.rustup
+            ~/.cargo/bin
+            ~/.cargo/registry
             rust-mesh/target
           key: cargo-clippy-${{ hashFiles('rust-mesh/Cargo.lock') }}-${{ github.sha }}
           restore-keys: cargo-clippy-${{ hashFiles('rust-mesh/Cargo.lock') }}-
-      - run: rustup component add clippy
+      - run: scripts/ci-rust.sh clippy
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
   test:
     runs-on: z640
-    container: rust:1.100-bookworm
     defaults:
       run:
         working-directory: rust-mesh
@@ -54,15 +54,17 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            /usr/local/cargo/registry
+            ~/.rustup
+            ~/.cargo/bin
+            ~/.cargo/registry
             rust-mesh/target
           key: cargo-test-${{ hashFiles('rust-mesh/Cargo.lock') }}-${{ github.sha }}
           restore-keys: cargo-test-${{ hashFiles('rust-mesh/Cargo.lock') }}-
+      - run: scripts/ci-rust.sh
       - run: cargo test --workspace
 
   windows-build:
     runs-on: z640
-    container: rust:1.100-bookworm
     defaults:
       run:
         working-directory: rust-mesh
@@ -72,12 +74,14 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            /usr/local/cargo/registry
+            ~/.rustup
+            ~/.cargo/bin
+            ~/.cargo/registry
             rust-mesh/target
           key: cargo-win-${{ hashFiles('rust-mesh/Cargo.lock') }}-${{ github.sha }}
           restore-keys: cargo-win-${{ hashFiles('rust-mesh/Cargo.lock') }}-
-      - run: apt-get update && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
-      - run: rustup target add x86_64-pc-windows-gnu
+      - run: apt-get update -qq && apt-get install -y -qq --no-install-recommends gcc-mingw-w64-x86-64
+      - run: scripts/ci-rust.sh x86_64-pc-windows-gnu
       - run: cargo build --release --target x86_64-pc-windows-gnu -p mesh-agent -p mesh-winsvc -p mesh-tray
       - uses: actions/upload-artifact@v3 # v4 non pris en charge par Gitea
         with:
