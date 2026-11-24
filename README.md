@@ -37,7 +37,7 @@ bash scripts/build-android.sh                  # APK dans dist/android/
 
 ## CI/CD
 
-Gitea Actions sur le runner **z640** (allumé à la demande, voir le wiki `z640`), jobs en parallèle :
+Gitea Actions sur le runner **z640** (allumé à la demande : le job `reveil-z640`, sur gmktec, l'allume par Wake-on-LAN), jobs en parallèle :
 
 | Déclencheur | Ce qui se passe |
 | --- | --- |

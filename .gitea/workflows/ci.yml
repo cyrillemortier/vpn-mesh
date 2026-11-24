@@ -1,6 +1,6 @@
 # CI/CD rust-mesh (Gitea Actions). Tout tourne sur le runner z640 (24 threads, 8 jobs simultanés,
 # Docker-in-Docker : démon distant du job, d'où les `docker build` + `docker cp` sans montage `-v`).
-# Le Z640 est allumé à la demande (wiki z640, Wake-on-LAN) : éteint, les jobs attendent en file.
+# Le Z640 est allumé à la demande : le job reveil-z640 (runner gmktec) l'allume par Wake-on-LAN.
 # Les 5 jobs de vérification sont indépendants et tournent en parallèle ; `publier` attend qu'ils soient verts.
 #  - CI (push main + pull_request) : clippy + tests, build Windows (mingw), APK Android, image Docker.
 #  - CD (push main uniquement, tout vert) : image poussée sur Harbor
@@ -23,6 +23,14 @@ env:
   IMAGE: rust-mesh
 
 jobs:
+  reveil-z640:
+    # Sur gmktec (VLAN 60) : allume le Z640 par Wake-on-LAN ; ses jobs démarrent quand son runner
+    # revient (~2 min). Sans effet s'il tourne déjà. Procédure : wiki z640 (homelab-architecture).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rust-mesh/scripts/ci-reveil-z640.sh || (rust-mesh/scripts/ci-docker-cli.sh && rust-mesh/scripts/ci-reveil-z640.sh)
+
   clippy:
     runs-on: z640
     defaults:
