@@ -360,6 +360,9 @@ pub fn admit(authority_dir: &Path, request_token: &str, o: &AdmitOptions) -> Res
 
 /// Cœur de l'admission (IPAM, certificat, seeds) pour une demande DÉJÀ vérifiée.
 fn admit_body(authority_dir: &Path, body: &JoinRequestBody, o: &AdmitOptions) -> Result<AdmissionBundle> {
+    // Sérialise les admissions (moteur UDP et portail HTTP) : lecture-modification-écriture de l'IPAM.
+    static ADMIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = ADMIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mesh_path = authority_dir.join(MESH_FILE);
     if !mesh_path.exists() {
         bail!("aucun mesh dans {} : lancez d'abord `mesh init`", authority_dir.display());
@@ -717,6 +720,156 @@ impl mesh_dataplane::Admission for NodeAdmission {
     fn renew(&self, cert: &MemberCert) -> std::result::Result<SignedCert, String> {
         renew_cert(&self.dir, cert).map_err(|e| format!("{e:#}"))
     }
+}
+
+/// Admission par le portail HTTP (Contrats v5) : la demande signée (`rmjoin1.`) est vérifiée ici
+/// (preuve de possession), l'appelant a déjà validé le code d'enrôlement. `owner` = (nom, identifiant).
+pub fn admit_portal(authority_dir: &Path, request_token: &str, owner: (String, String)) -> Result<(MemberCert, AdmissionBundle)> {
+    let req: JoinRequest = mesh_core::decode_token(JOIN_REQUEST_PREFIX, request_token)
+        .map_err(|e| anyhow!("demande invalide : {e}"))?;
+    let body = mesh_crypto::verify_join_request(&req).map_err(|e| anyhow!("demande invalide : {e}"))?;
+    if body.name.is_empty() || body.name.len() > 64 {
+        bail!("nom de nœud invalide");
+    }
+    let bundle = admit_body(authority_dir, &body, &AdmitOptions { owner: Some(owner), ..Default::default() })?;
+    let cert = mesh_crypto::verify_cert(&bundle.mesh.authority_key, &bundle.mesh.mesh_id, &bundle.cert, mesh_core::now_secs())?;
+    Ok((cert, bundle))
+}
+
+// ---------------------------------------------------------------------------
+// Adhésion par lien HTTPS (Contrats v5)
+// ---------------------------------------------------------------------------
+
+/// Lien d'enrôlement analysé : `https://hôte/j/<code>#ak=<empreinte>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JoinUrl {
+    /// `scheme://hôte[:port]`, sans barre finale.
+    pub base: String,
+    pub code: String,
+    /// Empreinte de la clé d'autorité attendue.
+    pub ak: String,
+}
+
+/// Vrai si la chaîne est un lien d'enrôlement HTTP(S) (et non une invitation `rminv1.`).
+pub fn is_join_url(s: &str) -> bool {
+    let s = s.trim();
+    s.starts_with("https://") || s.starts_with("http://")
+}
+
+pub fn parse_join_url(url: &str) -> Result<JoinUrl> {
+    let url = url.trim();
+    let (main, frag) = url.split_once('#').unwrap_or((url, ""));
+    let (scheme, rest) = main.split_once("://").ok_or_else(|| anyhow!("lien invalide"))?;
+    if scheme != "https" && scheme != "http" {
+        bail!("schéma non supporté : {scheme}");
+    }
+    let (host, path) = rest.split_once('/').ok_or_else(|| anyhow!("lien invalide : chemin /j/<code> attendu"))?;
+    let path = path.split('?').next().unwrap_or("");
+    let code = path.strip_prefix("j/").map(|c| c.trim_end_matches('/')).unwrap_or("");
+    if host.is_empty() || code.is_empty() || !code.chars().all(|c| c.is_ascii_alphanumeric()) {
+        bail!("lien invalide : https://hôte/j/<code>#ak=<empreinte> attendu");
+    }
+    let ak = frag
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("ak="))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("lien sans empreinte d'autorité (#ak=…) : refusé (épinglage obligatoire)"))?;
+    Ok(JoinUrl { base: format!("{scheme}://{host}"), code: code.to_string(), ak })
+}
+
+/// Vérifie que le bundle reçu provient bien de l'autorité épinglée (`ak`).
+pub fn check_bundle_authority(bundle: &AdmissionBundle, ak: &str) -> Result<()> {
+    if !mesh_core::authority_fingerprint(&bundle.mesh.authority_key).eq_ignore_ascii_case(ak.trim()) {
+        bail!("l'autorité du mesh ne correspond pas à l'empreinte du lien (#ak) : adhésion refusée");
+    }
+    Ok(())
+}
+
+fn web_agent(timeout: std::time::Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(timeout))
+        .build()
+        .into()
+}
+
+/// GET `/api/info` ; renvoie le JSON annoncé par le serveur.
+fn fetch_info(base: &str, timeout: std::time::Duration) -> Result<serde_json::Value> {
+    let mut resp = web_agent(timeout).get(&format!("{base}/api/info")).call().map_err(|e| anyhow!("{e}"))?;
+    if resp.status().as_u16() != 200 {
+        bail!("HTTP {}", resp.status());
+    }
+    let text = resp.body_mut().read_to_string().map_err(|e| anyhow!("{e}"))?;
+    Ok(serde_json::from_str(&text)?)
+}
+
+fn info_matches(v: &serde_json::Value, ak: &str) -> bool {
+    v["authority_fingerprint"].as_str().is_some_and(|f| f.eq_ignore_ascii_case(ak))
+}
+
+/// Choisit l'URL de base : l'URL privée annoncée par `/api/info` si elle répond en < 2 s
+/// (et annonce la même autorité), sinon celle du lien. Refuse d'emblée un serveur dont
+/// l'empreinte annoncée diffère de `ak` (aucune demande n'est envoyée).
+fn choose_base(link: &JoinUrl) -> Result<String> {
+    if let Ok(v) = fetch_info(&link.base, std::time::Duration::from_secs(8)) {
+        if !info_matches(&v, &link.ak) {
+            bail!("l'autorité annoncée par le serveur ne correspond pas à l'empreinte du lien (#ak) : adhésion refusée");
+        }
+        if let Some(private) = v["private_url"].as_str().map(|s| s.trim_end_matches('/').to_string()).filter(|s| !s.is_empty() && *s != link.base) {
+            if fetch_info(&private, std::time::Duration::from_secs(2)).is_ok_and(|p| info_matches(&p, &link.ak)) {
+                return Ok(private);
+            }
+        }
+    }
+    Ok(link.base.clone())
+}
+
+/// Adhésion par lien d'enrôlement (QR / `mesh join https://…/j/<code>#ak=…`), sans UDP :
+/// POST `/api/enroll`, puis vérification du bundle (épinglage `ak`) et application.
+pub async fn join_with_url(dir: &Path, url: &str, node_name: &str, listen_port: u16, extra_seeds: &[String]) -> Result<MemberCert> {
+    let link = parse_join_url(url)?;
+    if let Ok(cur) = read_toml::<MeshParams>(&dir.join(MESH_FILE)) {
+        bail!("ce nœud appartient déjà au mesh « {} » (utilisez `mesh leave` d'abord)", cur.name);
+    }
+    let (identity, wg) = ensure_keys(dir)?;
+    let cfg = ensure_node_config(dir, node_name, listen_port)?;
+    let body = JoinRequestBody {
+        version: 1,
+        node_id: cfg.node_id,
+        name: cfg.name.clone(),
+        identity_key: identity.public(),
+        wg_key: wg.public(),
+        created_at: mesh_core::now_secs(),
+    };
+    let request = mesh_crypto::sign_join_request(&identity, &body)?;
+    let token = mesh_core::encode_token(JOIN_REQUEST_PREFIX, &request)?;
+    let payload = serde_json::json!({ "code": link.code, "join_request": token }).to_string();
+    let l2 = link.clone();
+    let bundle_token = tokio::task::spawn_blocking(move || -> Result<String> {
+        let base = choose_base(&l2)?;
+        let mut resp = web_agent(std::time::Duration::from_secs(20))
+            .post(&format!("{base}/api/enroll"))
+            .content_type("application/json")
+            .send(payload)
+            .map_err(|e| anyhow!("autorité injoignable : {e}"))?;
+        let status = resp.status().as_u16();
+        let text = resp.body_mut().read_to_string().map_err(|e| anyhow!("{e}"))?;
+        if status != 200 {
+            let msg = serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| v["error"].as_str().map(String::from));
+            bail!("enrôlement refusé (HTTP {status}){}", msg.map(|m| format!(" : {m}")).unwrap_or_default());
+        }
+        let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| anyhow!("réponse illisible : {e}"))?;
+        v["bundle"].as_str().map(String::from).ok_or_else(|| anyhow!("réponse sans bundle"))
+    })
+    .await
+    .map_err(|e| anyhow!("{e}"))??;
+    let bundle: AdmissionBundle = mesh_core::decode_token(ADMISSION_PREFIX, &bundle_token)
+        .map_err(|e| anyhow!("bundle illisible : {e}"))?;
+    check_bundle_authority(&bundle, &link.ak)?;
+    let cert = apply_bundle(dir, &bundle)?;
+    add_seeds(dir, extra_seeds)?;
+    Ok(cert)
 }
 
 /// Rejoint un mesh à partir d'une invitation : contacte les seeds en UDP.
@@ -1187,6 +1340,37 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn join_url_parsing() {
+        let ak = "ab".repeat(32);
+        let u = parse_join_url(&format!("https://mesh.example.org/j/ABC123#ak={ak}")).unwrap();
+        assert_eq!(u, JoinUrl { base: "https://mesh.example.org".into(), code: "ABC123".into(), ak: ak.clone() });
+        let u = parse_join_url(&format!(" http://127.0.0.1:8081/j/XYZ/#foo=1&ak={}", ak.to_uppercase())).unwrap();
+        assert_eq!((u.base.as_str(), u.code.as_str(), u.ak.as_str()), ("http://127.0.0.1:8081", "XYZ", ak.as_str()));
+        // épinglage obligatoire, chemin et schéma stricts
+        assert!(parse_join_url("https://mesh.example.org/j/ABC").is_err());
+        assert!(parse_join_url(&format!("https://mesh.example.org/x/ABC#ak={ak}")).is_err());
+        assert!(parse_join_url(&format!("ftp://h/j/ABC#ak={ak}")).is_err());
+        assert!(parse_join_url(&format!("https://h/j/A%20B#ak={ak}")).is_err());
+        assert!(is_join_url("https://h/j/A#ak=x") && !is_join_url("rminv1.abc"));
+    }
+
+    #[test]
+    fn portal_admission_and_ak_check() {
+        let (a, b) = (tmp(), tmp());
+        init(&a, "m");
+        let req = create_join_request(&b, "tel", 51820).unwrap();
+        let (cert, bundle) = admit_portal(&a, &req, ("alice".into(), "alice@x".into())).unwrap();
+        assert_eq!(cert.owner.as_deref(), Some("alice"));
+        assert_eq!(cert.owner_sub.as_deref(), Some("alice@x"));
+        let ak = mesh_core::authority_fingerprint(&bundle.mesh.authority_key);
+        check_bundle_authority(&bundle, &ak).unwrap();
+        check_bundle_authority(&bundle, &ak.to_uppercase()).unwrap();
+        assert!(check_bundle_authority(&bundle, &"00".repeat(32)).is_err());
+        // un jeton falsifié est refusé
+        assert!(admit_portal(&a, "rmjoin1.AAAA", ("x".into(), "x".into())).is_err());
     }
 
     #[test]

@@ -1,0 +1,504 @@
+//! Portail d'enrôlement de l'autorité (Contrats v5).
+//!
+//! Routes publiques (jamais d'en-tête d'identité lu ni exigé) : `/j/{code}`, `/api/enroll`, `/api/info`,
+//! `/.well-known/assetlinks.json`. Routes privées (401 sans identité oauth2-proxy) : `/`, `/api/qr`,
+//! `/api/codes`, `/api/codes/{id}/revoke`.
+
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::body::Bytes;
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::Router;
+use serde::Deserialize;
+use serde_json::json;
+use tokio::sync::watch;
+use tracing::{info, warn};
+
+use crate::codes::{ALLOWED_TTLS, CodeEntry, CodeError, CodeStore};
+use crate::identity::{self, Identity};
+use crate::pages;
+use crate::ratelimit::RateLimiter;
+
+#[derive(Clone, Debug, Default)]
+pub struct PortalConfig {
+    pub addr: String,
+    pub state_dir: PathBuf,
+    /// `MESH_PUBLIC_URL` (ex. https://mesh.mortier.live) — contenu du QR et des liens.
+    pub public_url: Option<String>,
+    /// `MESH_PRIVATE_URL` (ex. https://mesh.priv.mortier.live).
+    pub private_url: Option<String>,
+    /// Empreintes SHA-256 du certificat de signature Android (`MESH_ANDROID_CERT_SHA256`, séparées par des virgules).
+    pub android_cert_sha256: Vec<String>,
+    /// Groupe administrateur (`MESH_PORTAL_ADMIN_GROUP`, défaut `admins`).
+    pub admin_group: String,
+}
+
+impl PortalConfig {
+    /// `None` si `MESH_PORTAL_ADDR` est absent.
+    pub fn from_env(state_dir: PathBuf) -> Option<Self> {
+        let get = |k: &str| std::env::var(k).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let addr = get("MESH_PORTAL_ADDR")?;
+        Some(Self {
+            addr,
+            state_dir,
+            public_url: get("MESH_PUBLIC_URL").map(|s| s.trim_end_matches('/').to_string()),
+            private_url: get("MESH_PRIVATE_URL").map(|s| s.trim_end_matches('/').to_string()),
+            android_cert_sha256: get("MESH_ANDROID_CERT_SHA256")
+                .map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
+                .unwrap_or_default(),
+            admin_group: get("MESH_PORTAL_ADMIN_GROUP").unwrap_or_else(|| "admins".into()),
+        })
+    }
+}
+
+pub struct PortalState {
+    cfg: PortalConfig,
+    mesh_name: String,
+    mesh_id: String,
+    fingerprint: String,
+    public_url: String,
+    store: CodeStore,
+    ip_rl: RateLimiter,
+    code_rl: RateLimiter,
+}
+
+impl PortalState {
+    /// Charge le mesh de l'autorité ; erreur si ce nœud n'est pas l'autorité.
+    pub fn new(cfg: PortalConfig) -> anyhow::Result<Arc<Self>> {
+        let node = mesh_node::load(&cfg.state_dir)?;
+        if node.mesh.authority_key != node.identity.public() {
+            anyhow::bail!("ce nœud n'est pas l'autorité du mesh : portail désactivé");
+        }
+        let public_url = cfg.public_url.clone().unwrap_or_else(|| format!("http://{}", cfg.addr));
+        let store = CodeStore::open(&cfg.state_dir.join("authority/portal-codes.json"));
+        Ok(Arc::new(Self {
+            mesh_name: node.mesh.name.clone(),
+            mesh_id: node.mesh.mesh_id.to_string(),
+            fingerprint: mesh_core::authority_fingerprint(&node.mesh.authority_key),
+            public_url,
+            store,
+            // 10 demandes / minute / IP ; 5 tentatives / minute / code (anti-bruteforce et rejeu).
+            ip_rl: RateLimiter::new(10, 60),
+            code_rl: RateLimiter::new(5, 60),
+            cfg,
+        }))
+    }
+
+    fn link(&self, code: &str) -> String {
+        format!("{}/j/{}#ak={}", self.public_url, code, self.fingerprint)
+    }
+}
+
+fn now() -> u64 {
+    mesh_core::now_secs()
+}
+
+fn json_resp(status: StatusCode, v: serde_json::Value) -> Response {
+    (status, [(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "no-store")], v.to_string()).into_response()
+}
+
+fn generic_error(status: StatusCode) -> Response {
+    json_resp(status, json!({ "error": "demande refusée" }))
+}
+
+fn html(body: String) -> Response {
+    ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], body).into_response()
+}
+
+/// Identité obligatoire (401 sinon) ; pour les écritures, en-tête anti-CSRF `X-Requested-With: mesh-portal`.
+fn require(h: &HeaderMap, write: bool) -> Result<Identity, Response> {
+    let Some(id) = identity::from_headers(h) else {
+        return Err((StatusCode::UNAUTHORIZED, "authentification requise\n").into_response());
+    };
+    if write && h.get("x-requested-with").and_then(|v| v.to_str().ok()) != Some("mesh-portal") {
+        return Err((StatusCode::FORBIDDEN, "requête refusée\n").into_response());
+    }
+    Ok(id)
+}
+
+/// IP cliente : `CF-Connecting-IP`, sinon premier `X-Forwarded-For`, sinon l'adresse du pair TCP.
+/// Falsifiable hors proxy : sert uniquement à la limitation de débit (le code reste la protection).
+fn client_ip(h: &HeaderMap, peer: SocketAddr) -> String {
+    let from = |name: &str| {
+        h.get(name)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .and_then(|v| v.trim().parse::<IpAddr>().ok())
+    };
+    from("cf-connecting-ip").or_else(|| from("x-forwarded-for")).unwrap_or(peer.ip()).to_string()
+}
+
+// --- routes privées ---------------------------------------------------------------------------
+
+async fn home(State(st): State<Arc<PortalState>>, h: HeaderMap) -> Response {
+    match require(&h, false) {
+        Ok(_) => html(pages::portal_home(&st.mesh_name)),
+        Err(r) => r,
+    }
+}
+
+async fn api_qr(State(st): State<Arc<PortalState>>, h: HeaderMap) -> Response {
+    let id = match require(&h, false) {
+        Ok(i) => i,
+        Err(r) => return r,
+    };
+    let e = match st.store.current_qr(id.owner_id(), id.owner_name(), now()) {
+        Ok(e) => e,
+        Err(_) => return generic_error(StatusCode::INTERNAL_SERVER_ERROR),
+    };
+    let url = st.link(&e.code);
+    let Ok(code) = qrcode::QrCode::new(url.as_bytes()) else { return generic_error(StatusCode::INTERNAL_SERVER_ERROR) };
+    let svg = code.render::<qrcode::render::svg::Color>().min_dimensions(240, 240).quiet_zone(true).build();
+    json_resp(
+        StatusCode::OK,
+        json!({ "url": url, "svg": svg, "expires_at": e.expires_at, "private_url": st.cfg.private_url }),
+    )
+}
+
+fn code_json(st: &PortalState, e: &CodeEntry) -> serde_json::Value {
+    json!({ "id": e.id, "url": st.link(&e.code), "owner_name": e.owner_name, "note": e.note,
+            "created_at": e.created_at, "expires_at": e.expires_at, "uses_left": e.uses_left, "max_uses": e.max_uses })
+}
+
+async fn list_codes(State(st): State<Arc<PortalState>>, h: HeaderMap) -> Response {
+    let id = match require(&h, false) {
+        Ok(i) => i,
+        Err(r) => return r,
+    };
+    let admin = id.is_admin(&st.cfg.admin_group);
+    let list = st.store.list(if admin { None } else { Some(id.owner_id()) }, now());
+    json_resp(
+        StatusCode::OK,
+        json!({ "mesh_name": st.mesh_name, "user": id.owner_name(), "is_admin": admin,
+                "codes": list.iter().map(|e| code_json(&st, e)).collect::<Vec<_>>() }),
+    )
+}
+
+#[derive(Deserialize)]
+struct NewCode {
+    ttl_secs: u64,
+    max_uses: u32,
+    #[serde(default)]
+    note: String,
+}
+
+async fn create_code(State(st): State<Arc<PortalState>>, h: HeaderMap, body: Bytes) -> Response {
+    let id = match require(&h, true) {
+        Ok(i) => i,
+        Err(r) => return r,
+    };
+    let Ok(n) = serde_json::from_slice::<NewCode>(&body) else { return generic_error(StatusCode::BAD_REQUEST) };
+    if !ALLOWED_TTLS.contains(&n.ttl_secs) {
+        return generic_error(StatusCode::BAD_REQUEST);
+    }
+    match st.store.create(id.owner_id(), id.owner_name(), "link", n.ttl_secs, n.max_uses, &n.note, now()) {
+        Ok(e) => {
+            info!(owner = %e.owner, uses = e.max_uses, ttl = n.ttl_secs, "lien d'enrôlement créé");
+            json_resp(StatusCode::OK, code_json(&st, &e))
+        }
+        Err(CodeError::Limit(m)) => json_resp(StatusCode::TOO_MANY_REQUESTS, json!({ "error": m })),
+        Err(CodeError::Param(_)) => generic_error(StatusCode::BAD_REQUEST),
+        Err(_) => generic_error(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+async fn revoke_code(State(st): State<Arc<PortalState>>, h: HeaderMap, Path(cid): Path<String>) -> Response {
+    let id = match require(&h, true) {
+        Ok(i) => i,
+        Err(r) => return r,
+    };
+    let admin = id.is_admin(&st.cfg.admin_group);
+    if st.store.revoke(&cid, if admin { None } else { Some(id.owner_id()) }) {
+        info!(by = %id.owner_id(), id = %cid, "lien d'enrôlement révoqué");
+        json_resp(StatusCode::OK, json!({ "ok": true }))
+    } else {
+        generic_error(StatusCode::NOT_FOUND)
+    }
+}
+
+// --- routes publiques -------------------------------------------------------------------------
+
+async fn landing(Path(_code): Path<String>) -> Response {
+    html(pages::landing())
+}
+
+async fn info_route(State(st): State<Arc<PortalState>>) -> Response {
+    json_resp(
+        StatusCode::OK,
+        json!({ "name": st.mesh_name, "mesh_id": st.mesh_id, "authority_fingerprint": st.fingerprint,
+                "public_url": st.cfg.public_url, "private_url": st.cfg.private_url }),
+    )
+}
+
+async fn assetlinks(State(st): State<Arc<PortalState>>) -> Response {
+    let v = if st.cfg.android_cert_sha256.is_empty() {
+        json!([])
+    } else {
+        json!([{ "relation": ["delegate_permission/common.handle_all_urls"],
+                 "target": { "namespace": "android_app", "package_name": "com.rustmesh.vpn",
+                             "sha256_cert_fingerprints": st.cfg.android_cert_sha256 } }])
+    };
+    json_resp(StatusCode::OK, v)
+}
+
+#[derive(Deserialize)]
+struct Enroll {
+    code: String,
+    join_request: String,
+}
+
+async fn enroll(State(st): State<Arc<PortalState>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap, body: Bytes) -> Response {
+    let ip = client_ip(&h, peer);
+    let t = now();
+    if !st.ip_rl.check(&ip, t) {
+        warn!(%ip, "enrôlement : limite de débit (IP)");
+        return generic_error(StatusCode::TOO_MANY_REQUESTS);
+    }
+    let Ok(req) = serde_json::from_slice::<Enroll>(&body) else { return generic_error(StatusCode::BAD_REQUEST) };
+    let Some(code) = crate::codes::normalize_code(&req.code) else { return generic_error(StatusCode::FORBIDDEN) };
+    if !st.code_rl.check(&code, t) {
+        warn!(%ip, "enrôlement : limite de débit (code)");
+        return generic_error(StatusCode::TOO_MANY_REQUESTS);
+    }
+    let redeemed = match st.store.redeem(&code, t) {
+        Ok(r) => r,
+        Err(_) => {
+            warn!(%ip, "enrôlement refusé : code invalide, expiré, épuisé ou révoqué");
+            return generic_error(StatusCode::FORBIDDEN);
+        }
+    };
+    let dir = st.cfg.state_dir.clone();
+    let owner = (redeemed.owner_name.clone(), redeemed.owner.clone());
+    let jr = req.join_request;
+    let res = tokio::task::spawn_blocking(move || mesh_node::admit_portal(&dir, &jr, owner)).await;
+    match res {
+        Ok(Ok((cert, bundle))) => {
+            info!(owner = %redeemed.owner, node = %cert.name, ip = %cert.mesh_ip, "nœud admis par le portail");
+            match mesh_core::encode_token(mesh_core::ADMISSION_PREFIX, &bundle) {
+                Ok(tok) => json_resp(StatusCode::OK, json!({ "bundle": tok })),
+                Err(_) => generic_error(StatusCode::INTERNAL_SERVER_ERROR),
+            }
+        }
+        other => {
+            st.store.refund(&redeemed.id);
+            match other {
+                Ok(Err(e)) => warn!(%ip, error = %e, "enrôlement : admission refusée"),
+                Err(e) => warn!(error = %e, "enrôlement : tâche interrompue"),
+                Ok(Ok(_)) => {}
+            }
+            generic_error(StatusCode::BAD_REQUEST)
+        }
+    }
+}
+
+pub fn portal_router(st: Arc<PortalState>) -> Router {
+    Router::new()
+        .route("/", get(home))
+        .route("/api/qr", get(api_qr))
+        .route("/api/codes", get(list_codes).post(create_code))
+        .route("/api/codes/{id}/revoke", post(revoke_code))
+        .route("/j/{code}", get(landing))
+        .route("/api/info", get(info_route))
+        .route("/api/enroll", post(enroll))
+        .route("/.well-known/assetlinks.json", get(assetlinks))
+        .layer(DefaultBodyLimit::max(64 * 1024))
+        .with_state(st)
+}
+
+/// Sert le portail jusqu'à `shutdown`.
+pub async fn serve_portal(listener: tokio::net::TcpListener, st: Arc<PortalState>, mut shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
+    axum::serve(listener, portal_router(st).into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(async move {
+            while !*shutdown.borrow() {
+                if shutdown.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await?;
+    Ok(())
+}
+
+/// Démarre le portail depuis la configuration (lie `cfg.addr`).
+pub async fn run_portal(cfg: PortalConfig, shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
+    let addr = cfg.addr.clone();
+    let st = PortalState::new(cfg)?;
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    info!(%addr, "portail d'enrôlement à l'écoute (n'exposer qu'à oauth2-proxy / Traefik)");
+    serve_portal(listener, st, shutdown).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::http;
+    use std::path::Path as FsPath;
+
+    fn tmp() -> PathBuf {
+        let p = std::env::temp_dir().join(format!("mesh-web-test-{}", mesh_core::NodeId::random().unwrap().short()));
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn init(dir: &FsPath) {
+        mesh_node::init_mesh(
+            dir,
+            &mesh_node::InitOptions {
+                mesh_name: "testmesh".into(),
+                cidr: "10.73.0.0/16".parse().unwrap(),
+                node_name: "auth".into(),
+                listen_port: 51820,
+                routes: vec![],
+            },
+        )
+        .unwrap();
+    }
+
+    async fn start() -> (SocketAddr, PathBuf, watch::Sender<bool>) {
+        let dir = tmp();
+        init(&dir);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let st = PortalState::new(PortalConfig {
+            addr: addr.to_string(),
+            state_dir: dir.clone(),
+            public_url: Some("https://mesh.test".into()),
+            private_url: Some("https://priv.test".into()),
+            android_cert_sha256: vec!["AA:BB".into()],
+            admin_group: "admins".into(),
+        })
+        .unwrap();
+        let (tx, rx) = watch::channel(false);
+        tokio::spawn(serve_portal(l, st, rx));
+        (addr, dir, tx)
+    }
+
+    const ALICE: &[(&str, &str)] = &[("X-Forwarded-Email", "alice@x"), ("X-Forwarded-User", "alice"), ("X-Forwarded-Groups", "famille"), ("X-Requested-With", "mesh-portal")];
+    const BOB: &[(&str, &str)] = &[("X-Forwarded-Email", "bob@x"), ("X-Forwarded-User", "bob"), ("X-Forwarded-Groups", "famille"), ("X-Requested-With", "mesh-portal")];
+    const ADMIN: &[(&str, &str)] = &[("X-Forwarded-Email", "root@x"), ("X-Forwarded-User", "root"), ("X-Forwarded-Groups", "/admins"), ("X-Requested-With", "mesh-portal")];
+
+    async fn call(addr: SocketAddr, m: &'static str, p: String, h: &'static [(&'static str, &'static str)], b: String) -> (u16, String) {
+        tokio::task::spawn_blocking(move || http(addr, m, &p, h, &b)).await.unwrap()
+    }
+
+    fn code_of(url: &str) -> String {
+        url.split("/j/").nth(1).unwrap().split('#').next().unwrap().to_string()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn identite_obligatoire_seulement_sur_les_routes_privees() {
+        let (addr, _d, _s) = start().await;
+        for p in ["/", "/api/qr", "/api/codes"] {
+            assert_eq!(call(addr, "GET", p.into(), &[], String::new()).await.0, 401, "{p}");
+            // X-Auth-Request-* ne vaut pas identité
+            let h: &'static [(&str, &str)] = &[("X-Auth-Request-Email", "a@x"), ("X-Auth-Request-User", "a")];
+            assert_eq!(call(addr, "GET", p.into(), h, String::new()).await.0, 401, "{p}");
+        }
+        assert_eq!(call(addr, "POST", "/api/codes".into(), &[], "{}".into()).await.0, 401);
+        // publiques : sans identité
+        for p in ["/j/ANYTHING", "/api/info", "/.well-known/assetlinks.json"] {
+            assert_eq!(call(addr, "GET", p.into(), &[], String::new()).await.0, 200, "{p}");
+        }
+        // les en-têtes d'identité n'y changent rien (pas lus)
+        let (_, a) = call(addr, "GET", "/j/X".into(), &[], String::new()).await;
+        let (_, b) = call(addr, "GET", "/j/X".into(), ALICE, String::new()).await;
+        assert_eq!(a, b);
+        let (c, body) = call(addr, "GET", "/.well-known/assetlinks.json".into(), &[], String::new()).await;
+        assert_eq!(c, 200);
+        assert!(body.contains("com.rustmesh.vpn") && body.contains("AA:BB"));
+        let (_, body) = call(addr, "GET", "/api/info".into(), &[], String::new()).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["name"], "testmesh");
+        assert_eq!(v["authority_fingerprint"].as_str().unwrap().len(), 64);
+        assert_eq!(v["private_url"], "https://priv.test");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn creation_liste_revocation() {
+        let (addr, _d, _s) = start().await;
+        // CSRF : sans X-Requested-With -> 403
+        let nocsrf: &'static [(&str, &str)] = &[("X-Forwarded-Email", "alice@x")];
+        assert_eq!(call(addr, "POST", "/api/codes".into(), nocsrf, r#"{"ttl_secs":900,"max_uses":1}"#.into()).await.0, 403);
+        // durée hors liste / usages hors bornes
+        assert_eq!(call(addr, "POST", "/api/codes".into(), ALICE, r#"{"ttl_secs":123,"max_uses":1}"#.into()).await.0, 400);
+        assert_eq!(call(addr, "POST", "/api/codes".into(), ALICE, r#"{"ttl_secs":900,"max_uses":11}"#.into()).await.0, 400);
+        let (c, body) = call(addr, "POST", "/api/codes".into(), ALICE, r#"{"ttl_secs":900,"max_uses":2,"note":"tel"}"#.into()).await;
+        assert_eq!(c, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let id = v["id"].as_str().unwrap().to_string();
+        let url = v["url"].as_str().unwrap();
+        assert!(url.starts_with("https://mesh.test/j/") && url.contains("#ak="));
+        // Bob ne voit pas, ne peut pas révoquer ; l'admin voit tout
+        let list = |h| async move { serde_json::from_str::<serde_json::Value>(&call(addr, "GET", "/api/codes".into(), h, String::new()).await.1).unwrap() };
+        assert_eq!(list(ALICE).await["codes"].as_array().unwrap().len(), 1);
+        assert_eq!(list(BOB).await["codes"].as_array().unwrap().len(), 0);
+        let adm = list(ADMIN).await;
+        assert_eq!(adm["codes"].as_array().unwrap().len(), 1);
+        assert_eq!(adm["is_admin"], true);
+        assert_eq!(call(addr, "POST", format!("/api/codes/{id}/revoke"), BOB, "{}".into()).await.0, 404);
+        assert_eq!(call(addr, "POST", format!("/api/codes/{id}/revoke"), ADMIN, "{}".into()).await.0, 200);
+        assert_eq!(list(ALICE).await["codes"].as_array().unwrap().len(), 0);
+        // QR : SVG + code court réutilisé
+        let (c, q1) = call(addr, "GET", "/api/qr".into(), ALICE, String::new()).await;
+        assert_eq!(c, 200);
+        let q1: serde_json::Value = serde_json::from_str(&q1).unwrap();
+        assert!(q1["svg"].as_str().unwrap().contains("<svg"));
+        let q2: serde_json::Value = serde_json::from_str(&call(addr, "GET", "/api/qr".into(), ALICE, String::new()).await.1).unwrap();
+        assert_eq!(q1["url"], q2["url"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn enrolement_complet() {
+        let (addr, dir, _s) = start().await;
+        let v: serde_json::Value = serde_json::from_str(&call(addr, "POST", "/api/codes".into(), ALICE, r#"{"ttl_secs":900,"max_uses":1}"#.into()).await.1).unwrap();
+        let code = code_of(v["url"].as_str().unwrap());
+        let client = tmp();
+        let jr = mesh_node::create_join_request(&client, "laptop-alice", 51820).unwrap();
+        let payload = |c: &str, j: &str| serde_json::json!({ "code": c, "join_request": j }).to_string();
+        // mauvais code -> 403 générique
+        let (c, body) = call(addr, "POST", "/api/enroll".into(), &[], payload("0".repeat(26).as_str(), &jr)).await;
+        assert_eq!((c, body.contains("demande refusée")), (403, true));
+        // requête corrompue : 400 et l'usage n'est pas consommé
+        assert_eq!(call(addr, "POST", "/api/enroll".into(), &[], payload(&code, "rmjoin1.AAAA")).await.0, 400);
+        // bon code (insensible à la casse)
+        let (c, body) = call(addr, "POST", "/api/enroll".into(), &[], payload(&code.to_lowercase(), &jr)).await;
+        assert_eq!(c, 200, "{body}");
+        let tok = serde_json::from_str::<serde_json::Value>(&body).unwrap()["bundle"].as_str().unwrap().to_string();
+        let cert = mesh_node::join(&client, &tok).unwrap();
+        assert_eq!(cert.owner.as_deref(), Some("alice"));
+        assert_eq!(cert.name, "laptop-alice");
+        let ak = mesh_core::authority_fingerprint(&mesh_node::load(&dir).unwrap().mesh.authority_key);
+        let b: mesh_core::AdmissionBundle = mesh_core::decode_token(mesh_core::ADMISSION_PREFIX, &tok).unwrap();
+        mesh_node::check_bundle_authority(&b, &ak).unwrap();
+        // rejeu : refusé
+        let jr2 = mesh_node::create_join_request(&tmp(), "autre", 51820).unwrap();
+        assert_eq!(call(addr, "POST", "/api/enroll".into(), &[], payload(&code, &jr2)).await.0, 403);
+        // code révoqué : refusé
+        let v: serde_json::Value = serde_json::from_str(&call(addr, "POST", "/api/codes".into(), ALICE, r#"{"ttl_secs":900,"max_uses":3}"#.into()).await.1).unwrap();
+        let id = v["id"].as_str().unwrap().to_string();
+        let code2 = code_of(v["url"].as_str().unwrap());
+        call(addr, "POST", format!("/api/codes/{id}/revoke"), ALICE, "{}".into()).await;
+        assert_eq!(call(addr, "POST", "/api/enroll".into(), &[], payload(&code2, &jr2)).await.0, 403);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn limitation_de_debit_par_ip() {
+        let (addr, _d, _s) = start().await;
+        let h: &'static [(&str, &str)] = &[("CF-Connecting-IP", "203.0.113.9")];
+        let mut codes = vec![];
+        for i in 0..12 {
+            let c = call(addr, "POST", "/api/enroll".into(), h, serde_json::json!({ "code": format!("{i:0>26}"), "join_request": "x" }).to_string()).await.0;
+            codes.push(c);
+        }
+        assert!(codes[..10].iter().all(|c| *c == 403));
+        assert!(codes[10..].iter().all(|c| *c == 429), "{codes:?}");
+        // une autre IP n'est pas affectée
+        let h2: &'static [(&str, &str)] = &[("CF-Connecting-IP", "203.0.113.10")];
+        assert_eq!(call(addr, "POST", "/api/enroll".into(), h2, r#"{"code":"0","join_request":"x"}"#.into()).await.0, 403);
+    }
+}

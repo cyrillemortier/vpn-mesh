@@ -53,6 +53,12 @@ pub fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Empreinte de la clé d'autorité (Contrats v5) : clé publique Ed25519 en hexadécimal minuscule (64 car.).
+/// Publique par nature ; sert à épingler l'autorité dans les liens d'enrôlement (`#ak=`).
+pub fn authority_fingerprint(key: &Key32) -> String {
+    hex::encode(key.as_bytes())
+}
+
 pub fn now_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

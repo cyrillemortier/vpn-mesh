@@ -1,0 +1,19 @@
+[package]
+name = "mesh-web"
+description = "Serveur HTTP intégré au démon : page de statut par nœud et portail d'enrôlement (QR / liens) de l'autorité."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mesh-core.workspace = true
+mesh-node.workspace = true
+mesh-dataplane.workspace = true
+anyhow.workspace = true
+ipnet.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }

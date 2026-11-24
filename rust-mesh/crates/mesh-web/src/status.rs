@@ -1,0 +1,220 @@
+//! Page de statut du nœud (lecture seule), servie sur l'IP mesh : `GET /`, `GET /api/status`.
+//! Seuls les clients dont l'IP source appartient au CIDR du mesh sont acceptés (403 sinon).
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+use axum::extract::{ConnectInfo, Request, State};
+use axum::http::{StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::Router;
+use ipnet::Ipv4Net;
+use mesh_dataplane::Status;
+use serde::Serialize;
+use tokio::sync::watch;
+
+use crate::pages;
+
+#[derive(Clone)]
+struct StatusState {
+    cidr: Ipv4Net,
+    rx: watch::Receiver<Status>,
+}
+
+#[derive(Serialize)]
+pub struct PeerDto {
+    pub node_id: String,
+    pub name: String,
+    pub mesh_ip: Option<Ipv4Addr>,
+    pub endpoint: Option<String>,
+    /// `lan`, `internet` ou `inconnu`.
+    pub path: &'static str,
+    pub state: String,
+    pub last_handshake_secs: Option<u64>,
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+    pub rtt_ms: Option<u32>,
+    pub routes: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct StatusDto {
+    pub mesh_name: String,
+    pub node_id: String,
+    pub node_name: String,
+    pub mesh_ip: Option<Ipv4Addr>,
+    pub listen_port: u16,
+    pub updated_at: u64,
+    pub crl_version: u64,
+    pub cert_serial: u64,
+    pub cert_expires_at: Option<u64>,
+    pub observed_endpoints: Vec<String>,
+    pub peers: Vec<PeerDto>,
+}
+
+/// Réseau local (RFC 1918, CGNAT, lien local, boucle) ou Internet.
+pub fn path_kind(endpoint: Option<SocketAddr>) -> &'static str {
+    match endpoint.map(|e| e.ip()) {
+        None => "inconnu",
+        Some(IpAddr::V4(ip)) => {
+            let o = ip.octets();
+            if ip.is_private() || ip.is_loopback() || ip.is_link_local() || (o[0] == 100 && (64..128).contains(&o[1])) {
+                "lan"
+            } else {
+                "internet"
+            }
+        }
+        Some(IpAddr::V6(ip)) => {
+            if ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00 || (ip.segments()[0] & 0xffc0) == 0xfe80 {
+                "lan"
+            } else {
+                "internet"
+            }
+        }
+    }
+}
+
+pub fn to_dto(s: &Status) -> StatusDto {
+    StatusDto {
+        mesh_name: s.mesh_name.clone(),
+        node_id: s.node_id.clone(),
+        node_name: s.node_name.clone(),
+        mesh_ip: s.mesh_ip,
+        listen_port: s.listen_port,
+        updated_at: s.updated_at,
+        crl_version: s.crl_version,
+        cert_serial: s.cert_serial,
+        cert_expires_at: s.cert_expires_at,
+        observed_endpoints: s.observed_endpoints.iter().map(|e| e.to_string()).collect(),
+        peers: s
+            .peers
+            .iter()
+            .map(|p| PeerDto {
+                node_id: p.node_id.clone(),
+                name: p.name.clone(),
+                mesh_ip: p.mesh_ip,
+                endpoint: p.endpoint.map(|e| e.to_string()),
+                path: path_kind(p.endpoint),
+                state: p.state.clone(),
+                last_handshake_secs: p.last_handshake_secs,
+                tx_bytes: p.tx_bytes,
+                rx_bytes: p.rx_bytes,
+                rtt_ms: p.rtt_ms,
+                routes: p.routes.iter().map(|r| r.to_string()).collect(),
+            })
+            .collect(),
+    }
+}
+
+async fn only_mesh(State(st): State<StatusState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, req: Request, next: Next) -> Response {
+    let ok = matches!(peer.ip(), IpAddr::V4(ip) if st.cidr.contains(&ip));
+    if !ok {
+        return (StatusCode::FORBIDDEN, "accès réservé aux membres du mesh\n").into_response();
+    }
+    next.run(req).await
+}
+
+async fn index() -> Response {
+    ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], pages::status_page()).into_response()
+}
+
+async fn api_status(State(st): State<StatusState>) -> Response {
+    let dto = to_dto(&st.rx.borrow());
+    let body = serde_json::to_string(&dto).unwrap_or_else(|_| "{}".into());
+    ([(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "no-store")], body).into_response()
+}
+
+pub fn status_router(cidr: Ipv4Net, rx: watch::Receiver<Status>) -> Router {
+    let st = StatusState { cidr, rx };
+    Router::new()
+        .route("/", get(index))
+        .route("/api/status", get(api_status))
+        .layer(middleware::from_fn_with_state(st.clone(), only_mesh))
+        .with_state(st)
+}
+
+/// Sert la page de statut jusqu'à `shutdown` (ou jusqu'à la fermeture de la source de statut).
+pub async fn serve_status(
+    listener: tokio::net::TcpListener,
+    cidr: Ipv4Net,
+    rx: watch::Receiver<Status>,
+    mut shutdown: watch::Receiver<bool>,
+) -> anyhow::Result<()> {
+    let app = status_router(cidr, rx);
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(async move {
+            while !*shutdown.borrow() {
+                if shutdown.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await?;
+    Ok(())
+}
+
+/// Lie le port sur l'IP mesh et sert la page ; renvoie la tâche et le signal d'arrêt.
+pub async fn start_status(
+    ip: Ipv4Addr,
+    port: u16,
+    cidr: Ipv4Net,
+    rx: watch::Receiver<Status>,
+    shutdown: watch::Receiver<bool>,
+) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+    let listener = tokio::net::TcpListener::bind(SocketAddr::from((ip, port))).await?;
+    Ok(tokio::spawn(async move {
+        if let Err(e) = serve_status(listener, cidr, rx, shutdown).await {
+            tracing::warn!(error = %e, "page de statut arrêtée");
+        }
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::http;
+
+    #[test]
+    fn chemin_lan_ou_internet() {
+        let a = |s: &str| Some(s.parse::<SocketAddr>().unwrap());
+        assert_eq!(path_kind(a("192.168.1.5:1")), "lan");
+        assert_eq!(path_kind(a("10.0.0.1:1")), "lan");
+        assert_eq!(path_kind(a("100.64.1.1:1")), "lan");
+        assert_eq!(path_kind(a("8.8.8.8:1")), "internet");
+        assert_eq!(path_kind(a("[2001:db8::1]:1")), "internet");
+        assert_eq!(path_kind(None), "inconnu");
+    }
+
+    async fn run(cidr: &str) -> (SocketAddr, watch::Sender<bool>, watch::Sender<Status>) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let (stx, srx) = watch::channel(Status { mesh_name: "m".into(), node_name: "n1".into(), ..Default::default() });
+        let (down_tx, down_rx) = watch::channel(false);
+        tokio::spawn(serve_status(l, cidr.parse().unwrap(), srx, down_rx));
+        (addr, down_tx, stx)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refuse_les_clients_hors_cidr() {
+        let (addr, _d, _s) = run("10.73.0.0/16").await;
+        let (code, body) = tokio::task::spawn_blocking(move || http(addr, "GET", "/api/status", &[], "")).await.unwrap();
+        assert_eq!(code, 403);
+        assert!(!body.contains("n1"), "aucune fuite d'information");
+        let (code, _) = tokio::task::spawn_blocking(move || http(addr, "GET", "/", &[], "")).await.unwrap();
+        assert_eq!(code, 403);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn accepte_les_clients_du_cidr() {
+        let (addr, down, _s) = run("127.0.0.0/8").await;
+        let (code, body) = tokio::task::spawn_blocking(move || http(addr, "GET", "/api/status", &[], "")).await.unwrap();
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["node_name"], "n1");
+        let (code, html) = tokio::task::spawn_blocking(move || http(addr, "GET", "/", &[], "")).await.unwrap();
+        assert_eq!(code, 200);
+        assert!(html.contains("<svg") || html.contains("map"));
+        let _ = down.send(true);
+    }
+}

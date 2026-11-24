@@ -101,6 +101,22 @@ fn op_join_invite(dir: &Path, invite: &str, name: &str) -> String {
     .to_string()
 }
 
+/// Adhésion par lien d'enrôlement `https://hôte/j/<code>#ak=…` (Contrats v5) : HTTPS, sans UDP.
+fn op_join_url(dir: &Path, url: &str, name: &str) -> String {
+    let _ = std::fs::create_dir_all(dir);
+    let res: anyhow::Result<(String, String)> = (|| {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        let cert = rt.block_on(mesh_node::join_with_url(dir, url, name, DEFAULT_PORT, &[]))?;
+        let mesh = mesh_node::load(dir).map(|n| n.mesh.name).unwrap_or_default();
+        Ok((cert.mesh_ip.to_string(), mesh))
+    })();
+    match res {
+        Ok((ip, mesh)) => serde_json::json!({ "ok": true, "meshIp": ip, "meshName": mesh }),
+        Err(e) => serde_json::json!({ "ok": false, "error": format!("{e:#}") }),
+    }
+    .to_string()
+}
+
 fn op_request(dir: &Path, name: &str) -> String {
     let _ = std::fs::create_dir_all(dir);
     match mesh_node::create_join_request(dir, name, DEFAULT_PORT) {
@@ -345,6 +361,23 @@ mod jni_glue {
             let invite = arg(env, &invite)?;
             let name = arg(env, &name)?;
             JString::from_str(env, op_join_invite(&dir, &invite, &name))
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_rustmesh_vpn_MeshBridge_nativeJoinUrl<'l>(
+        mut env: EnvUnowned<'l>,
+        _c: JClass<'l>,
+        state_dir: JString<'l>,
+        url: JString<'l>,
+        name: JString<'l>,
+    ) -> JString<'l> {
+        env.with_env(|env| -> JResult<_> {
+            let dir = dir_of(env, &state_dir)?;
+            let url = arg(env, &url)?;
+            let name = arg(env, &name)?;
+            JString::from_str(env, op_join_url(&dir, &url, &name))
         })
         .resolve::<ThrowRuntimeExAndDefault>()
     }

@@ -9,6 +9,7 @@ members = [
     "crates/mesh-oidc",
     "crates/mesh-node",
     "crates/mesh-ipc",
+    "crates/mesh-web",
     "crates/mesh-daemon",
     "crates/mesh-agent",
     "crates/mesh-android",
@@ -32,6 +33,7 @@ mesh-oidc = { path = "crates/mesh-oidc" }
 mesh-node = { path = "crates/mesh-node" }
 mesh-ipc = { path = "crates/mesh-ipc" }
 mesh-daemon = { path = "crates/mesh-daemon" }
+mesh-web = { path = "crates/mesh-web" }
 
 windows-service = "0.8"
 tray-icon = { version = "0.26", default-features = false }

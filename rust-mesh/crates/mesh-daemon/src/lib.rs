@@ -13,6 +13,7 @@ use tracing::{error, info, warn};
 
 const DAEMON_FILE: &str = "daemon.toml";
 const DEFAULT_PORT: u16 = 51820;
+const DEFAULT_WEB_PORT: u16 = 8080;
 
 pub struct DaemonOptions {
     pub state_dir: PathBuf,
@@ -32,6 +33,12 @@ pub struct EnvConfig {
     pub init_cidr: Option<Ipv4Net>,
     /// Routes de sous-réseau du nœud fondateur (`MESH_INIT_ROUTES`, séparées par des virgules).
     pub init_routes: Vec<Ipv4Net>,
+    /// `MESH_WEB=off` : désactive la page de statut (Contrats v5).
+    pub web_off: bool,
+    /// `MESH_WEB_PORT` (défaut 8080) : port de la page de statut, sur l'IP mesh.
+    pub web_port: Option<u16>,
+    /// Portail d'enrôlement (autorité) : actif si `MESH_PORTAL_ADDR` est défini.
+    pub portal: Option<mesh_web::PortalConfig>,
 }
 
 fn env_str(k: &str) -> Option<String> {
@@ -53,7 +60,16 @@ impl EnvConfig {
             init_routes: env_str("MESH_INIT_ROUTES")
                 .map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect())
                 .unwrap_or_default(),
+            web_off: env_str("MESH_WEB").is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no")),
+            web_port: env_str("MESH_WEB_PORT").and_then(|s| s.parse().ok()),
+            portal: None,
         }
+    }
+
+    /// Complète `portal` depuis l'environnement, pour le dossier d'état donné.
+    pub fn with_state_dir(mut self, dir: &Path) -> Self {
+        self.portal = mesh_web::PortalConfig::from_env(dir.to_path_buf());
+        self
     }
 }
 
@@ -232,12 +248,23 @@ impl Daemon {
         let (status_tx, status_rx) = watch::channel(Status::default());
         let (stop_tx, stop_rx) = watch::channel(false);
 
+        // Page de statut sur l'IP mesh (lecture seule, clients du mesh uniquement), liée au moteur.
+        let (web_tx, web_rx) = watch::channel(false);
+        if !self.env.web_off {
+            let port = self.env.web_port.unwrap_or(DEFAULT_WEB_PORT);
+            match mesh_web::start_status(cert.mesh_ip, port, node.mesh.address_space, status_rx.clone(), web_rx).await {
+                Ok(_) => info!("page de statut : http://{}:{port}/", cert.mesh_ip),
+                Err(e) => warn!(error = %e, "page de statut indisponible"),
+            }
+        }
+
         let mut inner = self.inner.lock().await;
         inner.generation += 1;
         let generation = inner.generation;
         let me = self.clone();
         let done = tokio::spawn(async move {
             let res = Engine::run(cfg, tun, udp, routes.clone(), status_tx, stop_rx).await;
+            let _ = web_tx.send(true);
             drop(routes);
             drop(fwd);
             let mut inner = me.inner.lock().await;
@@ -314,6 +341,11 @@ impl Daemon {
         let name = name.or_else(|| self.env.node_name.clone()).unwrap_or_else(hostname);
         let port = self.env.listen_port.unwrap_or(DEFAULT_PORT);
         let t = task.clone();
+        if mesh_node::is_join_url(&invite) {
+            // Lien d'enrôlement HTTPS (QR / portail) : pas d'UDP ni d'OIDC, le code fait foi.
+            let res = mesh_node::join_with_url(&self.dir, &invite, &name, port, &self.env.extra_seeds).await;
+            return self.finish_join(task, res).await;
+        }
         let hooks = mesh_node::JoinHooks {
             on_prompt: Arc::new(move |p| {
                 warn!("authentification requise : ouvrez {} (code {})", p.best_url(), p.user_code);
@@ -328,6 +360,10 @@ impl Daemon {
             cancel: task.cancel.clone(),
         };
         let res = mesh_node::join_with_invite_hooks(&self.dir, &invite, &name, port, &self.env.extra_seeds, hooks).await;
+        self.finish_join(task, res).await;
+    }
+
+    async fn finish_join(self: Arc<Self>, task: Arc<JoinTask>, res: Result<mesh_core::MemberCert>) {
         let out: std::result::Result<(), String> = match res {
             Ok(cert) => {
                 info!("mesh rejoint : {} -> {}", cert.name, cert.mesh_ip);
@@ -483,7 +519,7 @@ impl Daemon {
 /// Exécute le démon jusqu'à ce que `shutdown` passe à `true`.
 pub async fn run(opts: DaemonOptions, mut shutdown: watch::Receiver<bool>) -> Result<()> {
     let dir = opts.state_dir;
-    let env = opts.env;
+    let env = opts.env.with_state_dir(&dir);
     std::fs::create_dir_all(&dir).with_context(|| format!("création de {}", dir.display()))?;
     #[cfg(unix)]
     {
@@ -549,6 +585,20 @@ pub async fn run(opts: DaemonOptions, mut shutdown: watch::Receiver<bool>) -> Re
         }
     }
 
+    // Portail d'enrôlement (autorité seulement, Contrats v5).
+    let (portal_stop_tx, portal_stop_rx) = watch::channel(false);
+    if let Some(pc) = env.portal.clone() {
+        if has_mesh(&dir) {
+            tokio::spawn(async move {
+                if let Err(e) = mesh_web::run_portal(pc, portal_stop_rx).await {
+                    error!(error = %e, "portail d'enrôlement");
+                }
+            });
+        } else {
+            warn!("MESH_PORTAL_ADDR défini mais aucun mesh : portail non démarré");
+        }
+    }
+
     let res = tokio::select! {
         r = &mut ipc => match r {
             Ok(Ok(())) => Ok(()),
@@ -559,6 +609,7 @@ pub async fn run(opts: DaemonOptions, mut shutdown: watch::Receiver<bool>) -> Re
     };
     info!("arrêt du démon");
     let _ = ipc_stop_tx.send(true);
+    let _ = portal_stop_tx.send(true);
     d.stop().await;
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ipc).await;
     res
