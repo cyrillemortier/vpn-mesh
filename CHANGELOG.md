@@ -10,6 +10,13 @@ Versions [semver](https://semver.org/lang/fr/) : un tag `vX.Y.Z` publie la relea
 
 ## Non publié
 
+## 0.3.0 — 2026-11-24
+
+- **Relais WSS** (`/relay`, `MESH_RELAY_WS=on`) : un nœud sans UDP vers les autres (4G, CGNAT, tunnel Cloudflare HTTP seulement) rejoint le mesh par WebSocket ; trames WireGuard opaques (chiffrées de bout en bout), relais entre pods par le mesh (un saut).
+- **Chemin `relay`** côté client (`MESH_RELAY_URL`, ou déduit du lien d'enrôlement) : bascule automatique sur le relais après 8 s sans paquet direct, **perçage de NAT coordonné** par le relais, retour automatique en direct dès qu'un handshake direct aboutit. Affiché partout (statut, CLI, page web, carte Android en orange).
+- **Fail fast** (Contrats v8) : tout client sans justificatif valide est rejeté immédiatement, sans session ni écriture — relais WSS (premier message sous 2 s, taille, fraîcheur, certificat, CRL, signature, nonce), enrôlement (taille et code avant tout décodage), WireGuard (mac1 et cookies vérifiés avant tout calcul Diffie-Hellman).
+- **Élection du point d'entrée** par Lease Kubernetes (`MESH_K8S_LEADER_LEASE`) : le leader porte le label `rust-mesh.mortier.live/leader=true`.
+
 ## 0.2.1 — 2026-11-24
 
 - **Inviter depuis n'importe quel membre autorisé** : rôle `invite` dans le certificat (`admin` et `authority` l'impliquent), API d'invitation par le mesh sur l'autorité (`/api/mesh/codes`, appelant identifié par son IP mesh, sans Keycloak).
