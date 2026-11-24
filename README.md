@@ -50,10 +50,10 @@ Secret : `HARBOR_PASSWORD`, hérité du niveau global de Gitea (rien à déclare
 
 ### Signature de l'APK (secret `ANDROID_KEYSTORE_B64`)
 
-Sans secret, la CI signe l'APK avec une clé debug aléatoire : il ne s'installe pas par-dessus l'application déjà présente et la vérification Android App Links (assetlinks du portail, `MESH_ANDROID_CERT_SHA256`) échoue. Pour signer avec la clé fixe (le keystore debug local) :
+Sans secret, la CI signe l'APK avec une clé debug aléatoire : il ne s'installe pas par-dessus l'application déjà présente et la vérification Android App Links (assetlinks du portail, `MESH_ANDROID_CERT_SHA256`) échoue. Pour signer avec la clé fixe : le keystore debug des builds locaux, créé par `scripts/build-android.sh` dans le cache Docker `rust-mesh/.cache/android-build/home/.android/` (ignoré par Git), empreinte `22:FD:18…:20:48` :
 
 ```bash
-base64 -w0 ~/.android/debug.keystore    # copier la sortie
+base64 -w0 rust-mesh/.cache/android-build/home/.android/debug.keystore; echo    # copier la sortie
 ```
 
 Puis Gitea > dépôt `admin/homelab-vpn` > Settings > Actions > Secrets > ajouter `ANDROID_KEYSTORE_B64` avec cette valeur. Secrets optionnels, si le keystore n'est pas le debug standard : `ANDROID_KEYSTORE_PASSWORD` (défaut `android`), `ANDROID_KEY_ALIAS` (défaut `androiddebugkey`), `ANDROID_KEY_PASSWORD` (défaut : mot de passe du keystore). Le keystore est décodé dans un fichier temporaire hors dépôt puis copié dans un conteneur éphémère qui re-signe l'APK avec `apksigner` : il n'entre dans aucune couche d'image. Le journal CI affiche l'empreinte SHA-256 du signataire ; la release échoue si un keystore est fourni et que l'empreinte diffère de `ANDROID_CERT_SHA256` (déclarée dans `release.yml`). Sans le secret (forks), le comportement reste celui d'avant. Versions : [CHANGELOG.md](CHANGELOG.md).
