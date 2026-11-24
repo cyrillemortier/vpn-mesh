@@ -1,9 +1,12 @@
-# CI/CD rust-mesh (Gitea Actions, runner gmktec « ubuntu-latest », socket Docker du runner monté).
+# CI/CD rust-mesh (Gitea Actions). Tout tourne sur le runner z640 (24 threads, 8 jobs simultanés,
+# Docker-in-Docker : démon distant du job, d'où les `docker build` + `docker cp` sans montage `-v`).
+# Le Z640 est allumé à la demande (wiki z640, Wake-on-LAN) : éteint, les jobs attendent en file.
+# Les 5 jobs de vérification sont indépendants et tournent en parallèle ; `publier` attend qu'ils soient verts.
 #  - CI (push main + pull_request) : clippy + tests, build Windows (mingw), APK Android, image Docker.
 #  - CD (push main uniquement, tout vert) : image poussée sur Harbor
 #      harbor.nuc.mortier.live/homelab/rust-mesh:latest et :main-<sha7>
 # Secret HARBOR_PASSWORD : synchronisé depuis Vaultwarden, comme les autres dépôts du homelab
-# (ligne sync-targets « gitea:admin/homelab-vpn:HARBOR_PASSWORD=password » sur l'élément Harbor).
+# (ligne sync-targets « gitea:homelab-vpn:HARBOR_PASSWORD=password » sur l'élément Harbor).
 name: ci
 on:
   push:
@@ -20,8 +23,8 @@ env:
   IMAGE: rust-mesh
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
+  clippy:
+    runs-on: z640
     container: rust:1.100-bookworm
     defaults:
       run:
@@ -34,14 +37,31 @@ jobs:
           path: |
             /usr/local/cargo/registry
             rust-mesh/target
-          key: cargo-test-${{ hashFiles('rust-mesh/Cargo.lock') }}
-          restore-keys: cargo-test-
+          key: cargo-clippy-${{ hashFiles('rust-mesh/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: cargo-clippy-${{ hashFiles('rust-mesh/Cargo.lock') }}-
       - run: rustup component add clippy
       - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  test:
+    runs-on: z640
+    container: rust:1.100-bookworm
+    defaults:
+      run:
+        working-directory: rust-mesh
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            /usr/local/cargo/registry
+            rust-mesh/target
+          key: cargo-test-${{ hashFiles('rust-mesh/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: cargo-test-${{ hashFiles('rust-mesh/Cargo.lock') }}-
       - run: cargo test --workspace
 
   windows-build:
-    runs-on: ubuntu-latest
+    runs-on: z640
     container: rust:1.100-bookworm
     defaults:
       run:
@@ -54,8 +74,8 @@ jobs:
           path: |
             /usr/local/cargo/registry
             rust-mesh/target
-          key: cargo-win-${{ hashFiles('rust-mesh/Cargo.lock') }}
-          restore-keys: cargo-win-
+          key: cargo-win-${{ hashFiles('rust-mesh/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: cargo-win-${{ hashFiles('rust-mesh/Cargo.lock') }}-
       - run: apt-get update && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
       - run: rustup target add x86_64-pc-windows-gnu
       - run: cargo build --release --target x86_64-pc-windows-gnu -p mesh-agent -p mesh-winsvc -p mesh-tray
@@ -68,7 +88,7 @@ jobs:
             rust-mesh/target/x86_64-pc-windows-gnu/release/mesh-tray.exe
 
   android:
-    runs-on: ubuntu-latest
+    runs-on: z640
     steps:
       - uses: actions/checkout@v4
       - run: rust-mesh/scripts/ci-docker-cli.sh
@@ -77,7 +97,7 @@ jobs:
         with: { name: android-apk, path: out/ }
 
   image:
-    runs-on: ubuntu-latest
+    runs-on: z640
     steps:
       - uses: actions/checkout@v4
       - run: rust-mesh/scripts/ci-docker-cli.sh
@@ -89,8 +109,8 @@ jobs:
   publier:
     # CD : uniquement sur push vers main, une fois toutes les vérifications vertes.
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [test, windows-build, android, image]
-    runs-on: ubuntu-latest
+    needs: [clippy, test, windows-build, android, image]
+    runs-on: z640
     steps:
       - uses: actions/checkout@v4
       - run: rust-mesh/scripts/ci-docker-cli.sh
