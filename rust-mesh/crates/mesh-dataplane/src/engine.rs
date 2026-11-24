@@ -257,6 +257,8 @@ impl Engine {
                             let mut io = NetIo { udp: &udp, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref() };
                             state.forward_from_client(src, dest, &payload, &mut io);
                         }
+                        EngineCmd::SetExit(sel) => state.set_exit(sel),
+                        EngineCmd::RenewNow => state.renew_now(),
                         EngineCmd::Revocations(crl) => {
                             let mut io = NetIo { udp: &udp, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref() };
                             state.apply_crl(crl, None, &mut io);

@@ -419,6 +419,7 @@ class MainActivity : Activity() {
             sb.append("Mon IP : ${st.optString("mesh_ip", "-")}\n")
             sb.append("Pairs : $n")
             if (off > 0) sb.append(" (+ $off hors ligne)")
+            exitLabel(st)?.let { sb.append("\nSortie : $it") }
         } else {
             sb.append(if (running) "Démarrage…" else "VPN arrêté")
         }
@@ -560,6 +561,23 @@ class MainActivity : Activity() {
             .show()
     }
 
+    /** « paris » ou « paris (injoignable : trafic direct) » ; null sans sortie choisie. */
+    private fun exitLabel(st: org.json.JSONObject): String? {
+        if (st.optString("exit_selected").isEmpty()) return null
+        val nodes = st.optJSONArray("exit_nodes")
+        var name = "inconnue"
+        for (i in 0 until (nodes?.length() ?: 0)) {
+            val n = nodes!!.getJSONObject(i)
+            if (n.optBoolean("selected")) name = n.optString("name")
+        }
+        val down = !st.optBoolean("exit_route_on") && !st.optBoolean("exit_kill_switch")
+        return name + when {
+            down -> " (injoignable : trafic direct)"
+            st.optBoolean("exit_kill_switch") && !st.optBoolean("exit_route_on") -> " (injoignable : trafic bloqué)"
+            else -> ""
+        }
+    }
+
     private fun showSettings() {
         val pad = dp(16)
         val box = LinearLayout(this).apply {
@@ -580,13 +598,86 @@ class MainActivity : Activity() {
         spin.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, labels)
         spin.setSelection(Settings.intervalsSec.indexOf(Settings.intervalSec(this)))
         box.addView(spin)
+
+        // Nœud de sortie : tout le trafic de l'appareil passe par le nœud choisi (il voit ce trafic en clair).
+        val dir = MeshVpnService.stateDir(this)
+        val cur = MeshBridge.parse(MeshBridge.nativeExitState(dir))
+        val curId = cur.optString("selected")
+        box.addView(heading("Nœud de sortie"))
+        val st = MeshBridge.parse(MeshBridge.nativeStatus())
+        val nodes = st.optJSONArray("exit_nodes")
+        val ids = ArrayList<String>()
+        val radios = android.widget.RadioGroup(this)
+        fun radio(label: String, id: String, enabled: Boolean = true) {
+            val rb = android.widget.RadioButton(this).apply {
+                text = label
+                isEnabled = enabled
+                alpha = if (enabled) 1f else 0.5f
+                this.id = View.generateViewId()
+            }
+            radios.addView(rb)
+            ids.add(id)
+            if (id == curId) rb.isChecked = true
+        }
+        radio("Aucun (trafic direct)", "")
+        for (i in 0 until (nodes?.length() ?: 0)) {
+            val n = nodes!!.getJSONObject(i)
+            val online = n.optBoolean("online")
+            val path = when (n.optString("path")) { "relay" -> "relais"; "lan", "internet" -> "direct"; else -> "-" }
+            val rtt = if (n.has("rtt_ms") && !n.isNull("rtt_ms")) " · ${n.optInt("rtt_ms")} ms" else ""
+            radio("${n.optString("name")}  ${n.optString("mesh_ip")}\n" +
+                (if (online) "en ligne" else "hors ligne") + " · $path$rtt", n.optString("node_id"))
+        }
+        // Une sortie choisie mais absente de la liste (VPN arrêté, nœud disparu) reste affichée pour pouvoir la retirer.
+        if (curId.isNotEmpty() && !ids.contains(curId)) radio("Sortie choisie (${curId.take(8)}…)", curId, true)
+        box.addView(radios)
+        if (!MeshVpnService.running) {
+            box.addView(TextView(this).apply {
+                text = "Connectez le VPN pour voir les nœuds de sortie disponibles."
+                textSize = 12f
+            })
+        } else if ((nodes?.length() ?: 0) == 0) {
+            box.addView(TextView(this).apply {
+                text = "Aucun nœud de sortie dans ce mesh (rôle « exit » accordé par l'autorité)."
+                textSize = 12f
+            })
+        }
+        val killBox = CheckBox(this).apply {
+            text = "Kill switch : bloquer l'Internet si la sortie est injoignable"
+            isChecked = cur.optBoolean("killSwitch", false)
+        }
+        val lanBox = CheckBox(this).apply {
+            text = "Accès au réseau local (hors du tunnel)"
+            isChecked = cur.optBoolean("allowLan", true)
+        }
+        box.addView(killBox)
+        box.addView(lanBox)
+        box.addView(TextView(this).apply {
+            text = "Le nœud de sortie voit votre trafic Internet en clair. Aucune connexion entrante depuis Internet n'atteint cet appareil."
+            textSize = 12f
+        })
         AlertDialog.Builder(this)
             .setTitle("Paramètres")
-            .setView(box)
+            .setView(ScrollView(this).apply { addView(box) })
             .setNegativeButton("Annuler", null)
             .setPositiveButton("Enregistrer") { _, _ ->
                 Settings.setShowMap(this, mapBox.isChecked)
                 Settings.setIntervalSec(this, Settings.intervalsSec[spin.selectedItemPosition])
+                val checked = radios.indexOfChild(radios.findViewById(radios.checkedRadioButtonId))
+                val newId = ids.getOrElse(checked) { curId }
+                val changed = newId != curId || killBox.isChecked != cur.optBoolean("killSwitch", false) ||
+                    lanBox.isChecked != cur.optBoolean("allowLan", true)
+                if (changed) {
+                    val r = MeshBridge.parse(
+                        MeshBridge.nativeExitSet(dir, newId, if (killBox.isChecked) 1 else 0, if (lanBox.isChecked) 1 else 0)
+                    )
+                    if (!r.optBoolean("ok")) {
+                        toast("Sortie : ${r.optString("error", "échec")}")
+                    } else if (MeshVpnService.running) {
+                        MeshVpnService.exitDns = null
+                        startForegroundService(Intent(this, MeshVpnService::class.java).setAction(MeshVpnService.ACTION_RESTART))
+                    }
+                }
                 refreshStatus()
             }
             .show()

@@ -354,6 +354,15 @@ pub fn roles_allow_invite(roles: &[String]) -> bool {
     roles.iter().any(|r| matches!(r.as_str(), "invite" | "admin" | "authority"))
 }
 
+/// Rôle donnant le droit d'être nœud de sortie (Contrats v11-exit) : décerné par l'autorité.
+pub const ROLE_EXIT: &str = "exit";
+
+/// Vrai si ces rôles autorisent à offrir une sortie Internet. `admin` / `authority` ne l'impliquent PAS :
+/// le rôle doit être accordé explicitement (un nœud de sortie voit le trafic en clair de ses clients).
+pub fn roles_allow_exit(roles: &[String]) -> bool {
+    roles.iter().any(|r| r == ROLE_EXIT)
+}
+
 impl MemberCert {
     pub fn is_expired(&self, now: u64) -> bool {
         self.expires_at.is_some_and(|exp| now >= exp)
@@ -362,6 +371,11 @@ impl MemberCert {
     /// Droit d'inviter (rôle `invite`, ou `admin` / `authority` qui l'impliquent).
     pub fn can_invite(&self) -> bool {
         roles_allow_invite(&self.roles)
+    }
+
+    /// Droit d'offrir une sortie Internet (rôle `exit`, explicite).
+    pub fn can_exit(&self) -> bool {
+        roles_allow_exit(&self.roles)
     }
 }
 
@@ -580,6 +594,8 @@ mod tests {
         assert!(roles_allow_invite(&r(&["authority"])), "authority implique invite");
         assert!(!roles_allow_invite(&r(&["member"])));
         assert!(!roles_allow_invite(&[]));
+        assert!(roles_allow_exit(&r(&["member", "exit"])));
+        assert!(!roles_allow_exit(&r(&["admin", "authority", "invite"])), "exit n'est jamais implicite");
     }
 
     #[test]

@@ -59,6 +59,13 @@ pub struct StatusDto {
     pub observed_endpoints: Vec<String>,
     pub peers: Vec<PeerDto>,
     pub topology: Vec<mesh_dataplane::Edge>,
+    /// Nœuds de sortie Internet connus et sortie choisie (Contrats v11-exit).
+    pub exit_nodes: Vec<mesh_dataplane::ExitNodeStatus>,
+    pub exit_selected: Option<String>,
+    pub exit_offering: bool,
+    pub exit_route_on: bool,
+    pub exit_kill_switch: bool,
+    pub exit_allow_lan: bool,
 }
 
 pub use mesh_dataplane::path_kind;
@@ -77,6 +84,12 @@ pub fn to_dto(s: &Status) -> StatusDto {
         cert_expires_at: s.cert_expires_at,
         observed_endpoints: s.observed_endpoints.iter().map(|e| e.to_string()).collect(),
         topology: s.topology.clone(),
+        exit_nodes: s.exit_nodes.clone(),
+        exit_selected: s.exit_selected.clone(),
+        exit_offering: s.exit_offering,
+        exit_route_on: s.exit_route_on,
+        exit_kill_switch: s.exit_kill_switch,
+        exit_allow_lan: s.exit_allow_lan,
         peers: s
             .peers
             .iter()
@@ -193,6 +206,22 @@ mod tests {
         assert_eq!(path_kind(a("8.8.8.8:1")), "internet");
         assert_eq!(path_kind(a("[2001:db8::1]:1")), "internet");
         assert_eq!(path_kind(None), "inconnu");
+    }
+
+    #[test]
+    fn dto_expose_les_sorties() {
+        let s = Status {
+            exit_nodes: vec![mesh_dataplane::ExitNodeStatus { node_id: "ab".into(), name: "paris".into(), online: true, selected: true, ..Default::default() }],
+            exit_selected: Some("ab".into()),
+            exit_route_on: true,
+            ..Default::default()
+        };
+        let v = serde_json::to_value(to_dto(&s)).unwrap();
+        assert_eq!(v["exit_selected"], "ab");
+        assert_eq!(v["exit_nodes"][0]["name"], "paris");
+        assert_eq!(v["exit_nodes"][0]["online"], true);
+        assert_eq!(v["exit_route_on"], true);
+        assert_eq!(serde_json::to_value(to_dto(&Status::default())).unwrap()["exit_nodes"], serde_json::json!([]));
     }
 
     async fn run(cidr: &str) -> (SocketAddr, watch::Sender<bool>, watch::Sender<Status>) {

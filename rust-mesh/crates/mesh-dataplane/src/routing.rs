@@ -84,6 +84,23 @@ mod tests {
     }
 
     #[test]
+    fn sortie_par_defaut_et_routes_specifiques() {
+        let (exit, sub, peer) = (NodeId([1; 16]), NodeId([2; 16]), NodeId([3; 16]));
+        let t = RouteTable::from_entries(vec![
+            (net("0.0.0.0/0"), exit),
+            (net("10.73.0.0/16"), peer),
+            (net("192.168.60.0/24"), sub),
+        ]);
+        assert_eq!(t.lookup("8.8.8.8".parse().unwrap()), Some(exit));
+        assert_eq!(t.lookup("10.73.4.4".parse().unwrap()), Some(peer), "le mesh reste sur son pair");
+        assert_eq!(t.lookup("192.168.60.9".parse().unwrap()), Some(sub), "le sous-réseau reste sur son routeur");
+        // le 0.0.0.0/0 de la sortie n'est jamais une route système « sous-réseau de pair »
+        let r = [net("0.0.0.0/0"), net("192.168.60.0/24")];
+        let out = compute_sink_routes(r.iter().filter(|n| n.prefix_len() > 0), &net("10.73.0.0/16"), &[]);
+        assert_eq!(out, vec![net("192.168.60.0/24")]);
+    }
+
+    #[test]
     fn sink_routes_filtering() {
         let space = net("10.73.0.0/16");
         let rs = [net("10.73.5.0/24"), net("192.168.1.0/24"), net("172.16.0.0/12"), net("192.168.1.0/24")];

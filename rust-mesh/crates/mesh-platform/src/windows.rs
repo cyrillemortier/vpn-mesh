@@ -27,7 +27,7 @@ pub fn add_route(_ifname: &str, idx: u32, net: Ipv4Net) -> bool {
 pub fn del_route(_ifname: &str, idx: u32, net: Ipv4Net) -> bool {
     run_cmd("netsh", &["interface", "ipv4", "delete", "route", &format!("prefix={net}"), &format!("interface={idx}"), "store=active"])
 }
-pub fn enable_subnet_router(_: &str, _: Ipv4Net, _: &[Ipv4Net]) -> anyhow::Result<ForwardingGuard> {
+pub fn enable_subnet_router(_: &str, _: Ipv4Net, _: &[Ipv4Net], _: bool) -> anyhow::Result<ForwardingGuard> {
     tracing::warn!("subnet router non supporté sur Windows");
     Ok(ForwardingGuard { _private: () })
 }

@@ -51,6 +51,33 @@ pub enum Request {
     Revoke { target: String, #[serde(default)] reason: Option<String> },
     /// Autorité : liste des certificats émis.
     Nodes,
+    /// Choisit la sortie Internet de ce client (nom, node_id complet ou préfixe d'un nœud de `exit_nodes`). À chaud.
+    ExitUse { target: String },
+    /// Retire la sortie : le trafic repasse en direct.
+    ExitOff,
+    /// Options de la sortie (kill switch, réseau local) ; `None` : inchangé.
+    ExitOptions {
+        #[serde(default)]
+        kill_switch: Option<bool>,
+        #[serde(default)]
+        allow_lan: Option<bool>,
+    },
+    /// Offre (ou retire l'offre) d'une sortie Internet sur ce nœud (rôle `exit` requis). `dns` : résolveur annoncé,
+    /// chaîne vide pour l'effacer, absent pour ne pas y toucher.
+    ExitOffer {
+        on: bool,
+        #[serde(default)]
+        dns: Option<String>,
+    },
+    /// Autorité : accorde (ou retire) un rôle (`exit`, `invite`) à un nœud ; effectif à son prochain renouvellement.
+    Grant {
+        target: String,
+        role: String,
+        #[serde(default)]
+        remove: bool,
+    },
+    /// Demande un renouvellement immédiat du certificat de ce nœud (prise en compte d'un rôle accordé).
+    Renew,
 }
 
 /// Une ligne de `mesh nodes`.
@@ -66,6 +93,8 @@ pub struct NodeInfo {
     /// Propriétaire humain authentifié par OIDC (Contrats v4).
     #[serde(default)]
     pub owner: Option<String>,
+    #[serde(default)]
+    pub roles: Vec<String>,
 }
 
 /// Ce que l'humain doit faire pour s'authentifier (device flow OIDC).

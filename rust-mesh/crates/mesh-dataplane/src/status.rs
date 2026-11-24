@@ -40,6 +40,38 @@ pub struct Status {
     /// Ce nœud est dans le réseau interne (Contrats v9) : il publie le relais, pas son endpoint public.
     #[serde(default)]
     pub internal_network: bool,
+    /// Ce nœud offre une sortie Internet (rôle `exit` + opt-in local, Contrats v11-exit).
+    #[serde(default)]
+    pub exit_offering: bool,
+    /// Nœuds de sortie connus (annonce valide d'un pair dont le certificat porte le rôle `exit`).
+    #[serde(default)]
+    pub exit_nodes: Vec<ExitNodeStatus>,
+    /// `node_id` de la sortie choisie sur ce client.
+    #[serde(default)]
+    pub exit_selected: Option<String>,
+    /// La route par défaut du système passe par le tunnel (sortie joignable, ou kill switch).
+    #[serde(default)]
+    pub exit_route_on: bool,
+    #[serde(default)]
+    pub exit_kill_switch: bool,
+    #[serde(default)]
+    pub exit_allow_lan: bool,
+}
+
+/// Un nœud de sortie dans la liste (`mesh exit list`, `/api/status`, page web, Android).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct ExitNodeStatus {
+    pub node_id: String,
+    pub name: String,
+    pub mesh_ip: Option<Ipv4Addr>,
+    /// Joignable : handshake récent et signe de vie (faux : grisé).
+    pub online: bool,
+    /// `lan`, `internet`, `relay` ou `inconnu`.
+    pub path: String,
+    pub rtt_ms: Option<u32>,
+    pub last_handshake_secs: Option<u64>,
+    pub dns: Option<std::net::IpAddr>,
+    pub selected: bool,
 }
 
 /// Arête de la topologie : `a` < `b` (node_id hexadécimaux).

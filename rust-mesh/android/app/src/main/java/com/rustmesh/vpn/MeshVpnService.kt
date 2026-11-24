@@ -6,15 +6,32 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.IpPrefix
 import android.net.VpnService
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.util.Log
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
+import java.net.InetAddress
 
 /** Service VPN au premier plan : établit le TUN et lance le moteur Rust. */
 class MeshVpnService : VpnService() {
     private var tun: ParcelFileDescriptor? = null
+    private val main = Handler(Looper.getMainLooper())
+
+    /** Nombre de relevés consécutifs en désaccord avec la configuration appliquée (évite de reconstruire sur un battement). */
+    private var exitPending = 0
+
+    private val exitWatch = object : Runnable {
+        override fun run() {
+            if (running) checkExit()
+            if (running) main.postDelayed(this, EXIT_POLL_MS)
+        }
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
@@ -23,6 +40,11 @@ class MeshVpnService : VpnService() {
             return START_NOT_STICKY
         }
         startForegroundCompat()
+        if (intent?.action == ACTION_RESTART) {
+            // Choix de la sortie modifié : on reconstruit le VPN (routes, DNS) avec la nouvelle configuration.
+            stopMesh()
+            exitDns = null
+        }
         if (!startMesh()) {
             stopMesh()
             stopSelf()
@@ -31,7 +53,9 @@ class MeshVpnService : VpnService() {
         return START_STICKY
     }
 
-    private fun startMesh(): Boolean {
+    private fun strings(a: JSONArray?): List<String> = (0 until (a?.length() ?: 0)).map { a!!.getString(it) }
+
+    private fun startMesh(routeOn: Boolean = true): Boolean {
         if (running) return true
         val dir = stateDir(this)
         val cfg = MeshBridge.parse(MeshBridge.nativeConfig(dir))
@@ -40,6 +64,8 @@ class MeshVpnService : VpnService() {
             lastError = cfg.optString("error", "config invalide")
             return false
         }
+        // Le moteur protège ses sockets TCP (relais WSS) avec ce service : sans cela ils boucleraient dans le tunnel.
+        MeshBridge.nativeSetProtector(this)
         val builder = Builder()
             .setSession("Rust Mesh")
             .setMtu(cfg.getInt("mtu"))
@@ -50,6 +76,9 @@ class MeshVpnService : VpnService() {
             val (net, len) = routes.getString(i).split("/").let { it[0] to it[1].toInt() }
             builder.addRoute(net, len)
         }
+        val exit = cfg.optJSONObject("exit")
+        val exitOn = exit != null && routeOn
+        if (exit != null && exitOn) addExitRoutes(builder, exit)
         val pfd = builder.establish()
         if (pfd == null) {
             lastError = "VPN non autorisé"
@@ -62,8 +91,10 @@ class MeshVpnService : VpnService() {
             return false
         }
         tun = pfd
+        exitRouteApplied = exitOn
+        exitPending = 0
         // detachFd : Rust devient propriétaire du fd TUN.
-        if (!MeshBridge.nativeStart(dir, pfd.detachFd(), udpFd)) {
+        if (!MeshBridge.nativeStart(dir, pfd.detachFd(), udpFd, exitOn)) {
             lastError = "démarrage du moteur échoué"
             tun = null
             return false
@@ -71,10 +102,72 @@ class MeshVpnService : VpnService() {
         lastError = null
         running = true
         TrafficMonitor.start(this)
+        main.removeCallbacks(exitWatch)
+        if (exit != null) main.postDelayed(exitWatch, EXIT_POLL_MS)
         return true
     }
 
+    /**
+     * Sortie Internet : 0.0.0.0/0 dans le tunnel. Réseau local hors tunnel (`allowLan`) : `excludeRoute` dès Android 13,
+     * sinon routes complémentaires calculées côté Rust. `::/0` est capturé aussi : le plan de données ne porte pas
+     * IPv6, il est donc bloqué au lieu de sortir en clair. DNS : celui annoncé par la sortie, sinon un défaut joint
+     * à travers le tunnel.
+     */
+    private fun addExitRoutes(builder: Builder, exit: JSONObject) {
+        val exclude = strings(exit.optJSONArray("exclude"))
+        if (exclude.isEmpty()) {
+            builder.addRoute("0.0.0.0", 0)
+        } else if (Build.VERSION.SDK_INT >= 33) {
+            builder.addRoute("0.0.0.0", 0)
+            for (e in exclude) {
+                val (net, len) = e.split("/").let { it[0] to it[1].toInt() }
+                builder.excludeRoute(IpPrefix(InetAddress.getByName(net), len))
+            }
+        } else {
+            for (c in strings(exit.optJSONArray("complement"))) {
+                val (net, len) = c.split("/").let { it[0] to it[1].toInt() }
+                builder.addRoute(net, len)
+            }
+        }
+        if (exit.optBoolean("blockV6", true)) builder.addRoute("::", 0)
+        val dns = exitDns?.let { listOf(it) } ?: strings(exit.optJSONArray("dns"))
+        for (d in dns) builder.addDnsServer(d)
+    }
+
+    /**
+     * Surveille la sortie : sans kill switch, la route par défaut est retirée quand la sortie est injoignable (trafic
+     * direct) et remise quand elle revient ; le DNS annoncé par la sortie est appliqué. Chaque changement reconstruit
+     * le VPN, après deux relevés concordants.
+     */
+    private fun checkExit() {
+        val st = MeshBridge.parse(MeshBridge.nativeStatus())
+        val sel = st.optString("exit_selected")
+        if (sel.isEmpty()) return
+        val desired = st.optBoolean("exit_kill_switch") || st.optBoolean("exit_route_on")
+        var dns: String? = null
+        val nodes = st.optJSONArray("exit_nodes")
+        for (i in 0 until (nodes?.length() ?: 0)) {
+            val n = nodes!!.getJSONObject(i)
+            if (n.optBoolean("selected")) dns = n.optString("dns").takeIf { it.isNotEmpty() && it != "null" }
+        }
+        val dnsChanged = desired && dns != null && dns != exitDns
+        if (desired != exitRouteApplied || dnsChanged) {
+            if (++exitPending >= 2) {
+                Log.i(TAG, "sortie : route=$desired dns=$dns, reconstruction du VPN")
+                if (dnsChanged) exitDns = dns
+                stopMesh()
+                if (!startMesh(desired)) {
+                    stopMesh()
+                    stopSelf()
+                }
+            }
+        } else {
+            exitPending = 0
+        }
+    }
+
     private fun stopMesh() {
+        main.removeCallbacks(exitWatch)
         TrafficMonitor.stop() // dernier relevé avant l'arrêt du moteur
         MeshBridge.nativeStop()
         tun?.let { runCatching { it.close() } } // fd déjà détaché : sans effet
@@ -126,9 +219,18 @@ class MeshVpnService : VpnService() {
         const val TAG = "MeshVpn"
         const val CHANNEL = "mesh"
         const val ACTION_STOP = "com.rustmesh.vpn.STOP"
+        /** Reconstruit le VPN (nouvelle sortie, options) sans passer par l'arrêt complet. */
+        const val ACTION_RESTART = "com.rustmesh.vpn.RESTART"
+        private const val EXIT_POLL_MS = 3000L
 
         @Volatile var running = false
         @Volatile var lastError: String? = null
+
+        /** La route 0.0.0.0/0 est dans le VPN actuellement construit. */
+        @Volatile var exitRouteApplied = false
+
+        /** DNS annoncé par la sortie, appris du statut (null : défaut de la configuration). */
+        @Volatile var exitDns: String? = null
 
         fun stateDir(ctx: android.content.Context): String =
             File(ctx.filesDir, "rust-mesh").apply { mkdirs() }.absolutePath

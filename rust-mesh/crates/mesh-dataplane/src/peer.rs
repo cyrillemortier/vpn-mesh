@@ -155,6 +155,8 @@ pub struct Peer {
     pub index: u32,
     pub shared: Arc<Shared>,
     pub allowed: Vec<Ipv4Net>,
+    /// Offre de sortie retenue (annonce du Hello ET rôle `exit` du certificat vérifié, Contrats v11-exit).
+    pub exit: Option<mesh_proto::ExitOffer>,
     pub candidates: Vec<SocketAddr>,
     pub up: bool,
     /// Liens annoncés par ce pair dans son dernier Hello valide, et leur horodatage.
@@ -186,6 +188,7 @@ impl Peer {
         Self {
             node_id: cert.node_id,
             allowed: crate::routing::allowed_ips(&cert),
+            exit: None,
             cert,
             index,
             shared: Arc::new(Shared::new(tunn)),

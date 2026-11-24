@@ -10,6 +10,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 mesh-core = { workspace = true }
+ipnet = { workspace = true }
 mesh-node = { workspace = true }
 mesh-dataplane = { workspace = true }
 mesh-web = { workspace = true }

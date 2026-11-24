@@ -33,23 +33,114 @@ const RULE_PRIO_MAIN: u32 = 5273;
 const RULE_PRIO_MESH: u32 = 5274;
 
 fn ensure_rules() {
-    let out = Command::new("ip").args(["-4", "rule", "show"]).output();
+    ensure_rules_family("-4");
+}
+
+/// Règles de politique pour une famille (`-4` / `-6`) : voir la note sur `FWMARK`.
+fn ensure_rules_family(fam: &str) {
+    let out = Command::new("ip").args([fam, "rule", "show"]).output();
     let rules = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     let table = ROUTE_TABLE.to_string();
     if !rules.lines().any(|l| l.starts_with(&format!("{RULE_PRIO_MAIN}:"))) {
-        run_cmd("ip", &["-4", "rule", "add", "priority", &RULE_PRIO_MAIN.to_string(), "table", "main", "suppress_prefixlength", "0"]);
+        run_cmd("ip", &[fam, "rule", "add", "priority", &RULE_PRIO_MAIN.to_string(), "table", "main", "suppress_prefixlength", "0"]);
     }
     if !rules.lines().any(|l| l.starts_with(&format!("{RULE_PRIO_MESH}:"))) {
-        run_cmd("ip", &["-4", "rule", "add", "priority", &RULE_PRIO_MESH.to_string(), "not", "fwmark", &format!("{FWMARK:#x}"), "table", &table]);
+        run_cmd("ip", &[fam, "rule", "add", "priority", &RULE_PRIO_MESH.to_string(), "not", "fwmark", &format!("{FWMARK:#x}"), "table", &table]);
     }
 }
 
 fn drop_rules_if_unused() {
-    let out = Command::new("ip").args(["-4", "route", "show", "table", &ROUTE_TABLE.to_string()]).output();
+    drop_rules_family_if_unused("-4");
+}
+
+fn drop_rules_family_if_unused(fam: &str) {
+    let out = Command::new("ip").args([fam, "route", "show", "table", &ROUTE_TABLE.to_string()]).output();
     let empty = out.map(|o| o.stdout.iter().all(|b| b.is_ascii_whitespace())).unwrap_or(false);
     if empty {
-        run_cmd("ip", &["-4", "rule", "del", "priority", &RULE_PRIO_MESH.to_string()]);
-        run_cmd("ip", &["-4", "rule", "del", "priority", &RULE_PRIO_MAIN.to_string()]);
+        run_cmd("ip", &[fam, "rule", "del", "priority", &RULE_PRIO_MESH.to_string()]);
+        run_cmd("ip", &[fam, "rule", "del", "priority", &RULE_PRIO_MAIN.to_string()]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sortie Internet côté client (Contrats v11-exit)
+// ---------------------------------------------------------------------------
+
+/// Commandes de la route par défaut dans la table 5274, sans les règles de politique (déjà posées par
+/// `ensure_rules*`). IPv4 : défaut via l'interface du mesh. IPv6 : route `unreachable` (le plan de données ne porte pas
+/// IPv6 : sans elle, l'IPv6 sortirait en clair hors du tunnel). Les sockets marqués (`SO_MARK`) ne passent jamais par là.
+pub(crate) fn exit_route_cmds(ifname: &str, on: bool) -> Vec<Vec<String>> {
+    let table = ROUTE_TABLE.to_string();
+    let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    if on {
+        vec![
+            v(&["ip", "-4", "route", "replace", "default", "dev", ifname, "table", &table]),
+            v(&["ip", "-6", "route", "replace", "unreachable", "default", "table", &table]),
+        ]
+    } else {
+        vec![
+            v(&["ip", "-4", "route", "del", "default", "dev", ifname, "table", &table]),
+            v(&["ip", "-6", "route", "del", "unreachable", "default", "table", &table]),
+        ]
+    }
+}
+
+/// Commandes `resolvectl` : DNS de la sortie sur l'interface du mesh, domaine `~.` (toutes les requêtes) ; `None` : retour
+/// à la configuration d'origine (`revert`).
+pub(crate) fn dns_cmds(ifname: &str, dns: Option<std::net::IpAddr>) -> Vec<Vec<String>> {
+    let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    match dns {
+        Some(ip) => vec![
+            v(&["resolvectl", "dns", ifname, &ip.to_string()]),
+            v(&["resolvectl", "domain", ifname, "~."]),
+            v(&["resolvectl", "default-route", ifname, "yes"]),
+        ],
+        None => vec![v(&["resolvectl", "revert", ifname])],
+    }
+}
+
+fn run_all(cmds: &[Vec<String>]) -> bool {
+    let mut ok = true;
+    for c in cmds {
+        let args: Vec<&str> = c[1..].iter().map(String::as_str).collect();
+        ok &= run_cmd(&c[0], &args);
+    }
+    ok
+}
+
+/// `resolvectl` est-il disponible (systemd-resolved) ?
+fn have_resolvectl() -> bool {
+    Command::new("resolvectl").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+}
+
+/// Applique le passage à `new` depuis `prev` : route par défaut (IPv4 via mesh0, IPv6 bloqué) et DNS.
+/// L'option `allow_lan` n'a pas de coût ici : les routes plus spécifiques de la table principale (réseaux locaux
+/// connectés) l'emportent déjà sur le défaut grâce à la règle `suppress_prefixlength 0`.
+pub fn exit_apply(ifname: &str, prev: &crate::ExitRouting, new: &crate::ExitRouting) {
+    if new.default_route && !prev.default_route {
+        ensure_rules_family("-4");
+        ensure_rules_family("-6");
+        run_all(&exit_route_cmds(ifname, true));
+    } else if !new.default_route && prev.default_route {
+        for c in exit_route_cmds(ifname, false) {
+            let args: Vec<&str> = c[1..].iter().map(String::as_str).collect();
+            run_cmd(&c[0], &args);
+        }
+        drop_rules_if_unused();
+        drop_rules_family_if_unused("-6");
+    }
+    if new.dns != prev.dns {
+        if new.dns.is_none() && prev.dns.is_some() {
+            if have_resolvectl() {
+                run_all(&dns_cmds(ifname, None));
+            }
+        } else if new.dns.is_some() {
+            if have_resolvectl() {
+                run_all(&dns_cmds(ifname, new.dns));
+            } else {
+                tracing::warn!("systemd-resolved absent (resolvectl) : le DNS de la sortie n'est pas appliqué, vos requêtes DNS passent par le tunnel avec votre résolveur actuel");
+            }
+        }
     }
 }
 
@@ -66,7 +157,7 @@ pub fn del_route(ifname: &str, _idx: u32, net: Ipv4Net) -> bool {
 }
 
 /// Marque le socket UDP du mesh (exige CAP_NET_ADMIN ; sans elle, avertissement et pas de marque).
-pub fn mark_socket(fd: std::os::fd::RawFd) {
+pub fn mark_socket(fd: std::os::fd::RawFd) -> bool {
     let mark: libc::c_int = FWMARK as libc::c_int;
     // SAFETY: fd est un socket valide le temps de l'appel ; option entière de taille correcte.
     let r = unsafe {
@@ -75,17 +166,22 @@ pub fn mark_socket(fd: std::os::fd::RawFd) {
     if r != 0 {
         tracing::warn!("SO_MARK impossible ({}) : un pair situé dans un sous-réseau routé pourrait être injoignable", std::io::Error::last_os_error());
     }
+    r == 0
 }
 
 /// Script nft idempotent : `table` (crée si absente) puis `delete table` puis recréation.
-pub(crate) fn nft_script(ifname: &str, mesh_cidr: Ipv4Net, routes: &[Ipv4Net]) -> String {
+pub(crate) fn nft_script(ifname: &str, mesh_cidr: Ipv4Net, routes: &[Ipv4Net], exit: bool) -> String {
     let mut s = String::new();
     s.push_str("table inet rust_mesh\ndelete table inet rust_mesh\n");
     s.push_str("table inet rust_mesh {\n");
     s.push_str("  chain forward {\n    type filter hook forward priority filter; policy accept;\n");
     s.push_str(&format!("    iifname \"{ifname}\" accept\n    oifname \"{ifname}\" accept\n  }}\n"));
     s.push_str("  chain postrouting {\n    type nat hook postrouting priority srcnat; policy accept;\n");
-    if !routes.is_empty() {
+    if exit {
+        // Nœud de sortie : tout le trafic issu du mesh qui ne repart pas dans le tunnel est masqueradé (IP source du
+        // lien montant). Cette règle englobe celle des sous-réseaux annoncés.
+        s.push_str(&format!("    ip saddr {mesh_cidr} oifname != \"{ifname}\" masquerade\n"));
+    } else if !routes.is_empty() {
         let list: Vec<String> = routes.iter().map(|r| r.to_string()).collect();
         s.push_str(&format!(
             "    ip saddr {mesh_cidr} ip daddr {{ {} }} masquerade\n",
@@ -122,6 +218,7 @@ pub fn enable_subnet_router(
     ifname: &str,
     mesh_cidr: Ipv4Net,
     routes: &[Ipv4Net],
+    exit: bool,
 ) -> anyhow::Result<ForwardingGuard> {
     if ifname.is_empty()
         || !ifname.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
@@ -139,7 +236,7 @@ pub fn enable_subnet_router(
     };
     let guard = ForwardingGuard { prev_ip_forward: prev };
     // en cas d'erreur nft, le guard est droppé et restaure ip_forward
-    nft_apply(&nft_script(ifname, mesh_cidr, routes))?;
+    nft_apply(&nft_script(ifname, mesh_cidr, routes, exit))?;
     Ok(guard)
 }
 
@@ -161,12 +258,38 @@ mod tests {
             "mesh0",
             "100.64.0.0/10".parse().unwrap(),
             &["192.168.1.0/24".parse().unwrap(), "10.0.0.0/8".parse().unwrap()],
+            false,
         );
         assert!(s.starts_with("table inet rust_mesh\ndelete table inet rust_mesh\n"));
         assert!(s.contains("iifname \"mesh0\" accept"));
         assert!(s.contains("oifname \"mesh0\" accept"));
         assert!(s.contains("ip saddr 100.64.0.0/10 ip daddr { 192.168.1.0/24, 10.0.0.0/8 } masquerade"));
-        let e = nft_script("mesh0", "100.64.0.0/10".parse().unwrap(), &[]);
+        let e = nft_script("mesh0", "100.64.0.0/10".parse().unwrap(), &[], false);
         assert!(!e.contains("masquerade"));
+    }
+
+    #[test]
+    fn script_nœud_de_sortie() {
+        let s = nft_script("mesh0", "10.73.0.0/16".parse().unwrap(), &["192.168.1.0/24".parse().unwrap()], true);
+        // jeu minimal et idempotent : table recréée, forward accepté, une seule règle de masquerade
+        assert!(s.starts_with("table inet rust_mesh\ndelete table inet rust_mesh\n"));
+        assert!(s.contains("iifname \"mesh0\" accept") && s.contains("oifname \"mesh0\" accept"));
+        assert!(s.contains("ip saddr 10.73.0.0/16 oifname != \"mesh0\" masquerade"));
+        assert_eq!(s.matches("masquerade").count(), 1);
+        assert!(!s.contains("daddr"));
+    }
+
+    #[test]
+    fn commandes_route_et_dns_de_la_sortie() {
+        let on = exit_route_cmds("mesh0", true);
+        assert_eq!(on[0].join(" "), "ip -4 route replace default dev mesh0 table 5274");
+        assert_eq!(on[1].join(" "), "ip -6 route replace unreachable default table 5274");
+        let off = exit_route_cmds("mesh0", false);
+        assert_eq!(off[0].join(" "), "ip -4 route del default dev mesh0 table 5274");
+        assert_eq!(off[1].join(" "), "ip -6 route del unreachable default table 5274");
+        let d = dns_cmds("mesh0", Some("1.1.1.1".parse().unwrap()));
+        assert_eq!(d[0].join(" "), "resolvectl dns mesh0 1.1.1.1");
+        assert_eq!(d[1].join(" "), "resolvectl domain mesh0 ~.");
+        assert_eq!(dns_cmds("mesh0", None)[0].join(" "), "resolvectl revert mesh0");
     }
 }

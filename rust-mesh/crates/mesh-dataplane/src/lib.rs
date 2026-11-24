@@ -1,6 +1,7 @@
 //! Moteur de données userspace : WireGuard (boringtun) + plan de contrôle Hello.
 
 mod engine;
+pub mod exit;
 mod peer;
 mod pump;
 mod relay;
@@ -14,8 +15,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub use engine::Engine;
+pub use exit::{ExitRouting, ExitSelection};
+pub use mesh_proto::ExitOffer;
 pub use relay::RelayOut;
-pub use status::{Edge, PeerStatus, Status, path_kind};
+pub use status::{Edge, ExitNodeStatus, PeerStatus, Status, path_kind};
 
 pub struct EngineConfig {
     pub mesh: mesh_core::MeshParams,
@@ -44,6 +47,13 @@ pub struct EngineConfig {
     pub internal_cidrs: Vec<ipnet::Ipv4Net>,
     /// Relais WSS hébergé par CE nœud (démon avec `MESH_RELAY_WS=on`).
     pub relay_out: Option<Arc<dyn RelayOut>>,
+    /// Offre de sortie locale (Contrats v11-exit) : annoncée dans le Hello seulement si le certificat porte le rôle `exit`.
+    pub exit_offer: Option<ExitOffer>,
+    /// Sortie choisie sur ce client (persistée dans `node.toml`).
+    pub exit: ExitSelection,
+    /// La route par défaut vers la sortie est déjà en place au démarrage (Android : `VpnService` construit avec `0.0.0.0/0`) :
+    /// le moteur ne la retire qu'après le délai de grâce sans sortie joignable (sans kill switch).
+    pub exit_route_assumed: bool,
 }
 
 pub enum EngineCmd {
@@ -51,6 +61,10 @@ pub enum EngineCmd {
     Revocations(mesh_core::SignedRevocationList),
     /// Trame d'un client accroché à notre relais WSS, à destination d'un autre nœud (ou de nous : `dest` nul ou notre id).
     RelayFromClient { src: mesh_core::NodeId, dest: mesh_core::NodeId, payload: Vec<u8> },
+    /// Choix de la sortie, appliqué à chaud (routes du moteur et du système) sans redémarrage.
+    SetExit(ExitSelection),
+    /// Redemande un certificat à l'autorité tout de suite (après `mesh grant` : prise en compte d'un nouveau rôle).
+    RenewNow,
 }
 
 /// Stockage durable côté nœud (écrit avant d'appliquer, pour survivre à un redémarrage).
@@ -106,6 +120,28 @@ pub trait Admission: Send + Sync + 'static {
 pub trait RouteSink: Send + Sync + 'static {
     /// Ensemble complet des sous-réseaux joignables via le mesh.
     fn set_routes(&self, routes: &[ipnet::Ipv4Net]);
+    /// Route par défaut et DNS de la sortie choisie (Contrats v11-exit). Par défaut : sans effet (Android : Kotlin).
+    fn set_exit(&self, _routing: &ExitRouting) {}
+}
+
+/// Appelé sur chaque socket TCP sortant du démon (relais WSS) AVANT la connexion : le socket doit contourner le
+/// tunnel, sinon il boucle dedans quand une sortie est active. Linux : `SO_MARK` ; Android : `VpnService.protect`.
+#[cfg(unix)]
+pub type SocketProtect = Arc<dyn Fn(std::os::fd::RawFd) -> bool + Send + Sync>;
+
+#[cfg(unix)]
+static PROTECT: std::sync::OnceLock<SocketProtect> = std::sync::OnceLock::new();
+
+/// Installe le crochet de protection des sockets (une seule fois par processus).
+#[cfg(unix)]
+pub fn set_socket_protect(f: SocketProtect) {
+    let _ = PROTECT.set(f);
+}
+
+/// Protège `fd` si un crochet est installé ; faux si le crochet a échoué.
+#[cfg(unix)]
+pub(crate) fn protect_fd(fd: std::os::fd::RawFd) -> bool {
+    PROTECT.get().is_none_or(|f| f(fd))
 }
 
 pub struct NoRoutes;

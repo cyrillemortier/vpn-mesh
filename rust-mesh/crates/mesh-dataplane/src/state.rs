@@ -20,8 +20,9 @@ use crate::peer::{
     Peer, Shared, PunchSet, ReplayGuard, UpsertAction, alloc_index, decide_upsert, handshake_age,
     plan_hints, rekey_due, valid_endpoint,
 };
+use crate::exit::{self, ExitRouting, ExitSelection};
 use crate::routing::{RouteTable, compute_sink_routes, ip_allowed};
-use crate::status::{Edge, PeerStatus, Status, path_kind};
+use crate::status::{Edge, ExitNodeStatus, PeerStatus, Status, path_kind};
 use crate::table::{DataPeer, DataTable, Publish};
 use crate::{EngineConfig, RouteSink};
 
@@ -125,6 +126,13 @@ pub struct State {
     /// Premier paquet échangé par le relais, par pair (journal INFO unique).
     relay_tx_logged: std::collections::HashSet<NodeId>,
     relay_rx_logged: std::collections::HashSet<NodeId>,
+    /// Contrats v11-exit : offre locale (annoncée si le certificat porte `exit`), choix de sortie, état des routes système.
+    exit_offer: Option<mesh_proto::ExitOffer>,
+    exit_sel: ExitSelection,
+    exit_down_since: Option<Instant>,
+    exit_route_on: bool,
+    exit_applied: Option<ExitRouting>,
+    renew_now: bool,
 }
 
 /// Vrai si l'une des adresses locales appartient à un réseau interne (jamais pour une liste vide).
@@ -266,7 +274,16 @@ impl State {
             boot_hellos: 0,
             relay_tx_logged: std::collections::HashSet::new(),
             relay_rx_logged: std::collections::HashSet::new(),
+            exit_offer: cfg.exit_offer,
+            exit_sel: cfg.exit,
+            exit_down_since: Some(Instant::now()),
+            exit_route_on: cfg.exit_route_assumed && cfg.exit.node.is_some(),
+            exit_applied: None,
+            renew_now: false,
         };
+        if st.exit_offer.is_some() && !st.own.can_exit() {
+            warn!("offre de sortie demandée mais le certificat n'a pas le rôle `exit` : rien n'est annoncé (`mesh grant <nœud> exit` sur l'autorité)");
+        }
         if let Some(sc) = authority_cert {
             st.seed_authority(&sc);
         }
@@ -829,6 +846,9 @@ impl State {
     // ----------------------------------------------------------- renouvellement
 
     fn needs_renewal(&self, now_s: u64) -> bool {
+        if self.renew_now && self.identity.public() != self.mesh.authority_key {
+            return true;
+        }
         let Some(exp) = self.own.expires_at else { return false };
         if self.identity.public() == self.mesh.authority_key {
             return false;
@@ -962,6 +982,7 @@ impl State {
         info!(serial = m.serial, expires_at = ?m.expires_at, "nouveau certificat en service");
         self.own_cert = signed;
         self.own = m;
+        self.renew_now = false;
         self.renew_backoff = RENEW_BACKOFF_MIN;
         self.renew_next = Instant::now();
     }
@@ -1068,6 +1089,18 @@ impl State {
             UpsertAction::Ignore => {}
         }
 
+        // Contrats v11-exit : l'offre n'est retenue que si le certificat vérifié porte le rôle `exit`.
+        if let Some(p) = self.peers.get_mut(&sender) {
+            let offer = exit::accept_offer(&p.cert, hello.exit.as_ref());
+            if p.exit != offer {
+                if offer.is_some() {
+                    info!(peer = %sender.short(), name = %p.cert.name, "nœud de sortie");
+                }
+                p.exit = offer;
+                self.refresh_routes();
+            }
+        }
+
         // Endpoints
         {
             let Some(peer) = self.peers.get_mut(&sender) else { return };
@@ -1168,6 +1201,15 @@ impl State {
     }
 
     fn refresh_routes(&mut self) {
+        // Contrats v11-exit : la sortie choisie (annonce valide) devient la route de 0.0.0.0/0 ; les routes plus
+        // spécifiques (CIDR du mesh, sous-réseaux des pairs) gardent leur pair (plus long préfixe).
+        let sel = self.exit_sel.node;
+        for p in self.peers.values_mut() {
+            p.allowed = crate::routing::allowed_ips(&p.cert);
+            if sel == Some(p.node_id) && p.exit.is_some() {
+                p.allowed.push(exit::default_net());
+            }
+        }
         let mut entries = Vec::new();
         for p in self.peers.values() {
             for n in &p.allowed {
@@ -1245,6 +1287,7 @@ impl State {
             links,
             relay_clients: self.my_relay_clients.iter().take(64).copied().collect(),
             relay_url: self.announce_relay_url.clone().or_else(|| self.relay_url.clone()),
+            exit: self.exit_offer.clone().filter(|_| self.own.can_exit()),
         };
         let ts = self.next_ts();
         match mesh_proto::encode_hello(&self.identity, self.node_id, ts, msg) {
@@ -1346,6 +1389,7 @@ impl State {
             }
         }
         self.maybe_renew(io);
+        self.update_exit(now);
         // Pairs sans aucun signe de vie depuis une heure (nœud remplacé, appareil disparu) : oubliés.
         let linked_ids: std::collections::HashSet<NodeId> = self
             .peers
@@ -1474,11 +1518,94 @@ impl State {
             },
             can_invite: self.own.can_invite(),
             internal_network: self.inside,
+            exit_offering: self.exit_offer.is_some() && self.own.can_exit(),
+            exit_nodes: self.exit_nodes(now),
+            exit_selected: self.exit_sel.node.map(|n| n.to_string()),
+            exit_route_on: self.exit_route_on,
+            exit_kill_switch: self.exit_sel.kill_switch,
+            exit_allow_lan: self.exit_sel.allow_lan,
         }
+    }
+
+    // -------------------------------------------------- nœud de sortie (v11)
+
+    /// Choix de la sortie à chaud : routes du moteur reconstruites, routes système recalculées au prochain tour.
+    pub fn set_exit(&mut self, sel: ExitSelection) {
+        if self.exit_sel == sel {
+            return;
+        }
+        info!(exit = ?sel.node.map(|n| n.short()), kill_switch = sel.kill_switch, allow_lan = sel.allow_lan, "sortie choisie");
+        if self.exit_sel.node != sel.node || self.exit_sel.kill_switch != sel.kill_switch {
+            self.exit_route_on = false; // nouvelle sortie : la route ne repart que quand elle est joignable
+        }
+        self.exit_sel = sel;
+        self.exit_down_since = Some(Instant::now());
+        self.refresh_routes();
+        self.update_exit(Instant::now());
+    }
+
+    /// Demande un renouvellement immédiat du certificat (un rôle vient d'être accordé).
+    pub fn renew_now(&mut self) {
+        self.renew_now = true;
+        self.renew_next = Instant::now();
+        self.renew_backoff = RENEW_BACKOFF_MIN;
+    }
+
+    /// La sortie choisie est connue (annonce valide) et son tunnel est établi.
+    fn exit_ok(&self) -> bool {
+        self.exit_sel.node.and_then(|id| self.peers.get(&id)).is_some_and(|p| p.exit.is_some() && p.up)
+    }
+
+    /// Recalcule la route par défaut du système (kill switch, repli direct) et l'applique si elle change.
+    fn update_exit(&mut self, now: Instant) {
+        let ok = self.exit_ok();
+        if ok {
+            self.exit_down_since = None;
+        } else if self.exit_down_since.is_none() {
+            self.exit_down_since = Some(now);
+        }
+        let down_for = self.exit_down_since.map(|t| now.saturating_duration_since(t));
+        let on = exit::route_wanted(self.exit_sel.node.is_some(), self.exit_sel.kill_switch, ok, self.exit_route_on, down_for);
+        self.exit_route_on = on;
+        let dns = on.then(|| self.exit_sel.node.and_then(|id| self.peers.get(&id)).and_then(|p| p.exit.as_ref()).and_then(|o| o.dns)).flatten();
+        let want = ExitRouting { default_route: on, dns, allow_lan: self.exit_sel.allow_lan };
+        let cur = self.exit_applied.clone().unwrap_or_default();
+        if want != cur {
+            self.sink.set_exit(&want);
+            self.exit_applied = if want.default_route { Some(want) } else { None };
+        }
+    }
+
+    fn exit_nodes(&self, now: Instant) -> Vec<ExitNodeStatus> {
+        let mut v: Vec<ExitNodeStatus> = self
+            .peers
+            .values()
+            .filter_map(|p| {
+                let o = p.exit.as_ref()?;
+                let idle = now.saturating_duration_since(p.last_alive());
+                let (hs, _, _, _, rtt) = p.shared.tunn().stats();
+                Some(ExitNodeStatus {
+                    node_id: p.node_id.to_string(),
+                    name: p.cert.name.clone(),
+                    mesh_ip: Some(p.cert.mesh_ip),
+                    online: idle < crate::peer::PEER_OFFLINE_AFTER && p.is_connected(now),
+                    path: self.path_of(p.endpoint()).to_string(),
+                    rtt_ms: rtt,
+                    last_handshake_secs: handshake_age(hs, p.shared.last_handshake(), now).map(|d| d.as_secs()),
+                    dns: o.dns,
+                    selected: self.exit_sel.node == Some(p.node_id),
+                })
+            })
+            .collect();
+        v.sort_by(|a, b| a.name.cmp(&b.name).then(a.node_id.cmp(&b.node_id)));
+        v
     }
 
     /// Nettoyage à l'arrêt : retire les routes.
     pub fn shutdown(&mut self) {
+        if self.exit_applied.take().is_some() {
+            self.sink.set_exit(&ExitRouting::default());
+        }
         if self.sink_routes.as_ref().is_some_and(|r| !r.is_empty()) {
             self.sink.set_routes(&[]);
         }
@@ -1567,7 +1694,7 @@ mod tests {
                 wg_key: wg.public(),
                 mesh_ip: ip,
                 routes: vec![],
-                roles: vec![],
+                roles: if n == 2 { vec!["exit".to_string()] } else { vec![] },
                 serial: 1,
                 issued_at,
                 expires_at, owner: None, owner_sub: None,
@@ -1593,6 +1720,8 @@ mod tests {
                 authority_cert: None,
                 internal_cidrs: vec![],
                 relay_out: None,
+                exit_offer: None,
+                exit: Default::default(), exit_route_assumed: false,
             };
             let st = State::new(cfg, Arc::new(NoRoutes), port, vec![addr]).unwrap();
             Node { st, io: TestIo::default(), addr }
@@ -1866,7 +1995,7 @@ mod tests {
             announce_relay_url: None,
             authority_cert,
             internal_cidrs: vec![],
-            relay_out: None,
+            relay_out: None, exit_offer: None, exit: Default::default(), exit_route_assumed: false,
         };
         let st = State::new(cfg, Arc::new(NoRoutes), 1000, vec![addr]).unwrap();
         (RNode { st, io: RIo::default(), addr, id: node_id, shims: HashMap::new() }, signed)
@@ -2269,7 +2398,7 @@ mod tests {
             mesh: mesh.clone(), node_id: nid, identity: Arc::new(id), wg,
             cert: mesh_crypto::sign_cert(&auth, &cert).unwrap(), seeds: vec![], persistent_keepalive: 0,
             status_file: None, admission: None, revocations: Some(crl(&auth, &mesh, 1, &[nid])),
-            persist: None, commands: None, relay_url: None, announce_relay_url: None, authority_cert: None, internal_cidrs: vec![], relay_out: None,
+            persist: None, commands: None, relay_url: None, announce_relay_url: None, authority_cert: None, internal_cidrs: vec![], relay_out: None, exit_offer: None, exit: Default::default(), exit_route_assumed: false,
         };
         let st = State::new(cfg, Arc::new(NoRoutes), 1, vec![]).unwrap();
         assert_eq!(st.self_revoked(), Some("test"));
@@ -2344,5 +2473,140 @@ mod tests {
         assert!(a.io.udp.is_empty(), "aucune réponse (ni cookie) à un mac1 faux");
         assert_eq!(a.st.peer_count(), 0);
         assert!(per < Duration::from_millis(1), "rejet en temps borné : {per:?}");
+    }
+
+    // ---- Contrats v11-exit ----
+
+    #[derive(Default)]
+    struct RecSink(std::sync::Mutex<Vec<ExitRouting>>);
+    impl RouteSink for RecSink {
+        fn set_routes(&self, _: &[Ipv4Net]) {}
+        fn set_exit(&self, r: &ExitRouting) {
+            self.0.lock().unwrap().push(r.clone());
+        }
+    }
+
+    fn offer(dns: Option<&str>) -> mesh_proto::ExitOffer {
+        mesh_proto::ExitOffer { v4: true, v6: false, dns: dns.map(|d| d.parse().unwrap()) }
+    }
+
+    /// A (client, sans rôle) et B (rôle `exit`, offre une sortie) liés et connectés.
+    fn mk_exit_pair() -> (Node, Node, Arc<RecSink>) {
+        let (mut a, mut b) = mk_nodes();
+        let rec = Arc::new(RecSink::default());
+        a.st.sink = rec.clone();
+        b.st.exit_offer = Some(offer(Some("1.1.1.1")));
+        let h = b.st.build_hello(false, None).unwrap();
+        b.io.udp.push((a.addr, h));
+        let h = a.st.build_hello(false, None).unwrap();
+        a.io.udp.push((b.addr, h));
+        pump(&mut a, &mut b);
+        let mut out = vec![0u8; 65536];
+        let ping = ipv4(Ipv4Addr::new(10, 73, 0, 1), Ipv4Addr::new(10, 73, 0, 2));
+        a.st.on_tun(&ping, &mut out, &mut a.io);
+        pump(&mut a, &mut b);
+        a.st.on_timer(&mut out, &mut a.io);
+        (a, b, rec)
+    }
+
+    #[test]
+    fn exit_annonce_ignoree_sans_role() {
+        let (mut a, mut b) = mk_nodes();
+        // A (sans rôle `exit`) veut offrir : rien n'est annoncé
+        a.st.exit_offer = Some(offer(None));
+        assert!(!a.st.status().exit_offering);
+        let h = a.st.build_hello(false, None).unwrap();
+        let v = mesh_proto::open(&h, &a.st.mesh, mesh_core::now_millis()).unwrap();
+        assert!(v.hello.exit.is_none(), "pas de rôle : pas d'annonce");
+        // A triche : annonce quand même (certificat inchangé, donc sans rôle) -> B l'ignore
+        a.st.own.roles.push("exit".into());
+        let h = a.st.build_hello(false, None).unwrap();
+        let v = mesh_proto::open(&h, &a.st.mesh, mesh_core::now_millis()).unwrap();
+        assert!(v.hello.exit.is_some());
+        a.io.udp.push((b.addr, h));
+        pump(&mut a, &mut b);
+        assert_eq!(b.st.peer_count(), 1);
+        assert!(b.st.status().exit_nodes.is_empty(), "annonce d'un nœud sans rôle ignorée");
+        // B (rôle `exit`) offre : A le liste
+        b.st.exit_offer = Some(offer(Some("9.9.9.9")));
+        assert!(b.st.status().exit_offering);
+        let h = b.st.build_hello(false, None).unwrap();
+        b.io.udp.push((a.addr, h));
+        pump(&mut b, &mut a);
+        let l = a.st.status().exit_nodes;
+        assert_eq!(l.len(), 1);
+        assert_eq!((l[0].name.as_str(), l[0].dns, l[0].selected), ("n2", Some("9.9.9.9".parse().unwrap()), false));
+    }
+
+    #[test]
+    fn exit_route_par_defaut_vers_la_sortie_choisie() {
+        let (mut a, mut b, _rec) = mk_exit_pair();
+        let mut out = vec![0u8; 65536];
+        let inet = ipv4(Ipv4Addr::new(10, 73, 0, 1), Ipv4Addr::new(8, 8, 8, 8));
+        // pas de sortie choisie : pas de route
+        a.st.on_tun(&inet, &mut out, &mut a.io);
+        assert!(a.io.udp.is_empty());
+        // le trafic de retour (source Internet) est rejeté tant que B n'est pas la sortie choisie
+        let reply = ipv4(Ipv4Addr::new(8, 8, 8, 8), Ipv4Addr::new(10, 73, 0, 1));
+        b.st.on_tun(&reply, &mut out, &mut b.io);
+        pump(&mut b, &mut a);
+        assert!(a.io.tun.is_empty());
+
+        a.st.set_exit(ExitSelection { node: Some(NodeId([2; 16])), kill_switch: false, allow_lan: true });
+        assert_eq!(a.st.status().exit_selected.as_deref(), Some(NodeId([2; 16]).to_string().as_str()));
+        a.st.on_tun(&inet, &mut out, &mut a.io);
+        pump(&mut a, &mut b);
+        assert_eq!(b.io.tun.last(), Some(&inet), "0.0.0.0/0 va au pair choisi");
+        // le trafic mesh reste sur son pair, et le retour Internet est maintenant accepté
+        let mesh = ipv4(Ipv4Addr::new(10, 73, 0, 1), Ipv4Addr::new(10, 73, 0, 2));
+        let n = b.io.tun.len();
+        a.st.on_tun(&mesh, &mut out, &mut a.io);
+        pump(&mut a, &mut b);
+        assert_eq!(b.io.tun.len(), n + 1);
+        b.st.on_tun(&reply, &mut out, &mut b.io);
+        pump(&mut b, &mut a);
+        assert_eq!(a.io.tun.last(), Some(&reply));
+
+        // retrait : plus de route
+        a.st.set_exit(ExitSelection::default());
+        let n = b.io.tun.len();
+        a.st.on_tun(&inet, &mut out, &mut a.io);
+        pump(&mut a, &mut b);
+        assert_eq!(b.io.tun.len(), n);
+    }
+
+    #[test]
+    fn exit_kill_switch_et_repli_direct() {
+        let (mut a, _b, rec) = mk_exit_pair();
+        let id = NodeId([2; 16]);
+        let mut out = vec![0u8; 65536];
+        // sans kill switch : la route système s'active quand la sortie est joignable
+        a.st.set_exit(ExitSelection { node: Some(id), kill_switch: false, allow_lan: true });
+        a.st.on_timer(&mut out, &mut a.io);
+        let last = || rec.0.lock().unwrap().last().cloned().unwrap();
+        assert!(last().default_route && a.st.status().exit_route_on);
+        assert_eq!(last().dns, Some("1.1.1.1".parse().unwrap()), "DNS annoncé par la sortie");
+        // sortie perdue : route gardée pendant le délai de grâce, puis repli direct
+        a.st.peers.get_mut(&id).unwrap().up = false;
+        a.st.update_exit(Instant::now() + Duration::from_secs(2));
+        assert!(a.st.exit_route_on);
+        a.st.update_exit(Instant::now() + exit::EXIT_GRACE + Duration::from_secs(5));
+        assert!(!a.st.exit_route_on && !last().default_route, "repli direct");
+        // avec kill switch : la route reste, l'Internet est bloqué (aucune sortie : le moteur n'a pas de pair joignable)
+        a.st.set_exit(ExitSelection { node: Some(id), kill_switch: true, allow_lan: true });
+        a.st.peers.get_mut(&id).unwrap().up = false;
+        a.st.update_exit(Instant::now() + exit::EXIT_GRACE * 4);
+        assert!(a.st.exit_route_on && last().default_route, "kill switch : pas de repli");
+        // choisie mais jamais annoncée (pair inconnu) : kill switch bloque, sinon direct
+        a.st.set_exit(ExitSelection { node: Some(NodeId([77; 16])), kill_switch: true, allow_lan: true });
+        a.st.update_exit(Instant::now());
+        assert!(a.st.exit_route_on);
+        a.st.set_exit(ExitSelection { node: Some(NodeId([77; 16])), kill_switch: false, allow_lan: true });
+        a.st.update_exit(Instant::now());
+        assert!(!a.st.exit_route_on);
+        // arrêt : routes système défaites
+        a.st.set_exit(ExitSelection { node: Some(id), kill_switch: true, allow_lan: true });
+        a.st.shutdown();
+        assert!(!last().default_route);
     }
 }

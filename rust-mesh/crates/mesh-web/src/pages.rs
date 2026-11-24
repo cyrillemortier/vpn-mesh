@@ -27,6 +27,7 @@ pub fn status_page() -> String {
         "Statut du nœud",
         r##"<h1 id="t">Statut du nœud</h1><p class="mut" id="sub">chargement…</p>
 <div class="card"><h2>Carte</h2><svg id="map" viewBox="0 0 600 340" width="100%" role="img" aria-label="Carte du mesh"></svg><div id="rel" style="margin-top:8px"></div><p class="mut" style="margin:4px 0 0">Cliquez un nœud pour voir ses liens. Trait fin : lien annoncé par un autre nœud.</p></div>
+<div class="card" id="exc" style="display:none"><h2>Sorties Internet</h2><table><thead><tr><th></th><th>Nom</th><th>IP mesh</th><th>État</th><th>Chemin</th><th>RTT</th><th>Handshake</th><th>DNS</th></tr></thead><tbody id="exits"></tbody></table><p class="mut" id="exs" style="margin:6px 0 0"></p></div>
 <div class="card"><h2>Pairs</h2><table><thead><tr><th>Nom</th><th>IP mesh</th><th>Endpoint</th><th>Chemin</th><th>RTT</th><th>Handshake</th><th>Reçu</th><th>Émis</th><th>Débit ↓</th><th>Débit ↑</th></tr></thead><tbody id="peers"></tbody></table></div>
 <p class="mut"><a href="/api/status">JSON</a></p>
 <script>
@@ -67,6 +68,10 @@ prev[p.node_id]={t:now,rx:p.rx_bytes,tx:p.tx_bytes};
 const tr=document.createElement('tr');if(p.offline){tr.style.opacity='.5'}td(tr,p.offline?p.name+' (hors ligne)':p.name);td(tr,p.mesh_ip||'—','mono');td(tr,p.endpoint||'—','mono');td(tr,p.path=='lan'?'LAN':p.path=='internet'?'Internet':p.path=='relay'?'Relais':'—');
 td(tr,p.rtt_ms!=null?p.rtt_ms+' ms':'—');td(tr,p.last_handshake_secs!=null?'il y a '+p.last_handshake_secs+' s':'—',p.last_handshake_secs!=null&&p.last_handshake_secs<180?'ok':'warn');
 td(tr,fb(p.rx_bytes));td(tr,fb(p.tx_bytes));td(tr,fr(dr));td(tr,fr(du));tb.appendChild(tr)}
+const ex=$('exits');ex.replaceChildren();const xs=s.exit_nodes||[];$('exc').style.display=xs.length||s.exit_offering||s.exit_selected?'':'none';
+for(const x of xs){const tr=document.createElement('tr');if(!x.online)tr.style.opacity='.5';td(tr,x.selected?'●':'','ok');td(tr,x.name);td(tr,x.mesh_ip||'—','mono');td(tr,x.online?'en ligne':'hors ligne',x.online?'ok':'warn');
+td(tr,x.path=='relay'?'Relais':x.path=='lan'||x.path=='internet'?'Direct':'—');td(tr,x.rtt_ms!=null?x.rtt_ms+' ms':'—');td(tr,x.last_handshake_secs!=null?'il y a '+x.last_handshake_secs+' s':'—');td(tr,x.dns||'—','mono');ex.appendChild(tr)}
+$('exs').textContent=(s.exit_offering?'Ce nœud offre une sortie Internet. ':'')+(s.exit_selected?'Sortie choisie : '+((xs.find(x=>x.selected)||{}).name||'inconnue')+(s.exit_route_on?'':' (injoignable : trafic direct)')+(s.exit_kill_switch?' · kill switch':'')+'. ':'')+'Choix : mesh exit use <nom> (CLI) ou l\u2019application Android.';
 draw(s)}catch(e){$('sub').textContent='statut indisponible'}}
 tick();setInterval(tick,2000);
 </script>"##,

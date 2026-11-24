@@ -46,8 +46,24 @@ object MeshBridge {
     /** fd UDP brut (à protéger avec VpnService.protect), -1 si échec. */
     @JvmStatic external fun nativeCreateSocket(stateDir: String): Int
 
-    /** Prend possession des deux fds. */
-    @JvmStatic external fun nativeStart(stateDir: String, tunFd: Int, udpFd: Int): Boolean
+    /** Prend possession des deux fds. `exitRoute` : le VPN a été construit avec la route 0.0.0.0/0 vers la sortie. */
+    @JvmStatic external fun nativeStart(stateDir: String, tunFd: Int, udpFd: Int, exitRoute: Boolean): Boolean
+
+    /**
+     * Enregistre le service pour que le moteur protège ses sockets TCP (relais WSS) avec `VpnService.protect`,
+     * sans quoi ils bouclent dans le tunnel quand une sortie Internet est active.
+     */
+    @JvmStatic external fun nativeSetProtector(service: android.net.VpnService)
+
+    /**
+     * Choisit (`node` = node_id hexadécimal) ou retire (chaîne vide) la sortie Internet ; `killSwitch` / `allowLan` :
+     * -1 inchangé, 0 non, 1 oui. JSON `{ok, selected, killSwitch, allowLan}`. Le VPN doit ensuite être reconstruit
+     * (`MeshVpnService.ACTION_RESTART`).
+     */
+    @JvmStatic external fun nativeExitSet(stateDir: String, node: String, killSwitch: Int, allowLan: Int): String
+
+    /** Choix courant lu dans node.toml (VPN arrêté) : JSON `{ok, selected, killSwitch, allowLan}`. */
+    @JvmStatic external fun nativeExitState(stateDir: String): String
 
     @JvmStatic external fun nativeStop()
 

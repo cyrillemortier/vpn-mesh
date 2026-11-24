@@ -154,24 +154,59 @@ fn parse_url(url: &str) -> anyhow::Result<(bool, String, u16, String)> {
 /// (une adresse IPv6 injoignable ne doit pas consommer tout le délai global).
 async fn tcp_connect(host: &str, port: u16) -> anyhow::Result<tokio::net::TcpStream> {
     use anyhow::Context;
-    let mut addrs: Vec<SocketAddr> = tokio::time::timeout(Duration::from_secs(10), tokio::net::lookup_host((host, port)))
-        .await
-        .map_err(|_| anyhow::anyhow!("résolution DNS de {host} : délai dépassé"))?
-        .with_context(|| format!("résolution DNS de {host}"))?
-        .collect();
-    if addrs.is_empty() {
-        anyhow::bail!("résolution DNS de {host} : aucune adresse");
+    // Dernières adresses résolues : si une sortie est active et que le DNS passe par elle, le relais doit pouvoir
+    // se reconnecter même quand la résolution échoue (sinon on ne retrouve jamais le chemin vers la sortie).
+    static LAST_ADDRS: Mutex<Vec<(String, Vec<SocketAddr>)>> = Mutex::new(Vec::new());
+    let resolved: anyhow::Result<Vec<SocketAddr>> = async {
+        Ok(tokio::time::timeout(Duration::from_secs(10), tokio::net::lookup_host((host, port)))
+            .await
+            .map_err(|_| anyhow::anyhow!("résolution DNS de {host} : délai dépassé"))?
+            .with_context(|| format!("résolution DNS de {host}"))?
+            .collect())
     }
+    .await;
+    let mut addrs = match resolved {
+        Ok(a) if !a.is_empty() => {
+            let mut c = LAST_ADDRS.lock().unwrap_or_else(|e| e.into_inner());
+            c.retain(|(h, _)| h != host);
+            c.push((host.to_string(), a.clone()));
+            a
+        }
+        other => {
+            let cached = LAST_ADDRS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(h, _)| h == host).map(|(_, a)| a.clone());
+            match (cached, other) {
+                (Some(a), _) => {
+                    debug!(%host, "résolution DNS impossible : dernières adresses connues");
+                    a
+                }
+                (None, Err(e)) => return Err(e),
+                (None, Ok(_)) => anyhow::bail!("résolution DNS de {host} : aucune adresse"),
+            }
+        }
+    };
     addrs.sort_by_key(|a| a.is_ipv6());
     let mut last = None;
     for a in addrs {
-        match tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(a)).await {
+        match tokio::time::timeout(Duration::from_secs(5), connect_protected(a)).await {
             Ok(Ok(s)) => return Ok(s),
             Ok(Err(e)) => last = Some(anyhow::anyhow!("connexion TCP à {a} : {e}")),
             Err(_) => last = Some(anyhow::anyhow!("connexion TCP à {a} : délai dépassé")),
         }
     }
     Err(last.unwrap_or_else(|| anyhow::anyhow!("connexion TCP impossible")))
+}
+
+/// Connexion TCP dont le socket est protégé AVANT `connect` (contourne le tunnel : Linux `SO_MARK`, Android `protect`).
+async fn connect_protected(a: SocketAddr) -> std::io::Result<tokio::net::TcpStream> {
+    let sock = if a.is_ipv4() { tokio::net::TcpSocket::new_v4()? } else { tokio::net::TcpSocket::new_v6()? };
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        if !crate::protect_fd(sock.as_raw_fd()) {
+            return Err(std::io::Error::other("protection du socket TCP impossible"));
+        }
+    }
+    sock.connect(a).await
 }
 
 async fn session(

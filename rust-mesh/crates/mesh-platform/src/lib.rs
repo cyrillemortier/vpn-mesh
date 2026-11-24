@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::Mutex;
 
 use ipnet::Ipv4Net;
-use mesh_dataplane::RouteSink;
+use mesh_dataplane::{ExitRouting, RouteSink};
 
 #[cfg(target_os = "android")]
 mod android;
@@ -46,7 +46,7 @@ mod os {
     pub fn del_route(_: &str, _: u32, _: Ipv4Net) -> bool {
         true
     }
-    pub fn enable_subnet_router(_: &str, _: Ipv4Net, _: &[Ipv4Net]) -> anyhow::Result<ForwardingGuard> {
+    pub fn enable_subnet_router(_: &str, _: Ipv4Net, _: &[Ipv4Net], _: bool) -> anyhow::Result<ForwardingGuard> {
         tracing::warn!("subnet router non supporté sur cet OS");
         Ok(ForwardingGuard { _private: () })
     }
@@ -125,12 +125,33 @@ pub fn bind_udp(port: u16) -> anyhow::Result<std::net::UdpSocket> {
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
-        linux::mark_socket(s.as_raw_fd());
+        let _ = linux::mark_socket(s.as_raw_fd());
     }
     s.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())
         .with_context(|| format!("bind UDP 0.0.0.0:{port}"))?;
     s.set_nonblocking(true).context("set_nonblocking")?;
     Ok(s.into())
+}
+
+/// Un nœud peut-il offrir une sortie Internet (ip_forward + NAT) et un client en choisir une sur cet OS ?
+/// Linux seulement pour l'instant (Android : le client est géré par `VpnService`, voir l'application).
+pub fn exit_supported() -> bool {
+    cfg!(target_os = "linux")
+}
+
+/// Fait contourner le tunnel à un socket sortant du démon (relais WSS) : `SO_MARK` sous Linux, sinon sans effet.
+/// À installer avec `mesh_dataplane::set_socket_protect`.
+#[cfg(unix)]
+pub fn protect_socket(fd: std::os::fd::RawFd) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        linux::mark_socket(fd)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = fd;
+        true
+    }
 }
 
 /// Exécute une commande (sans shell) ; log en cas d'échec. Renvoie true si succès.
@@ -169,15 +190,20 @@ pub struct SystemRoutes {
     ifname: String,
     if_index: u32,
     routes: Mutex<BTreeSet<Ipv4Net>>,
+    exit: Mutex<ExitRouting>,
 }
 
 impl SystemRoutes {
     pub fn new(ifname: String, if_index: u32) -> Self {
-        Self { ifname, if_index, routes: Mutex::new(BTreeSet::new()) }
+        Self { ifname, if_index, routes: Mutex::new(BTreeSet::new()), exit: Mutex::new(ExitRouting::default()) }
     }
 }
 
 impl RouteSink for SystemRoutes {
+    fn set_exit(&self, routing: &ExitRouting) {
+        self.apply_exit(routing);
+    }
+
     fn set_routes(&self, routes: &[Ipv4Net]) {
         let wanted: BTreeSet<Ipv4Net> = routes.iter().copied().collect();
         let mut cur = self.routes.lock().unwrap_or_else(|e| e.into_inner());
@@ -194,8 +220,25 @@ impl RouteSink for SystemRoutes {
     }
 }
 
+impl SystemRoutes {
+    fn apply_exit(&self, routing: &ExitRouting) {
+        let mut cur = self.exit.lock().unwrap_or_else(|e| e.into_inner());
+        if *cur == *routing {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        os::exit_apply(&self.ifname, &cur, routing);
+        #[cfg(not(target_os = "linux"))]
+        if routing.default_route {
+            tracing::warn!("sortie Internet : non pris en charge sur cet OS");
+        }
+        *cur = routing.clone();
+    }
+}
+
 impl Drop for SystemRoutes {
     fn drop(&mut self) {
+        self.apply_exit(&ExitRouting::default());
         let cur = self.routes.get_mut().unwrap_or_else(|e| e.into_inner());
         for n in std::mem::take(cur) {
             os::del_route(&self.ifname, self.if_index, n);
@@ -218,12 +261,19 @@ impl Drop for ForwardingGuard {
 }
 
 /// Active le rôle subnet router (voir `linux::enable_subnet_router`).
+///
+/// `exit` : ce nœud offre aussi une sortie Internet (Contrats v11-exit) : NAT de tout le trafic du mesh vers l'extérieur.
+/// Erreur claire hors Linux. Idempotent (table nft `rust_mesh` recréée), retiré au Drop du guard.
 pub fn enable_subnet_router(
     ifname: &str,
     mesh_cidr: Ipv4Net,
     routes: &[Ipv4Net],
+    exit: bool,
 ) -> anyhow::Result<ForwardingGuard> {
-    os::enable_subnet_router(ifname, mesh_cidr, routes)
+    if exit && !exit_supported() {
+        anyhow::bail!("offrir une sortie Internet n'est pas pris en charge sur cet OS (Linux seulement)");
+    }
+    os::enable_subnet_router(ifname, mesh_cidr, routes, exit)
 }
 
 #[cfg(test)]

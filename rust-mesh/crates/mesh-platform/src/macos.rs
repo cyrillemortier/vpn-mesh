@@ -20,7 +20,7 @@ pub fn add_route(ifname: &str, _idx: u32, net: Ipv4Net) -> bool {
 pub fn del_route(_ifname: &str, _idx: u32, net: Ipv4Net) -> bool {
     run_cmd("route", &["-n", "delete", "-net", &net.to_string()])
 }
-pub fn enable_subnet_router(_: &str, _: Ipv4Net, _: &[Ipv4Net]) -> anyhow::Result<ForwardingGuard> {
+pub fn enable_subnet_router(_: &str, _: Ipv4Net, _: &[Ipv4Net], _: bool) -> anyhow::Result<ForwardingGuard> {
     tracing::warn!("subnet router non supporté sur macOS");
     Ok(ForwardingGuard { _private: () })
 }

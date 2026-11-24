@@ -46,16 +46,81 @@ pub fn config_json(
     .to_string()
 }
 
+/// DNS par défaut d'une sortie qui n'en annonce pas : joints à travers le tunnel (jamais le résolveur du réseau local).
+pub const DEFAULT_EXIT_DNS: [&str; 2] = ["1.1.1.1", "9.9.9.9"];
+
+/// Bloc `exit` du JSON de configuration (Contrats v11-exit) : ce que `VpnService.Builder` doit faire quand une sortie est
+/// choisie. `include` : routes à ajouter ; `exclude` : réseaux locaux à sortir du tunnel (`excludeRoute`, Android 13+) ;
+/// `complement` : routes équivalentes pour Android < 13 (tout 0.0.0.0/0 SAUF `exclude`). `keep` : réseaux qui doivent
+/// rester dans le tunnel même s'ils sont locaux (espace du mesh). IPv6 n'est pas porté : `blockV6` demande une route
+/// `::/0` dans le tunnel pour qu'il ne sorte pas en clair.
+pub fn exit_json(sel: &mesh_dataplane::ExitSelection, keep: &[ipnet::Ipv4Net]) -> Option<serde_json::Value> {
+    use mesh_dataplane::exit;
+    let id = sel.node?;
+    let exclude = exit::lan_exclusions(sel.allow_lan, keep);
+    let complement = if exclude.is_empty() { Vec::new() } else { exit::complement(&exclude) };
+    let strs = |v: &[ipnet::Ipv4Net]| v.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    Some(serde_json::json!({
+        "selected": id.to_string(),
+        "allowLan": sel.allow_lan,
+        "killSwitch": sel.kill_switch,
+        "include": [exit::default_net().to_string()],
+        "exclude": strs(&exclude),
+        "complement": strs(&complement),
+        "dns": DEFAULT_EXIT_DNS,
+        "blockV6": true,
+    }))
+}
+
 fn op_config(dir: &Path) -> anyhow::Result<String> {
     let node = mesh_node::load(dir)?;
     let space = node.mesh.address_space;
-    Ok(config_json(
+    let mut v: serde_json::Value = serde_json::from_str(&config_json(
         node.cert_body.mesh_ip,
         space.prefix_len(),
         node.config.mtu,
         &[space.to_string()],
         node.config.listen_port,
-    ))
+    ))?;
+    if let Some(x) = exit_json(&node.exit_selection(), &[space]) {
+        v["exit"] = x;
+    }
+    Ok(v.to_string())
+}
+
+/// Choisit (id hexadécimal) ou retire (chaîne vide) la sortie ; `kill_switch` / `allow_lan` : -1 inchangé, 0 non, 1 oui.
+/// Le VPN doit ensuite être reconstruit (Kotlin) pour que les routes suivent.
+fn op_exit_set(dir: &Path, node: &str, kill_switch: i32, allow_lan: i32) -> String {
+    let flag = |v: i32| (v >= 0).then_some(v != 0);
+    let id = if node.trim().is_empty() {
+        None
+    } else {
+        match node.trim().parse::<mesh_core::NodeId>() {
+            Ok(i) => Some(i),
+            Err(e) => return serde_json::json!({ "ok": false, "error": format!("node_id invalide : {e}") }).to_string(),
+        }
+    };
+    let r = match id {
+        Some(_) => mesh_node::set_exit_selection(dir, id, flag(kill_switch), flag(allow_lan)),
+        None => mesh_node::set_exit_selection(dir, None, flag(kill_switch), flag(allow_lan)),
+    };
+    match r {
+        Ok(s) => serde_json::json!({ "ok": true, "selected": s.node.map(|n| n.to_string()), "killSwitch": s.kill_switch, "allowLan": s.allow_lan }),
+        Err(e) => serde_json::json!({ "ok": false, "error": format!("{e:#}") }),
+    }
+    .to_string()
+}
+
+/// Sortie choisie, options et rôle (VPN arrêté : lu dans `node.toml`).
+fn op_exit_state(dir: &Path) -> String {
+    match mesh_node::load(dir) {
+        Ok(n) => {
+            let s = n.exit_selection();
+            serde_json::json!({ "ok": true, "selected": s.node.map(|x| x.to_string()), "killSwitch": s.kill_switch, "allowLan": s.allow_lan })
+        }
+        Err(e) => serde_json::json!({ "ok": false, "error": format!("{e:#}") }),
+    }
+    .to_string()
 }
 
 fn op_join(dir: &Path, token: &str) -> String {
@@ -426,7 +491,8 @@ fn run_engine(
     });
 }
 
-fn op_start(dir: &Path, tun_fd: i32, udp_fd: i32) -> bool {
+/// `exit_route` : le VPN vient d'être construit avec la route par défaut vers la sortie.
+fn op_start(dir: &Path, tun_fd: i32, udp_fd: i32, exit_route: bool) -> bool {
     logcat::init();
     if tun_fd < 0 || udp_fd < 0 {
         return false;
@@ -440,7 +506,8 @@ fn op_start(dir: &Path, tun_fd: i32, udp_fd: i32) -> bool {
             return false;
         }
     };
-    let cfg = node.engine_config(None);
+    let mut cfg = node.engine_config(None);
+    cfg.exit_route_assumed = exit_route;
     CONTROLLER.start(move |sd, st, ready| run_engine(cfg, tun, udp, sd, st, ready))
 }
 
@@ -451,9 +518,69 @@ fn op_start(dir: &Path, tun_fd: i32, udp_fd: i32) -> bool {
 mod jni_glue {
     use super::*;
     use jni::errors::{Result as JResult, ThrowRuntimeExAndDefault};
-    use jni::objects::{JClass, JString};
-    use jni::{Env, EnvUnowned};
+    use jni::objects::{Global, JClass, JObject, JString};
+    use jni::{Env, EnvUnowned, JValue, JavaVM, jni_sig, jni_str};
     use std::path::PathBuf;
+
+    /// `VpnService` courant et machine virtuelle : sert à appeler `protect(int)` depuis n'importe quel thread.
+    static PROTECTOR: Mutex<Option<(JavaVM, Global<JObject<'static>>)>> = Mutex::new(None);
+
+    /// `VpnService.protect(fd)` : le socket contourne le VPN (relais WSS, UDP). Faux si aucun service ou échec.
+    fn protect(fd: std::os::fd::RawFd) -> bool {
+        let guard = PROTECTOR.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((vm, svc)) = guard.as_ref() else { return false };
+        vm.attach_current_thread(|env| -> JResult<bool> {
+            env.call_method(svc, jni_str!("protect"), jni_sig!((fd: jint) -> jboolean), &[JValue::Int(fd)])?.z()
+        })
+        .unwrap_or(false)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_rustmesh_vpn_MeshBridge_nativeSetProtector<'l>(
+        mut env: EnvUnowned<'l>,
+        _c: JClass<'l>,
+        service: JObject<'l>,
+    ) {
+        env.with_env(|env| -> JResult<_> {
+            let vm = env.get_java_vm()?;
+            let g = env.new_global_ref(&service)?;
+            *PROTECTOR.lock().unwrap_or_else(|e| e.into_inner()) = Some((vm, g));
+            // Les sockets TCP du moteur (relais WSS) sont protégés par le service courant (installé une seule fois).
+            mesh_dataplane::set_socket_protect(std::sync::Arc::new(protect));
+            Ok(())
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_rustmesh_vpn_MeshBridge_nativeExitSet<'l>(
+        mut env: EnvUnowned<'l>,
+        _c: JClass<'l>,
+        state_dir: JString<'l>,
+        node: JString<'l>,
+        kill_switch: i32,
+        allow_lan: i32,
+    ) -> JString<'l> {
+        env.with_env(|env| -> JResult<_> {
+            let dir = dir_of(env, &state_dir)?;
+            let node = arg(env, &node)?;
+            JString::from_str(env, op_exit_set(&dir, &node, kill_switch, allow_lan))
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_rustmesh_vpn_MeshBridge_nativeExitState<'l>(
+        mut env: EnvUnowned<'l>,
+        _c: JClass<'l>,
+        state_dir: JString<'l>,
+    ) -> JString<'l> {
+        env.with_env(|env| -> JResult<_> {
+            let dir = dir_of(env, &state_dir)?;
+            JString::from_str(env, op_exit_state(&dir))
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+    }
 
     fn arg(env: &Env<'_>, s: &JString<'_>) -> JResult<String> {
         s.try_to_string(env)
@@ -650,10 +777,11 @@ mod jni_glue {
         state_dir: JString<'l>,
         tun_fd: i32,
         udp_fd: i32,
+        exit_route: bool,
     ) -> bool {
         env.with_env(|env| -> JResult<_> {
             let dir = dir_of(env, &state_dir)?;
-            Ok(op_start(&dir, tun_fd, udp_fd))
+            Ok(op_start(&dir, tun_fd, udp_fd, exit_route))
         })
         .resolve::<ThrowRuntimeExAndDefault>()
     }
@@ -770,4 +898,28 @@ mod tests {
         }));
         assert_eq!(c.status_json(), "{}");
     }
+
+    #[test]
+    fn config_sans_sortie_ni_bloc_exit() {
+        let sel = mesh_dataplane::ExitSelection::default();
+        assert!(exit_json(&sel, &[]).is_none());
+    }
+
+    #[test]
+    fn config_de_la_sortie_pour_vpnservice() {
+        let space: ipnet::Ipv4Net = "10.73.0.0/16".parse().unwrap();
+        let sel = mesh_dataplane::ExitSelection { node: Some(mesh_core::NodeId([5; 16])), kill_switch: true, allow_lan: true };
+        let v = exit_json(&sel, &[space]).unwrap();
+        assert_eq!(v["include"][0], "0.0.0.0/0");
+        assert_eq!(v["killSwitch"], true);
+        assert_eq!(v["blockV6"], true);
+        let ex: Vec<String> = v["exclude"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();
+        assert!(ex.contains(&"192.168.0.0/16".to_string()) && !ex.contains(&"10.0.0.0/8".to_string()), "10/8 scindé autour du mesh");
+        assert!(!v["complement"].as_array().unwrap().is_empty());
+        // sans allow_lan : tout dans le tunnel, rien à exclure ni à compléter
+        let v = exit_json(&mesh_dataplane::ExitSelection { allow_lan: false, ..sel }, &[space]).unwrap();
+        assert!(v["exclude"].as_array().unwrap().is_empty() && v["complement"].as_array().unwrap().is_empty());
+        assert_eq!(v["dns"][0], "1.1.1.1");
+    }
 }
+

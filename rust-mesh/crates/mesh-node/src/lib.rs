@@ -62,6 +62,25 @@ pub struct NodeConfig {
     /// Réseaux internes (Contrats v9) : CIDR dans lesquels ce nœud est « à l'intérieur » ; `MESH_INTERNAL_CIDRS` l'emporte.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub internal_cidrs: Option<Vec<String>>,
+    /// Sortie Internet choisie sur ce client (node_id en hexadécimal, Contrats v11-exit). Absent : trafic direct.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_node: Option<String>,
+    /// Sortie injoignable : bloquer l'Internet au lieu de repasser en direct (défaut : non).
+    #[serde(default)]
+    pub exit_kill_switch: bool,
+    /// Les réseaux locaux restent hors du tunnel quand une sortie est active (défaut : oui).
+    #[serde(default = "default_true")]
+    pub exit_allow_lan: bool,
+    /// Ce nœud offre une sortie Internet (opt-in local ; `MESH_EXIT_NODE=on|off` l'emporte). Exige le rôle `exit`.
+    #[serde(default)]
+    pub exit_offer: bool,
+    /// Résolveur DNS annoncé aux clients de la sortie (`MESH_EXIT_DNS` l'emporte).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_dns: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -226,6 +245,11 @@ fn ensure_node_config(dir: &Path, name: &str, port: u16) -> Result<NodeConfig> {
             cert_ttl_secs: None,
             relay_url: None,
             internal_cidrs: None,
+            exit_node: None,
+            exit_kill_switch: false,
+            exit_allow_lan: true,
+            exit_offer: false,
+            exit_dns: None,
         }
     };
     write_toml(&path, &cfg)?;
@@ -1162,6 +1186,128 @@ pub fn add_seeds(dir: &Path, seeds: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Modifie `node.toml` (écriture atomique de l'ensemble).
+fn update_node_config(dir: &Path, f: impl FnOnce(&mut NodeConfig)) -> Result<NodeConfig> {
+    let path = dir.join(NODE_FILE);
+    if !path.exists() {
+        bail!("nœud non configuré dans {}", dir.display());
+    }
+    let mut cfg: NodeConfig = read_toml(&path)?;
+    f(&mut cfg);
+    write_toml(&path, &cfg)?;
+    Ok(cfg)
+}
+
+/// Choisit (ou retire, `None`) la sortie Internet de ce client, avec ses options (`None` : inchangé). Persisté dans
+/// `node.toml` (`exit_node`, `exit_kill_switch`, `exit_allow_lan`) ; le moteur en marche est prévenu par le démon.
+pub fn set_exit_selection(dir: &Path, node: Option<NodeId>, kill_switch: Option<bool>, allow_lan: Option<bool>) -> Result<mesh_dataplane::ExitSelection> {
+    let cfg = update_node_config(dir, |c| {
+        c.exit_node = node.map(|n| n.to_string());
+        if let Some(k) = kill_switch {
+            c.exit_kill_switch = k;
+        }
+        if let Some(a) = allow_lan {
+            c.exit_allow_lan = a;
+        }
+    })?;
+    Ok(mesh_dataplane::ExitSelection {
+        node: cfg.exit_node.as_deref().and_then(|s| s.parse().ok()),
+        kill_switch: cfg.exit_kill_switch,
+        allow_lan: cfg.exit_allow_lan,
+    })
+}
+
+/// Options seules (kill switch, réseau local), sans toucher à la sortie choisie.
+pub fn set_exit_options(dir: &Path, kill_switch: Option<bool>, allow_lan: Option<bool>) -> Result<mesh_dataplane::ExitSelection> {
+    let cur = read_toml::<NodeConfig>(&dir.join(NODE_FILE))?.exit_node.and_then(|s| s.parse().ok());
+    set_exit_selection(dir, cur, kill_switch, allow_lan)
+}
+
+/// Active ou coupe l'offre de sortie de ce nœud ; `dns` : `Some(None)` efface le résolveur annoncé.
+pub fn set_exit_offer(dir: &Path, on: bool, dns: Option<Option<std::net::IpAddr>>) -> Result<()> {
+    update_node_config(dir, |c| {
+        c.exit_offer = on;
+        if let Some(d) = dns {
+            c.exit_dns = d.map(|ip| ip.to_string());
+        }
+    })?;
+    Ok(())
+}
+
+/// Accorde (`grant`) ou retire un rôle à un nœud (autorité uniquement). Rôles gérés : `exit` et `invite`.
+///
+/// L'enregistrement de l'IPAM est la source des certificats renouvelés : le nœud reçoit le nouveau rôle à son prochain
+/// renouvellement (immédiat avec `mesh renew` sur ce nœud, sinon aux deux tiers de la vie du certificat). Pour
+/// l'autorité elle-même, le certificat local est ré-émis tout de suite (redémarrage du démon pour l'appliquer).
+pub fn set_role(dir: &Path, target: &str, role: &str, grant: bool) -> Result<NodeRecord> {
+    if !matches!(role, "exit" | "invite") {
+        bail!("rôle « {role} » non géré par `grant` (rôles : exit, invite)");
+    }
+    static ROLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _g = ROLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (mesh, identity) = authority_identity(dir)?;
+    let mut ipam = load_ipam(dir)?;
+    let id = resolve_target(&ipam, target)?;
+    let (crl, _) = load_revocations(dir, &mesh);
+    if crl.is_revoked(&id) {
+        bail!("nœud révoqué");
+    }
+    let cfg: NodeConfig = read_toml(&dir.join(NODE_FILE))?;
+    let key = id.to_string();
+    let edit = |roles: &mut Vec<String>| {
+        roles.retain(|r| r != role);
+        if grant {
+            roles.push(role.to_string());
+        }
+        if roles.is_empty() {
+            roles.push("member".to_string());
+        }
+    };
+    if id == cfg.node_id {
+        let mut cert: MemberCert = read_toml::<SignedCert>(&dir.join(CERT_FILE))?
+            .decode_unverified()
+            .map_err(|e| anyhow!("certificat local illisible : {e}"))?;
+        edit(&mut cert.roles);
+        cert.serial = ipam.next_serial;
+        ipam.next_serial += 1;
+        cert.issued_at = mesh_core::now_secs();
+        let signed = sign_member(&identity, &cert)?;
+        write_toml(&dir.join(CERT_FILE), &signed)?;
+        if let Some(rec) = ipam.nodes.get_mut(&key) {
+            rec.roles = cert.roles.clone();
+            rec.serial = cert.serial;
+        }
+        write_toml(&dir.join(IPAM_FILE), &ipam)?;
+        return Ok(NodeRecord {
+            name: cert.name.clone(),
+            node_id: id,
+            mesh_ip: cert.mesh_ip,
+            serial: cert.serial,
+            expires_at: cert.expires_at,
+            revoked: false,
+            owner: cert.owner.clone(),
+            roles: cert.roles.clone(),
+        });
+    }
+    let rec = ipam
+        .nodes
+        .get_mut(&key)
+        .ok_or_else(|| anyhow!("aucun enregistrement pour ce nœud (certificat antérieur à la v3) : il doit d'abord se renouveler"))?;
+    edit(&mut rec.roles);
+    let out = NodeRecord {
+        name: rec.name.clone(),
+        node_id: id,
+        mesh_ip: rec.mesh_ip,
+        serial: rec.serial,
+        expires_at: rec.expires_at,
+        revoked: false,
+        owner: rec.owner.clone(),
+        roles: rec.roles.clone(),
+    };
+    write_toml(&dir.join(IPAM_FILE), &ipam)?;
+    Ok(out)
+}
+
 /// Rappels de l'adhésion en ligne (device flow OIDC).
 #[derive(Clone)]
 pub struct JoinHooks {
@@ -1373,7 +1519,38 @@ impl LoadedNode {
             },
             internal_cidrs: self.internal_cidrs(),
             relay_out: None,
+            exit_offer: self.exit_offer(),
+            exit: self.exit_selection(),
+            exit_route_assumed: false,
         }
+    }
+
+    /// Sortie choisie sur ce client (persistée dans `node.toml`).
+    pub fn exit_selection(&self) -> mesh_dataplane::ExitSelection {
+        mesh_dataplane::ExitSelection {
+            node: self.config.exit_node.as_deref().and_then(|s| s.parse().ok()),
+            kill_switch: self.config.exit_kill_switch,
+            allow_lan: self.config.exit_allow_lan,
+        }
+    }
+
+    /// Offre de sortie locale : `MESH_EXIT_NODE=on|off` l'emporte sur `node.toml` ; DNS : `MESH_EXIT_DNS`, sinon `exit_dns`.
+    /// Ne tient PAS compte du rôle (le démon et le moteur le vérifient dans le certificat).
+    pub fn exit_offer(&self) -> Option<mesh_dataplane::ExitOffer> {
+        let on = match std::env::var("MESH_EXIT_NODE").ok().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("on" | "1" | "true" | "yes") => true,
+            Some("off" | "0" | "false" | "no") => false,
+            _ => self.config.exit_offer,
+        };
+        on.then(|| mesh_dataplane::ExitOffer {
+            v4: true,
+            v6: false,
+            dns: std::env::var("MESH_EXIT_DNS")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| self.config.exit_dns.clone())
+                .and_then(|s| s.trim().parse().ok()),
+        })
     }
 
     /// Autorité : URL de relais publique annoncée aux membres (Contrats v9), dérivée de `MESH_PUBLIC_URL`.
@@ -2340,4 +2517,64 @@ mod tests {
         assert_eq!(relay_url_from_base("http://1.2.3.4:8081").as_deref(), Some("ws://1.2.3.4:8081/relay"));
         assert_eq!(relay_url_from_base("ftp://x"), None);
     }
+
+    #[test]
+    fn selection_de_sortie_persistee_et_roles() {
+        let (a, b) = (tmp(), tmp());
+        init(&a, "m1");
+        let req = create_join_request(&b, "tel", 51820).unwrap();
+        let (cert, tok) = admit(&a, &req, &AdmitOptions::default()).unwrap();
+        join(&b, &tok).unwrap();
+        // défauts : aucune sortie, kill switch coupé, réseau local conservé, pas d'offre
+        let n = load(&b).unwrap();
+        let sel = n.exit_selection();
+        assert_eq!((sel.node, sel.kill_switch, sel.allow_lan), (None, false, true));
+        assert!(n.engine_config(None).exit.node.is_none());
+
+        // sélection persistée, relue au chargement suivant et transmise au moteur
+        let exit_id = NodeId([7; 16]);
+        set_exit_selection(&b, Some(exit_id), Some(true), Some(false)).unwrap();
+        let sel = load(&b).unwrap().engine_config(None).exit;
+        assert_eq!((sel.node, sel.kill_switch, sel.allow_lan), (Some(exit_id), true, false));
+        // les options seules ne changent pas la sortie
+        set_exit_options(&b, Some(false), None).unwrap();
+        let sel = load(&b).unwrap().exit_selection();
+        assert_eq!((sel.node, sel.kill_switch, sel.allow_lan), (Some(exit_id), false, false));
+        // retrait
+        set_exit_selection(&b, None, None, None).unwrap();
+        assert_eq!(load(&b).unwrap().exit_selection().node, None);
+        // un node.toml 0.3.2 (sans ces champs) se relit avec les défauts
+        let text = std::fs::read_to_string(b.join(NODE_FILE)).unwrap();
+        let legacy: String = text.lines().filter(|l| !l.starts_with("exit_")).map(|l| format!("{l}\n")).collect();
+        std::fs::write(b.join(NODE_FILE), legacy).unwrap();
+        let sel = load(&b).unwrap().exit_selection();
+        assert_eq!((sel.node, sel.kill_switch, sel.allow_lan), (None, false, true));
+
+        // offre : opt-in local persisté
+        assert!(load(&b).unwrap().exit_offer().is_none());
+        set_exit_offer(&b, true, Some(Some("9.9.9.9".parse().unwrap()))).unwrap();
+        let o = load(&b).unwrap().exit_offer().unwrap();
+        assert!(o.v4 && !o.v6);
+        assert_eq!(o.dns, Some("9.9.9.9".parse().unwrap()));
+        set_exit_offer(&b, false, None).unwrap();
+        assert!(load(&b).unwrap().exit_offer().is_none());
+
+        // rôle `exit` : accordé par l'autorité, repris au renouvellement (nouvelle série)
+        assert!(!cert.roles.iter().any(|r| r == "exit"));
+        assert!(set_role(&a, "tel", "admin", true).is_err(), "rôle non géré");
+        let rec = set_role(&a, "tel", "exit", true).unwrap();
+        assert!(rec.roles.contains(&"exit".to_string()));
+        let renewed = renew_cert(&a, &cert).unwrap();
+        let body = renewed.decode_unverified().unwrap();
+        assert!(body.can_exit() && body.serial > cert.serial);
+        set_role(&a, "tel", "exit", false).unwrap();
+        assert!(!renew_cert(&a, &cert).unwrap().decode_unverified().unwrap().can_exit());
+        assert!(set_role(&a, "inconnu", "exit", true).is_err());
+        // l'autorité elle-même : certificat local ré-émis
+        let before = load(&a).unwrap().cert_body.serial;
+        set_role(&a, &load(&a).unwrap().config.node_id.to_string(), "exit", true).unwrap();
+        let after = load(&a).unwrap().cert_body;
+        assert!(after.can_exit() && after.serial > before && after.roles.contains(&"authority".to_string()));
+    }
 }
+

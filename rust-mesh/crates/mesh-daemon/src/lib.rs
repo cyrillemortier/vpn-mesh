@@ -289,12 +289,23 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
             .with_context(|| format!("ouverture du port UDP {}", node.config.listen_port))?;
         let udp = tokio::net::UdpSocket::from_std(std_udp)?;
         let routes = Arc::new(mesh_platform::SystemRoutes::new(ifname.clone(), if_index));
-        let fwd = if cert.routes.is_empty() {
+        // Offre de sortie : opt-in local ET rôle `exit` du certificat (l'annonce est de toute façon gardée par le moteur).
+        let exit_offer = node.exit_offer().filter(|_| cert.can_exit());
+        if exit_offer.is_some() && !mesh_platform::exit_supported() {
+            warn!("offre de sortie ignorée : non prise en charge sur cet OS (Linux seulement)");
+        }
+        let exit_offer = exit_offer.filter(|_| mesh_platform::exit_supported());
+        let fwd = if cert.routes.is_empty() && exit_offer.is_none() {
             None
         } else {
-            Some(mesh_platform::enable_subnet_router(&ifname, node.mesh.address_space, &cert.routes)?)
+            Some(mesh_platform::enable_subnet_router(&ifname, node.mesh.address_space, &cert.routes, exit_offer.is_some())?)
         };
         let mut cfg = node.engine_config(Some(mesh_node::status_file(&self.dir)));
+        cfg.exit_offer = exit_offer.clone();
+        if cfg.exit.node.is_some() && !mesh_platform::exit_supported() {
+            warn!("sortie Internet choisie mais non prise en charge sur cet OS : ignorée");
+            cfg.exit.node = None;
+        }
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         cfg.commands = Some(cmd_rx);
         if let Some(hub) = self.relay_hub() {
@@ -493,6 +504,19 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
         Ok(())
     }
 
+    /// Envoie une commande au moteur s'il tourne (sinon : sans effet, la configuration persistée suffit).
+    async fn send_cmd(&self, c: mesh_dataplane::EngineCmd) {
+        if let Some(e) = &self.inner.lock().await.engine {
+            let _ = e.cmd.send(c);
+        }
+    }
+
+    /// Résout un nœud de sortie parmi ceux du statut courant : node_id complet, préfixe (4 caractères au moins) ou nom.
+    async fn resolve_exit(&self, target: &str) -> Result<mesh_core::NodeId> {
+        let st = self.status().await.mesh.ok_or_else(|| anyhow::anyhow!("le nœud n'est pas actif (`mesh up`) : liste des sorties inconnue"))?;
+        pick_exit(&st.exit_nodes, target)
+    }
+
     async fn handle(self: Arc<Self>, req: Request) -> Response {
         // Status et Join (qui attend l'humain) ne tiennent pas le verrou de commande.
         let _g = if matches!(req, Request::Status | Request::Join { .. }) { None } else { Some(self.cmd.lock().await) };
@@ -561,6 +585,70 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
                     }
                     Ok(Response::ok())
                 }
+                Request::ExitUse { target } => {
+                    if !mesh_platform::exit_supported() {
+                        bail!("choisir une sortie Internet n'est pas pris en charge sur cet OS (Linux et Android seulement)");
+                    }
+                    let id = self.resolve_exit(&target).await?;
+                    let sel = mesh_node::set_exit_selection(&self.dir, Some(id), None, None)?;
+                    self.send_cmd(mesh_dataplane::EngineCmd::SetExit(sel)).await;
+                    Ok(Response::ok())
+                }
+                Request::ExitOff => {
+                    let sel = mesh_node::set_exit_selection(&self.dir, None, None, None)?;
+                    self.send_cmd(mesh_dataplane::EngineCmd::SetExit(sel)).await;
+                    Ok(Response::ok())
+                }
+                Request::ExitOptions { kill_switch, allow_lan } => {
+                    let sel = mesh_node::set_exit_options(&self.dir, kill_switch, allow_lan)?;
+                    self.send_cmd(mesh_dataplane::EngineCmd::SetExit(sel)).await;
+                    Ok(Response::ok())
+                }
+                Request::ExitOffer { on, dns } => {
+                    if on {
+                        if !mesh_platform::exit_supported() {
+                            bail!("offrir une sortie Internet n'est pas pris en charge sur cet OS (Linux seulement)");
+                        }
+                        let node = mesh_node::load(&self.dir)?;
+                        if !node.cert_body.can_exit() {
+                            bail!("ce nœud n'a pas le rôle `exit` : l'autorité doit l'accorder (`mesh grant <nœud> exit`), puis `mesh renew` ici");
+                        }
+                    }
+                    let dns = match dns.as_deref().map(str::trim) {
+                        None => None,
+                        Some("") => Some(None),
+                        Some(s) => Some(Some(s.parse::<std::net::IpAddr>().map_err(|_| anyhow::anyhow!("adresse DNS invalide : {s}"))?)),
+                    };
+                    mesh_node::set_exit_offer(&self.dir, on, dns)?;
+                    // Le NAT et ip_forward sont posés au démarrage du moteur : on le redémarre s'il tourne.
+                    if self.is_running().await {
+                        self.stop().await;
+                        self.start().await?;
+                    }
+                    Ok(Response::ok())
+                }
+                Request::Grant { target, role, remove } => {
+                    let rec = mesh_node::set_role(&self.dir, &target, &role, !remove)?;
+                    info!(node = %rec.node_id.short(), %role, remove, "rôle modifié");
+                    let nodes = vec![mesh_ipc::NodeInfo {
+                        name: rec.name,
+                        node_id: rec.node_id.to_string(),
+                        mesh_ip: rec.mesh_ip,
+                        serial: rec.serial,
+                        expires_at: rec.expires_at,
+                        revoked: rec.revoked,
+                        owner: rec.owner,
+                        roles: rec.roles,
+                    }];
+                    Ok(Response { ok: true, nodes: Some(nodes), ..Default::default() })
+                }
+                Request::Renew => {
+                    if !self.is_running().await {
+                        bail!("le nœud n'est pas actif (`mesh up`)");
+                    }
+                    self.send_cmd(mesh_dataplane::EngineCmd::RenewNow).await;
+                    Ok(Response::ok())
+                }
                 Request::Nodes => {
                     let nodes = mesh_node::list_nodes(&self.dir)?
                         .into_iter()
@@ -572,6 +660,7 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
                             expires_at: n.expires_at,
                             revoked: n.revoked,
                             owner: n.owner,
+                            roles: n.roles,
                         })
                         .collect();
                     Ok(Response { ok: true, nodes: Some(nodes), ..Default::default() })
@@ -580,6 +669,21 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
         }
         .await;
         r.unwrap_or_else(|e| Response::err(format!("{e:#}")))
+    }
+}
+
+/// Choisit un nœud de sortie : node_id exact, préfixe (>= 4 caractères) ou nom ; erreur si absent ou ambigu.
+pub fn pick_exit(list: &[mesh_dataplane::ExitNodeStatus], target: &str) -> Result<mesh_core::NodeId> {
+    let t = target.trim();
+    let lower = t.to_ascii_lowercase();
+    let hits: Vec<&mesh_dataplane::ExitNodeStatus> = list
+        .iter()
+        .filter(|n| n.name == t || n.node_id == lower || (lower.len() >= 4 && n.node_id.starts_with(&lower)))
+        .collect();
+    match hits.as_slice() {
+        [] => bail!("« {t} » n'est pas un nœud de sortie connu (`mesh exit list`)"),
+        [n] => n.node_id.parse().map_err(|e| anyhow::anyhow!("node_id invalide : {e}")),
+        _ => bail!("« {t} » est ambigu : utilisez le node_id"),
     }
 }
 
@@ -594,6 +698,9 @@ fn authority_from_status_file(path: &Path, port: u16) -> Option<std::net::Socket
 
 /// Exécute le démon jusqu'à ce que `shutdown` passe à `true`.
 pub async fn run(opts: DaemonOptions, mut shutdown: watch::Receiver<bool>) -> Result<()> {
+    // Les sockets TCP sortants du démon (relais WSS) contournent le tunnel : sinon ils y bouclent quand une sortie est active.
+    #[cfg(unix)]
+    mesh_dataplane::set_socket_protect(Arc::new(mesh_platform::protect_socket));
     let dir = opts.state_dir;
     let env = opts.env.with_state_dir(&dir);
     std::fs::create_dir_all(&dir).with_context(|| format!("création de {}", dir.display()))?;
@@ -738,5 +845,28 @@ impl mesh_dataplane::RelayOut for HubOut {
     }
     fn attached(&self) -> Vec<mesh_core::NodeId> {
         self.0.attached_nodes()
+    }
+}
+
+#[cfg(test)]
+mod exit_tests {
+    use super::*;
+
+    fn n(name: &str, id: &str) -> mesh_dataplane::ExitNodeStatus {
+        mesh_dataplane::ExitNodeStatus { node_id: id.into(), name: name.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn resolution_d_une_sortie() {
+        let a = "aa".repeat(16);
+        let b = "ab".repeat(16);
+        let l = vec![n("paris", &a), n("tokyo", &b)];
+        assert_eq!(pick_exit(&l, "paris").unwrap().to_string(), a);
+        assert_eq!(pick_exit(&l, &b).unwrap().to_string(), b);
+        assert_eq!(pick_exit(&l, "abab").unwrap().to_string(), b);
+        assert!(pick_exit(&l, "aa").is_err(), "préfixe trop court");
+        assert!(pick_exit(&l, "inconnu").is_err());
+        let dup = vec![n("x", &a), n("x", &b)];
+        assert!(pick_exit(&dup, "x").is_err(), "nom ambigu");
     }
 }

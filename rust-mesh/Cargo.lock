@@ -1189,6 +1189,7 @@ name = "mesh-android"
 version = "0.3.2"
 dependencies = [
  "anyhow",
+ "ipnet",
  "jni",
  "mesh-core",
  "mesh-dataplane",

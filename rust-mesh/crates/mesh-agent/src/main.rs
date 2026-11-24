@@ -125,6 +125,24 @@ enum Cmd {
         #[arg(long)]
         reason: Option<String>,
     },
+    /// Accorde un rôle à un nœud (autorité, via le démon) : `mesh grant <nœud> exit` autorise ce nœud à offrir une sortie
+    /// Internet. Pris en compte au prochain renouvellement du certificat (`mesh renew` sur ce nœud pour le hâter).
+    Grant {
+        /// node_id (complet ou préfixe d'au moins 4 caractères) ou nom du nœud
+        target: String,
+        /// Rôle : `exit` ou `invite`
+        role: String,
+        /// Retire le rôle au lieu de l'accorder
+        #[arg(long)]
+        remove: bool,
+    },
+    /// Redemande tout de suite le certificat de ce nœud à l'autorité (prise en compte d'un rôle accordé)
+    Renew,
+    /// Sortie Internet : liste des nœuds de sortie, choix sur ce client, offre sur ce nœud
+    Exit {
+        #[command(subcommand)]
+        cmd: ExitCmd,
+    },
     /// Liste les certificats émis par l'autorité (via le démon)
     Nodes {
         #[arg(long)]
@@ -139,6 +157,48 @@ enum Cmd {
     },
     /// Affiche l'identité, l'IP et le mesh
     Show,
+}
+
+#[derive(Subcommand)]
+enum ExitCmd {
+    /// Liste les nœuds de sortie du mesh (annonce valide d'un nœud ayant le rôle `exit`)
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fait passer tout le trafic de cet appareil par un nœud de sortie (à chaud, persisté)
+    Use {
+        /// nom, node_id complet ou préfixe (4 caractères au moins) d'un nœud de `mesh exit list`
+        target: String,
+        /// Bloque l'Internet si la sortie est injoignable (au lieu de repasser en direct)
+        #[arg(long, conflicts_with = "no_kill_switch")]
+        kill_switch: bool,
+        #[arg(long)]
+        no_kill_switch: bool,
+        /// Les réseaux locaux restent hors du tunnel (défaut : oui)
+        #[arg(long, conflicts_with = "no_lan")]
+        lan: bool,
+        /// Le réseau local passe aussi par la sortie (Android seulement ; sans effet sous Linux)
+        #[arg(long)]
+        no_lan: bool,
+    },
+    /// Retire la sortie : le trafic repasse en direct
+    Off,
+    /// Options de la sortie choisie : kill switch, accès au réseau local
+    Set {
+        #[arg(long)]
+        kill_switch: Option<bool>,
+        #[arg(long)]
+        allow_lan: Option<bool>,
+    },
+    /// Offre (on) ou retire (off) une sortie Internet sur CE nœud (Linux ; rôle `exit` accordé par l'autorité requis)
+    Offer {
+        /// `on` ou `off`
+        state: String,
+        /// Résolveur DNS annoncé aux clients (vide : aucun)
+        #[arg(long)]
+        dns: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -308,6 +368,19 @@ fn run(cli: Cli) -> Result<()> {
             eprintln!("Nœud « {target} » révoqué : la liste est diffusée aux pairs connectés.");
             Ok(())
         }
+        Cmd::Grant { target, role, remove } => {
+            let r = ipc(&ep, Request::Grant { target: target.clone(), role: role.clone(), remove })?;
+            let roles = r.nodes.and_then(|n| n.into_iter().next()).map(|n| n.roles.join(", ")).unwrap_or_default();
+            eprintln!("Rôle « {role} » {} pour « {target} » (rôles : {roles}).", if remove { "retiré" } else { "accordé" });
+            eprintln!("Effectif au prochain renouvellement du certificat : `mesh renew` sur ce nœud pour le hâter.");
+            Ok(())
+        }
+        Cmd::Renew => {
+            ipc(&ep, Request::Renew)?;
+            eprintln!("Renouvellement demandé (suivre les journaux du démon ; `mesh show` affiche les rôles).");
+            Ok(())
+        }
+        Cmd::Exit { cmd } => exit_cmd(&ep, cmd),
         Cmd::Nodes { json } => nodes(&ep, json),
         Cmd::Show => show(&dir),
         Cmd::Status { json } => status(&ep, json),
@@ -384,6 +457,77 @@ fn ipc(endpoint: &str, req: Request) -> Result<Response> {
         bail!("{}", r.error.unwrap_or_else(|| "échec".into()));
     }
     Ok(r)
+}
+
+fn exit_cmd(ep: &str, cmd: ExitCmd) -> Result<()> {
+    match cmd {
+        ExitCmd::List { json } => {
+            let st = ipc(ep, Request::Status)?.status.context("réponse sans statut")?.mesh.context("le mesh n'est pas démarré (`mesh up`)")?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "exit_nodes": st.exit_nodes, "exit_selected": st.exit_selected }))?);
+                return Ok(());
+            }
+            print!("{}", format_exit_list(&st));
+            Ok(())
+        }
+        ExitCmd::Use { target, kill_switch, no_kill_switch, lan, no_lan } => {
+            let opts = (kill_switch || no_kill_switch, lan || no_lan);
+            ipc(ep, Request::ExitUse { target: target.clone() })?;
+            if opts.0 || opts.1 {
+                ipc(ep, Request::ExitOptions { kill_switch: opts.0.then_some(kill_switch), allow_lan: opts.1.then_some(lan) })?;
+            }
+            eprintln!("Tout le trafic de cet appareil passe désormais par « {target} » (`mesh exit off` pour revenir en direct).");
+            eprintln!("Attention : ce nœud voit votre trafic Internet en clair.");
+            Ok(())
+        }
+        ExitCmd::Off => {
+            ipc(ep, Request::ExitOff)?;
+            eprintln!("Sortie retirée : le trafic repasse en direct.");
+            Ok(())
+        }
+        ExitCmd::Set { kill_switch, allow_lan } => {
+            ipc(ep, Request::ExitOptions { kill_switch, allow_lan })?;
+            Ok(())
+        }
+        ExitCmd::Offer { state, dns } => {
+            let on = match state.as_str() {
+                "on" => true,
+                "off" => false,
+                s => bail!("`on` ou `off` attendu, pas « {s} »"),
+            };
+            ipc(ep, Request::ExitOffer { on, dns })?;
+            eprintln!("{}", if on { "Ce nœud offre une sortie Internet (NAT + ip_forward, annonce dans le Hello)." } else { "Ce nœud n'offre plus de sortie Internet." });
+            Ok(())
+        }
+    }
+}
+
+/// Tableau de `mesh exit list` : `*` devant la sortie choisie.
+fn format_exit_list(st: &mesh_dataplane::Status) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    if st.exit_nodes.is_empty() {
+        out.push_str("Aucun nœud de sortie dans ce mesh (rôle `exit` accordé par l'autorité : `mesh grant <nœud> exit`, offre : `mesh exit offer on`).\n");
+        return out;
+    }
+    let _ = writeln!(out, "  {:<16} {:<15} {:<11} {:<9} {:>8} {:<16} DNS", "NOM", "IP MESH", "ÉTAT", "CHEMIN", "RTT", "HANDSHAKE");
+    for n in &st.exit_nodes {
+        let ip = n.mesh_ip.map(|i| i.to_string()).unwrap_or_else(|| "-".into());
+        let path = match n.path.as_str() {
+            "relay" => "relais",
+            "lan" => "direct",
+            "internet" => "direct",
+            _ => "-",
+        };
+        let rtt = n.rtt_ms.map(|r| format!("{r} ms")).unwrap_or_else(|| "-".into());
+        let hs = n.last_handshake_secs.map(human_age).unwrap_or_else(|| "jamais".into());
+        let dns = n.dns.map(|d| d.to_string()).unwrap_or_else(|| "-".into());
+        let _ = writeln!(out, "{} {:<16} {:<15} {:<11} {:<9} {:>8} {:<16} {dns}", if n.selected { "*" } else { " " }, n.name, ip, if n.online { "en ligne" } else { "hors ligne" }, path, rtt, hs);
+    }
+    if st.exit_selected.is_some() {
+        let _ = writeln!(out, "\nSortie active : {} ; kill switch : {} ; réseau local : {}", if st.exit_route_on { "oui" } else { "non (repli direct)" }, if st.exit_kill_switch { "oui" } else { "non" }, if st.exit_allow_lan { "hors tunnel" } else { "dans le tunnel" });
+    }
+    out
 }
 
 fn nodes(endpoint: &str, json: bool) -> Result<()> {
@@ -513,6 +657,14 @@ fn status(endpoint: &str, json: bool) -> Result<()> {
         None => println!("IP   : -"),
     }
     println!("Port : {}", st.listen_port);
+    if let Some(sel) = st.exit_nodes.iter().find(|n| n.selected) {
+        println!("Sortie : {}{}", sel.name, if st.exit_route_on { "" } else { " (injoignable : trafic direct)" });
+    } else if st.exit_selected.is_some() {
+        println!("Sortie : choisie mais inconnue (hors ligne ?)");
+    }
+    if st.exit_offering {
+        println!("Offre une sortie Internet");
+    }
     if !st.observed_endpoints.is_empty() {
         let v: Vec<String> = st.observed_endpoints.iter().map(|e| e.to_string()).collect();
         println!("Vu par les pairs : {}", v.join(", "));
@@ -575,3 +727,34 @@ async fn wait_signal() {
         let _ = tokio::signal::ctrl_c().await;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn liste_des_sorties() {
+        let mut st = mesh_dataplane::Status::default();
+        assert!(format_exit_list(&st).contains("Aucun nœud de sortie"));
+        st.exit_nodes = vec![
+            mesh_dataplane::ExitNodeStatus {
+                node_id: "ab".repeat(16),
+                name: "paris".into(),
+                mesh_ip: Some("10.73.0.4".parse().unwrap()),
+                online: true,
+                path: "relay".into(),
+                rtt_ms: Some(42),
+                last_handshake_secs: Some(3),
+                dns: Some("1.1.1.1".parse().unwrap()),
+                selected: true,
+            },
+            mesh_dataplane::ExitNodeStatus { node_id: "cd".repeat(16), name: "tokyo".into(), ..Default::default() },
+        ];
+        st.exit_selected = Some("ab".repeat(16));
+        let t = format_exit_list(&st);
+        let l: Vec<&str> = t.lines().collect();
+        assert!(l[1].starts_with("* paris") && l[1].contains("en ligne") && l[1].contains("relais") && l[1].contains("42 ms") && l[1].contains("1.1.1.1"), "{t}");
+        assert!(l[2].starts_with("  tokyo") && l[2].contains("hors ligne"), "{t}");
+    }
+}
+

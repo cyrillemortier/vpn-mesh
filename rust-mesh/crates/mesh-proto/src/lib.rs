@@ -177,6 +177,23 @@ pub struct Hello {
     /// l'AUTORITÉ est retenue par les autres nœuds (ceux sans `relay_url`) ; absente chez les nœuds 0.3.0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_url: Option<String>,
+    /// Offre de nœud de sortie (Contrats v11-exit). Ignorée par les pairs si le certificat de l'émetteur n'a pas
+    /// le rôle `exit` ; absente chez les nœuds <= 0.3.2 (qui ignorent aussi ce champ).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<ExitOffer>,
+}
+
+/// Offre de sortie Internet annoncée dans le Hello (Contrats v11-exit).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitOffer {
+    /// Relaie le trafic IPv4 vers Internet.
+    pub v4: bool,
+    /// Relaie le trafic IPv6 (réservé : le plan de données ne porte pas encore IPv6, toujours `false`).
+    #[serde(default)]
+    pub v6: bool,
+    /// Résolveur DNS que les clients doivent utiliser à travers le tunnel (absent : ils gardent le leur).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<std::net::IpAddr>,
 }
 
 /// Trame opaque (paquet WireGuard ou Hello) de `src` à `dest`, portée par l'émetteur de l'enveloppe.
@@ -551,6 +568,7 @@ mod tests {
             links: vec![],
             relay_clients: vec![],
             relay_url: None,
+            exit: None,
         })
     }
 
@@ -580,6 +598,39 @@ mod tests {
         assert_eq!(old.local_endpoints, h.local_endpoints);
         let back: Hello = from_cbor(&to_cbor(&old).unwrap()).unwrap();
         assert_eq!(back.relay_url, None);
+    }
+
+    /// Contrats v11-exit : un Hello portant `exit` se décode chez un pair 0.3.2 (champ inconnu ignoré),
+    /// et un Hello 0.3.2 (sans le champ) se décode sans offre.
+    #[test]
+    fn hello_exit_compatible_0_3_2() {
+        #[derive(Serialize, Deserialize)]
+        struct HelloV032 {
+            cert: SignedCert,
+            reply: bool,
+            observed_addr: Option<SocketAddr>,
+            local_endpoints: Vec<SocketAddr>,
+            hints: Vec<PeerHint>,
+            #[serde(default)]
+            crl_version: u64,
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            links: Vec<LinkInfo>,
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            relay_clients: Vec<NodeId>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            relay_url: Option<String>,
+        }
+        let (_a, mesh, node, cert, id) = setup();
+        let Message::Hello(mut h) = hello(cert) else { unreachable!() };
+        h.exit = Some(ExitOffer { v4: true, v6: false, dns: Some("1.1.1.1".parse().unwrap()) });
+        let bytes = to_cbor(&h).unwrap();
+        let old: HelloV032 = from_cbor(&bytes).expect("0.3.2 ignore exit");
+        assert_eq!(old.local_endpoints, h.local_endpoints);
+        let back: Hello = from_cbor(&to_cbor(&old).unwrap()).unwrap();
+        assert_eq!(back.exit, None);
+        // l'offre survit à l'enveloppe signée
+        let pkt = encode_hello(&node, id, 1_000_000, h.clone()).unwrap();
+        assert_eq!(open(&pkt, &mesh, 1_000_500).unwrap().hello.exit, h.exit);
     }
 
     #[test]
