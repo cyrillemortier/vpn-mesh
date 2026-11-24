@@ -729,3 +729,21 @@ L'en-tête `Host` omet le port par défaut. Android : le journal `tracing` va ve
   moteur démarre le client WSS à chaud. `MESH_RELAY_URL` et un `relay_url` déjà configuré priment.
 - Limite : l'annonce voyage dans un Hello (UDP direct ou relayé) ; un nœud qui n'a aucun chemin vers l'autorité ne peut pas l'apprendre.
 
+
+## Politique d'endpoints : dedans / dehors
+
+Un nœud est **à l'intérieur** (`State::inside`, `Status.internal_network`) si l'une de ses adresses locales IPv4 appartient à un réseau interne :
+`MESH_INTERNAL_CIDRS` (liste séparée par des virgules), sinon `internal_cidrs` de `node.toml`, sinon `192.168.0.0/16` + `10.42.0.0/16` (LAN du homelab et
+pods k3s ; `mesh_node::DEFAULT_INTERNAL_CIDRS`). Liste vide = jamais à l'intérieur. Réévalué toutes les 60 s avec les adresses locales.
+
+- **À l'intérieur** (derrière le NAT du homelab, aucun port ouvert, infra-0004) : le Hello ne publie PAS l'endpoint public vu par les pairs
+  (`observed`) ; il publie ses adresses locales et `relay_url` (point d'entrée externe : `wss://mesh.mortier.live/relay`). Un lien d'invitation créé de
+  l'intérieur porte `lan=<ip:port du relais local>` en plus du lien public ; jamais l'IP publique du homelab.
+- **Dehors** (4G, portable hors du domicile) : le Hello publie l'endpoint public (reflexif) pour le P2P, et un lien d'invitation porte
+  `pub=<IP publique vue par les pairs>:<port HTTP du relais de l'appareil>` : l'appareil est lui-même une entrée.
+- Lien : `#ak=…[&lan=ip:port][&pub=ip:port][&sp=udp]`. `pub=` n'accepte qu'une IPv4 globale (ni privée, loopback, lien-local, documentation). Ordre d'essai :
+  `lan` (2 s) -> `pub` (3 s) -> URL privée annoncée par `/api/info` -> URL publique du lien ; chaque entrée est vérifiée par `/api/info` (empreinte `ak`) avant
+  tout envoi, une autre autorité l'écarte. Si l'entrée `lan`/`pub` est utilisée, `ip:sp` (port UDP, défaut 51820) devient seed du nouveau nœud. 0.3.0 ignore `pub=`.
+- API : `mesh_node::link_entries(relay, internal, observed)`, `mesh invite --qr --lan <ip:port du relais>` choisit `lan=` ou `pub=` selon `internal_network`;
+  l'application Android fait de même (`InviteActivity`).
+- Limite : le port UDP annoncé dans `pub=` est `sp` (port d'écoute) et non le port traduit par le NAT ; un appareil sur CGNAT 4G n'est en pratique pas joignable de l'extérieur.

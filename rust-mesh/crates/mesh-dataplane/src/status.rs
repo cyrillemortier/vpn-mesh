@@ -34,6 +34,9 @@ pub struct Status {
     /// Le certificat de CE nœud porte le droit d'inviter (rôle `invite`, `admin` ou `authority`).
     #[serde(default)]
     pub can_invite: bool,
+    /// Ce nœud est dans le réseau interne (Contrats v9) : il publie le relais, pas son endpoint public.
+    #[serde(default)]
+    pub internal_network: bool,
 }
 
 /// Arête de la topologie : `a` < `b` (node_id hexadécimaux).

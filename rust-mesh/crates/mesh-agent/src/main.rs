@@ -102,7 +102,8 @@ enum Cmd {
         /// Crée un code d'enrôlement par le mesh (API de l'autorité, droit `invite` requis) et affiche le lien + un QR
         #[arg(long, conflicts_with_all = ["routes", "cert_ttl", "oidc", "no_oidc"])]
         qr: bool,
-        /// Avec --qr : ajoute l'entrée LAN `lan=<ip:port>` d'un relais local (MESH_RELAY_ADDR) au lien
+        /// Avec --qr : ajoute l'entrée du relais local (MESH_RELAY_ADDR) au lien : `lan=<ip:port>` dans le réseau interne,
+        /// `pub=<IP publique>:<port>` hors réseau interne (Contrats v9)
         #[arg(long, requires = "qr")]
         lan: Option<String>,
         /// Avec --qr : le nœud admis reçoit le droit d'inviter (administrateurs seulement)
@@ -344,8 +345,14 @@ fn invite_qr(ep: &str, ttl_secs: u64, uses: u32, note: String, can_invite: bool,
     let v: serde_json::Value = serde_json::from_str(&text).context("réponse illisible")?;
     let mut url = v["url"].as_str().context("réponse sans lien")?.to_string();
     if let Some(l) = &lan {
-        url.push_str(&format!("&lan={l}"));
-        if st.listen_port != 51820 {
+        // Contrats v9 : dans le réseau interne -> `lan=` ; hors réseau -> `pub=<IP publique>:<port du relais>`.
+        let relay: std::net::SocketAddrV4 = l.parse().context("--lan invalide")?;
+        let entries = mesh_node::link_entries(relay, st.internal_network, &st.observed_endpoints);
+        if entries.is_empty() {
+            eprintln!("Aucun endpoint public connu pour l'instant : le lien ne porte que l'adresse publique de l'autorité.");
+        }
+        url.push_str(&entries);
+        if !entries.is_empty() && st.listen_port != 51820 {
             url.push_str(&format!("&sp={}", st.listen_port));
         }
     }

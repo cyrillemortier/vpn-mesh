@@ -762,6 +762,9 @@ pub struct JoinUrl {
     pub lan: Option<std::net::SocketAddrV4>,
     /// Port UDP WireGuard du relais LAN (`sp=`, défaut 51820), ajouté aux seeds si l'enrôlement passe par `lan`.
     pub lan_udp_port: u16,
+    /// Entrée « publique » d'un appareil hors réseau interne (Contrats v9) : `pub=<ip:port>` dans le fragment, serveur HTTP
+    /// du relais de cet appareil joint par son IP publique (reflexive). Essayée après `lan`, vérifiée par `ak`.
+    pub public: Option<std::net::SocketAddrV4>,
 }
 
 pub const DEFAULT_UDP_PORT: u16 = 51820;
@@ -770,6 +773,27 @@ pub const DEFAULT_UDP_PORT: u16 = 51820;
 pub fn is_join_url(s: &str) -> bool {
     let s = s.trim();
     s.starts_with("https://") || s.starts_with("http://")
+}
+
+fn is_global_v4(ip: &std::net::Ipv4Addr) -> bool {
+    !(ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() || ip.is_documentation())
+}
+
+/// Entrées à ajouter au fragment d'un lien d'invitation (Contrats v9), selon la position de l'appareil qui invite :
+/// à l'INTÉRIEUR du réseau interne : `lan=<relais local>` (jamais l'IP publique du homelab) ; à l'EXTÉRIEUR : `pub=<IP publique vue
+/// par les pairs>:<port du relais>`. `relay` est l'adresse locale du serveur HTTP de l'appareil, `observed` ses endpoints publics (UDP).
+pub fn link_entries(relay: std::net::SocketAddrV4, internal: bool, observed: &[std::net::SocketAddr]) -> String {
+    if internal {
+        return format!("&lan={relay}");
+    }
+    observed
+        .iter()
+        .find_map(|a| match a.ip() {
+            std::net::IpAddr::V4(v4) if is_global_v4(&v4) => Some(v4),
+            _ => None,
+        })
+        .map(|ip| format!("&pub={ip}:{}", relay.port()))
+        .unwrap_or_default()
 }
 
 pub fn parse_join_url(url: &str) -> Result<JoinUrl> {
@@ -795,7 +819,9 @@ pub fn parse_join_url(url: &str) -> Result<JoinUrl> {
     // Entrée LAN invalide : ignorée (le lien public reste valable seul).
     let lan = param("lan").and_then(|v| v.parse::<std::net::SocketAddrV4>().ok()).filter(|a| a.port() != 0);
     let lan_udp_port = param("sp").and_then(|v| v.parse::<u16>().ok()).filter(|p| *p != 0).unwrap_or(DEFAULT_UDP_PORT);
-    Ok(JoinUrl { base: format!("{scheme}://{host}"), code: code.to_string(), ak, lan, lan_udp_port })
+    // Entrée publique : adresse globale uniquement (une adresse privée/locale n'a rien à faire dans `pub=`), sinon ignorée.
+    let public = param("pub").and_then(|v| v.parse::<std::net::SocketAddrV4>().ok()).filter(|a| a.port() != 0 && is_global_v4(a.ip()));
+    Ok(JoinUrl { base: format!("{scheme}://{host}"), code: code.to_string(), ak, lan, lan_udp_port, public })
 }
 
 /// Vérifie que le bundle reçu provient bien de l'autorité épinglée (`ak`).
@@ -830,6 +856,7 @@ fn info_matches(v: &serde_json::Value, ak: &str) -> bool {
 
 /// Délai accordé à l'entrée LAN (un relais voisin répond en quelques ms).
 const LAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const PUB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 const PRIVATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 const PUBLIC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
@@ -863,7 +890,16 @@ impl<'a> BasePlan<'a> {
                         Err(e) => tracing::info!("entrée LAN {lan} injoignable : {e}"),
                     }
                 }
-                1 => match (self.fetch)(&self.link.base, PUBLIC_TIMEOUT) {
+                1 => {
+                    let Some(pubaddr) = self.link.public else { continue };
+                    let base = format!("http://{pubaddr}");
+                    match (self.fetch)(&base, PUB_TIMEOUT) {
+                        Ok(v) if info_matches(&v, &self.link.ak) => return Ok(Some((base, true))),
+                        Ok(_) => tracing::warn!("entrée publique {pubaddr} : autorité différente de l'empreinte du lien, ignorée"),
+                        Err(e) => tracing::info!("entrée publique {pubaddr} injoignable : {e}"),
+                    }
+                }
+                2 => match (self.fetch)(&self.link.base, PUBLIC_TIMEOUT) {
                     Ok(v) => {
                         if !info_matches(&v, &self.link.ak) {
                             bail!("l'autorité annoncée par le serveur ne correspond pas à l'empreinte du lien (#ak) : adhésion refusée");
@@ -877,7 +913,7 @@ impl<'a> BasePlan<'a> {
                     }
                     Err(e) => tracing::info!("{} : /api/info injoignable : {e}", self.link.base),
                 },
-                2 => return Ok(Some((self.link.base.clone(), false))),
+                3 => return Ok(Some((self.link.base.clone(), false))),
                 _ => return Ok(None),
             }
         }
@@ -905,7 +941,7 @@ pub async fn join_with_url(dir: &Path, url: &str, node_name: &str, listen_port: 
     let token = mesh_core::encode_token(JOIN_REQUEST_PREFIX, &request)?;
     let payload = serde_json::json!({ "code": link.code, "join_request": token }).to_string();
     let l2 = link.clone();
-    let (bundle_token, via_lan) = tokio::task::spawn_blocking(move || -> Result<(String, bool)> {
+    let (bundle_token, via_entry) = tokio::task::spawn_blocking(move || -> Result<(String, Option<String>)> {
         let mut fetch = |base: &str, t: std::time::Duration| fetch_info(base, t);
         let mut plan = BasePlan::new(&l2, &mut fetch);
         let mut last_err = anyhow!("aucune entrée disponible");
@@ -930,7 +966,7 @@ pub async fn join_with_url(dir: &Path, url: &str, node_name: &str, listen_port: 
             }
             let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| anyhow!("réponse illisible : {e}"))?;
             let b = v["bundle"].as_str().map(String::from).ok_or_else(|| anyhow!("réponse sans bundle"))?;
-            return Ok((b, lan));
+            return Ok((b, lan.then_some(base)));
         }
         Err(last_err)
     })
@@ -948,10 +984,13 @@ pub async fn join_with_url(dir: &Path, url: &str, node_name: &str, listen_port: 
             let _ = write_toml(&path, &c);
         }
     }
-    if via_lan && let Some(lan) = link.lan {
-        // Le relais LAN est un membre du mesh : premier pair à contacter (les seeds de l'autorité
-        // peuvent être injoignables d'ici ; ses hints nous feront découvrir le reste).
-        add_seeds(dir, &[format!("{}:{}", lan.ip(), link.lan_udp_port)])?;
+    if let Some(base) = via_entry
+        && let Some(hostport) = base.strip_prefix("http://")
+        && let Ok(a) = hostport.parse::<std::net::SocketAddrV4>()
+    {
+        // L'entrée utilisée (relais LAN, ou appareil joint par son IP publique `pub=`) est un membre du mesh : premier pair à
+        // contacter (les seeds de l'autorité peuvent être injoignables d'ici ; ses hints nous feront découvrir le reste).
+        add_seeds(dir, &[format!("{}:{}", a.ip(), link.lan_udp_port)])?;
     }
     Ok(cert)
 }
@@ -1540,6 +1579,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn entree_publique_pub_analysee_et_ordonnee() {
+        let ak = "ab".repeat(32);
+        let u = parse_join_url(&format!("https://h/j/ABC#ak={ak}&pub=203.0.113.5:8099")).unwrap();
+        // 203.0.113.0/24 est une plage de documentation : refusée comme « non globale »
+        assert_eq!(u.public, None);
+        let u = parse_join_url(&format!("https://h/j/ABC#ak={ak}&pub=93.184.216.34:8099&lan=192.168.1.2:8099")).unwrap();
+        assert_eq!(u.public, Some("93.184.216.34:8099".parse().unwrap()));
+        for bad in ["pub=192.168.1.2:8099", "pub=127.0.0.1:80", "pub=93.184.216.34", "pub=93.184.216.34:0", "pub=evil.example:80"] {
+            assert_eq!(parse_join_url(&format!("https://h/j/ABC#ak={ak}&{bad}")).unwrap().public, None, "{bad}");
+        }
+        // un 0.3.0 ignore `pub=` : le lien reste valable sans (paramètre inconnu) ; ici, sans `pub=`, rien ne change
+        assert_eq!(parse_join_url(&format!("https://h/j/ABC#ak={ak}")).unwrap().public, None);
+    }
+
+    #[test]
+    fn plan_lan_puis_pub_puis_prive_puis_public() {
+        let ak = "ab".repeat(32);
+        let bad = "00".repeat(32);
+        let link = parse_join_url(&format!("https://pub.test/j/ABC#ak={ak}&pub=93.184.216.34:8099&lan=192.168.1.20:8099")).unwrap();
+        let (out, calls, err) = run_plan(&link, |b| match b {
+            "http://192.168.1.20:8099" | "http://93.184.216.34:8099" | "https://pub.test" => Some(info_of(&ak, None)),
+            _ => None,
+        });
+        assert!(err.is_none());
+        assert_eq!(out[0], ("http://192.168.1.20:8099".to_string(), true));
+        assert_eq!(out[1], ("http://93.184.216.34:8099".to_string(), true));
+        assert_eq!(out[2], ("https://pub.test".to_string(), false));
+        assert_eq!(calls[..2], ["http://192.168.1.20:8099", "http://93.184.216.34:8099"]);
+        // `pub=` qui annonce une autre autorité (ou injoignable) : ignorée, repli sur le lien public
+        let (out, _, err) = run_plan(&link, |b| match b {
+            "http://93.184.216.34:8099" => Some(info_of(&bad, None)),
+            "https://pub.test" => Some(info_of(&ak, None)),
+            _ => None,
+        });
+        assert!(err.is_none());
+        assert_eq!(out, vec![("https://pub.test".to_string(), false)]);
+    }
+
+    #[test]
+    fn entrees_du_lien_selon_la_position() {
+        let relay: std::net::SocketAddrV4 = "192.168.1.20:8099".parse().unwrap();
+        let obs: Vec<std::net::SocketAddr> = vec!["10.0.0.1:1".parse().unwrap(), "93.184.216.34:40000".parse().unwrap()];
+        // à l'intérieur : lan seulement, jamais l'IP publique du homelab
+        assert_eq!(link_entries(relay, true, &obs), "&lan=192.168.1.20:8099");
+        // dehors : pub = IP publique vue par les pairs + port du relais
+        assert_eq!(link_entries(relay, false, &obs), "&pub=93.184.216.34:8099");
+        // dehors sans endpoint public connu : lien public seul
+        assert_eq!(link_entries(relay, false, &[]), "");
+        // le résultat s'analyse
+        let ak = "ab".repeat(32);
+        let u = parse_join_url(&format!("https://h/j/A#ak={ak}{}", link_entries(relay, false, &obs))).unwrap();
+        assert_eq!(u.public, Some("93.184.216.34:8099".parse().unwrap()));
+    }
+
+    #[test]
     fn relay_url_apprise_ecrite_une_fois() {
         let d = tmp();
         ensure_node_config(&d, "n", 51820).unwrap();
@@ -1581,7 +1675,7 @@ mod tests {
     fn join_url_parsing() {
         let ak = "ab".repeat(32);
         let u = parse_join_url(&format!("https://mesh.example.org/j/ABC123#ak={ak}")).unwrap();
-        assert_eq!(u, JoinUrl { base: "https://mesh.example.org".into(), code: "ABC123".into(), ak: ak.clone(), lan: None, lan_udp_port: 51820 });
+        assert_eq!(u, JoinUrl { base: "https://mesh.example.org".into(), code: "ABC123".into(), ak: ak.clone(), lan: None, lan_udp_port: 51820, public: None });
         let u = parse_join_url(&format!(" http://127.0.0.1:8081/j/XYZ/#foo=1&ak={}", ak.to_uppercase())).unwrap();
         assert_eq!((u.base.as_str(), u.code.as_str(), u.ak.as_str()), ("http://127.0.0.1:8081", "XYZ", ak.as_str()));
         // épinglage obligatoire, chemin et schéma stricts

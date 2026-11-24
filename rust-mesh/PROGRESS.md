@@ -103,3 +103,12 @@ Point de départ : 0,62 Gbit/s, 1 cœur saturé (WireGuard kernel : 2,81 Gbit/s)
 - **Lease k8s** (`mesh-daemon/src/k8s_leader.rs`) : voir `docker/README.md`.
 - Tests : `cargo clippy --workspace --all-targets -- -D warnings` propre ; `cargo test --workspace` 102 tests OK ; e2e `portal`, `topology`, `relay` et `relay-ws` OK ; `bash scripts/build-android.sh` OK.
 - Limites : un seul saut entre pods ; le relais n'est pas exposé sur le port du portail (utiliser `MESH_RELAY_ADDR`, donc `MESH_RELAY_URL` si l'URL publique diffère de celle du lien) ; la sonde des pairs inconnus passe par les hints (un pair jamais cité n'est découvert qu'à travers un Hello) ; Ed25519 par trame entre pods (chemin de repli, pas de débit nominal).
+
+## 0.3.1 : correctifs du test 4G réel (2026-11-24, Contrats v9)
+
+- **Battement direct/relais** : la bascule ne se fait plus après 8 s de silence (normal au repos) mais quand une initiation de handshake directe reste sans réponse directe (`Peer::note_tx`, `direct_unanswered`).
+- **Android** : journal Rust vers logcat (tag `rust-mesh`, INFO) ; client WSS durci (délais par étape, IPv4 d'abord, `Host` sans port par défaut) et chaque échec de session visible en WARN.
+- **URL de relais** : l'autorité l'annonce dans le Hello (`relay_url`, dérivée de `MESH_PUBLIC_URL`) ; un nœud sans `relay_url` (enrôlé avant 0.3.0) la retient, la persiste dans `node.toml` et démarre le client WSS à chaud.
+- **Politique d'endpoints** : dans le réseau interne (`MESH_INTERNAL_CIDRS`, défaut `192.168.0.0/16` + `10.42.0.0/16`) un nœud ne publie pas l'IP publique du homelab et offre `lan=` + le relais ; hors réseau il publie son endpoint public et ses liens portent `pub=`. Voir CONTRACTS v9.
+- Limites : détection « dedans » par CIDR local (un Wi-Fi tiers en 192.168.x compte comme interne : ajuster `MESH_INTERNAL_CIDRS`) ; l'URL de relais ne s'apprend que par un Hello de l'autorité.
+

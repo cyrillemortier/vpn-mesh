@@ -115,6 +115,17 @@ pub struct State {
     announce_relay_url: Option<String>,
     /// URL apprise à chaud, pas encore reprise par le moteur (démarrage du client WSS).
     learned_relay_url: Option<String>,
+    /// Réseaux internes (Contrats v9) et état « à l'intérieur » : une adresse locale y tombe.
+    internal_cidrs: Vec<Ipv4Net>,
+    inside: bool,
+}
+
+/// Vrai si l'une des adresses locales appartient à un réseau interne (jamais pour une liste vide).
+pub fn is_inside(local_eps: &[SocketAddr], internal: &[Ipv4Net]) -> bool {
+    local_eps.iter().any(|a| match a.ip() {
+        std::net::IpAddr::V4(v4) => internal.iter().any(|n| n.contains(&v4)),
+        _ => false,
+    })
 }
 
 /// URL de relais acceptable : `ws(s)://`, taille bornée, sans espace ni caractère de contrôle.
@@ -217,7 +228,6 @@ impl State {
             punch: PunchSet::default(),
             next_index: 1,
             observed: Vec::new(),
-            local_eps,
             seed_addrs: Vec::new(),
             last_ts: 0,
             sink,
@@ -241,6 +251,9 @@ impl State {
             relay_url: cfg.relay_url,
             announce_relay_url: cfg.announce_relay_url,
             learned_relay_url: None,
+            inside: is_inside(&local_eps, &cfg.internal_cidrs),
+            internal_cidrs: cfg.internal_cidrs,
+            local_eps,
         })
     }
 
@@ -420,6 +433,11 @@ impl State {
     }
 
     pub fn set_local_endpoints(&mut self, a: Vec<SocketAddr>) {
+        let inside = is_inside(&a, &self.internal_cidrs);
+        if inside != self.inside {
+            info!(inside, "réseau interne : {}", if inside { "endpoint public non publié, entrée par le relais" } else { "hors réseau interne : endpoint public publié" });
+        }
+        self.inside = inside;
         self.local_eps = a;
     }
 
@@ -1093,7 +1111,10 @@ impl State {
     pub fn build_hello(&mut self, reply: bool, observed: Option<SocketAddr>) -> Option<Vec<u8>> {
         let now = Instant::now();
         let mut local: Vec<SocketAddr> = Vec::new();
-        for a in self.observed.iter().take(2).chain(self.local_eps.iter()) {
+        // Contrats v9 : à l'intérieur du réseau interne (derrière le NAT du homelab, aucun port ouvert), l'IP publique
+        // vue par les pairs n'est PAS joignable : on ne la publie pas (l'entrée externe est l'URL du relais).
+        let reflexive: &[SocketAddr] = if self.inside { &[] } else { &self.observed };
+        for a in reflexive.iter().take(2).chain(self.local_eps.iter()) {
             if !local.contains(a) {
                 local.push(*a);
             }
@@ -1320,6 +1341,7 @@ impl State {
                 self.peers.values().find(|p| p.cert.identity_key == self.mesh.authority_key).map(|p| p.cert.mesh_ip)
             },
             can_invite: self.own.can_invite(),
+            internal_network: self.inside,
         }
     }
 
@@ -1575,6 +1597,46 @@ mod tests {
         let pkt = a.st.build_hello(false, None).unwrap();
         let v = mesh_proto::open(&pkt, &mesh, mesh_core::now_millis()).unwrap();
         assert_eq!(v.hello.relay_url.as_deref(), Some("wss://mesh.example.org/relay"));
+    }
+
+    /// Contrats v9 : à l'intérieur du réseau interne, l'endpoint public (reflexif) n'est pas publié ; dehors, il l'est.
+    #[test]
+    fn endpoint_public_publie_seulement_hors_reseau_interne() {
+        let (mut a, b, _auth, mesh) = mk_full(None);
+        let public: SocketAddr = "203.0.113.9:40000".parse().unwrap();
+        a.st.observed = vec![public];
+        let eps = |a: &mut Node| {
+            let pkt = a.st.build_hello(false, None).unwrap();
+            mesh_proto::open(&pkt, &mesh, mesh_core::now_millis()).unwrap().hello.local_endpoints
+        };
+        // sans réseau interne configuré : dehors
+        assert!(!a.st.inside);
+        assert!(eps(&mut a).contains(&public));
+        // 192.0.2.0/24 interne (l'adresse locale de A y est) : à l'intérieur
+        a.st.internal_cidrs = vec!["192.0.2.0/24".parse().unwrap()];
+        a.st.set_local_endpoints(vec![a.addr]);
+        assert!(a.st.inside);
+        assert!(a.st.status().internal_network);
+        let e = eps(&mut a);
+        assert!(!e.contains(&public), "l'IP publique du homelab ne doit pas être annoncée");
+        assert!(e.contains(&a.addr));
+        // adresse locale hors des réseaux internes (ex. 4G) : dehors, endpoint public publié
+        a.st.set_local_endpoints(vec!["100.64.3.4:51820".parse().unwrap()]);
+        assert!(!a.st.inside);
+        assert!(eps(&mut a).contains(&public));
+        let _ = b;
+    }
+
+    #[test]
+    fn detection_interieur() {
+        let nets: Vec<Ipv4Net> = vec!["192.168.0.0/16".parse().unwrap(), "10.42.0.0/16".parse().unwrap()];
+        let ep = |s: &str| -> Vec<SocketAddr> { vec![s.parse().unwrap()] };
+        assert!(is_inside(&ep("192.168.1.20:51820"), &nets));
+        assert!(is_inside(&ep("10.42.3.7:51820"), &nets));
+        assert!(!is_inside(&ep("10.43.0.1:51820"), &nets));
+        assert!(!is_inside(&ep("100.72.1.2:51820"), &nets), "CGNAT 4G");
+        assert!(!is_inside(&ep("192.168.1.20:51820"), &[]));
+        assert!(!is_inside(&ep("[2001:db8::1]:51820"), &nets));
     }
 
     fn relay_pret(n: &mut Node, peer: NodeId) -> SocketAddr {

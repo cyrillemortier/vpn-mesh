@@ -125,7 +125,16 @@ class InviteActivity : Activity() {
             val relay = MeshBridge.parse(MeshBridge.nativeRelayStart(wifi, 8099, authorityIp))
             if (relay.optBoolean("ok")) {
                 relayOn = true
-                url += "&lan=" + relay.optString("addr")
+                // Contrats v9 : dans le réseau interne -> lan= ; dehors -> pub=<IP publique vue par les pairs>:<port du relais>.
+                val relayAddr = relay.optString("addr")
+                if (st.optBoolean("internal_network")) {
+                    url += "&lan=$relayAddr"
+                } else {
+                    val obs = st.optJSONArray("observed_endpoints")
+                    val pubIp = (0 until (obs?.length() ?: 0)).map { obs!!.getString(it).substringBeforeLast(':') }
+                        .firstOrNull { !it.startsWith("10.") && !it.startsWith("192.168.") && !it.startsWith("127.") && !it.contains(':') }
+                    if (pubIp != null) url += "&pub=$pubIp:${relayAddr.substringAfterLast(':')}"
+                }
                 val port = st.optInt("listen_port", 51820)
                 if (port != 51820) url += "&sp=$port"
                 lanNote = "Le nouvel appareil doit être sur le même Wi-Fi (${relay.optString("addr")}) ou joindre l'adresse publique."
