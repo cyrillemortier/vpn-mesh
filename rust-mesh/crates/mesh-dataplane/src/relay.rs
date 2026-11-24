@@ -18,7 +18,7 @@ use mesh_proto::relay::{NODE_ID_LEN, build_hello};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 /// Côté serveur du relais de CE nœud (implémenté par le démon autour de `RelayHub`).
 pub trait RelayOut: Send + Sync + 'static {
@@ -125,7 +125,7 @@ async fn run(p: WssParams, mut rx: mpsc::Receiver<(NodeId, Vec<u8>)>, incoming: 
     loop {
         match session(&p, &mut rx, &incoming, &up).await {
             Ok(()) => backoff = 1,
-            Err(e) => debug!(error = %e, url = %p.url, "relais WSS"),
+            Err(e) => warn!(error = %format!("{e:#}"), url = %p.url, retry_s = backoff, "relais WSS : session échouée"),
         }
         let _ = up.send(false);
         while rx.try_recv().is_ok() {} // rien ne s'accumule hors connexion
@@ -150,6 +150,30 @@ fn parse_url(url: &str) -> anyhow::Result<(bool, String, u16, String)> {
     Ok((tls, host, port, path))
 }
 
+/// Connexion TCP : résolution, IPv4 d'abord, puis chaque adresse avec son propre délai
+/// (une adresse IPv6 injoignable ne doit pas consommer tout le délai global).
+async fn tcp_connect(host: &str, port: u16) -> anyhow::Result<tokio::net::TcpStream> {
+    use anyhow::Context;
+    let mut addrs: Vec<SocketAddr> = tokio::time::timeout(Duration::from_secs(10), tokio::net::lookup_host((host, port)))
+        .await
+        .map_err(|_| anyhow::anyhow!("résolution DNS de {host} : délai dépassé"))?
+        .with_context(|| format!("résolution DNS de {host}"))?
+        .collect();
+    if addrs.is_empty() {
+        anyhow::bail!("résolution DNS de {host} : aucune adresse");
+    }
+    addrs.sort_by_key(|a| a.is_ipv6());
+    let mut last = None;
+    for a in addrs {
+        match tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(a)).await {
+            Ok(Ok(s)) => return Ok(s),
+            Ok(Err(e)) => last = Some(anyhow::anyhow!("connexion TCP à {a} : {e}")),
+            Err(_) => last = Some(anyhow::anyhow!("connexion TCP à {a} : délai dépassé")),
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("connexion TCP impossible")))
+}
+
 async fn session(
     p: &WssParams,
     rx: &mut mpsc::Receiver<(NodeId, Vec<u8>)>,
@@ -157,9 +181,13 @@ async fn session(
     up: &watch::Sender<bool>,
 ) -> anyhow::Result<()> {
     let (tls, host, port, path) = parse_url(&p.url)?;
-    let tcp = tokio::time::timeout(Duration::from_secs(10), tokio::net::TcpStream::connect((host.as_str(), port))).await??;
+    let tcp = tcp_connect(&host, port).await?;
     let _ = tcp.set_nodelay(true);
-    let req = format!("{}://{host}:{port}{path}", if tls { "wss" } else { "ws" });
+    // Port omis quand c'est celui par défaut : l'en-tête Host reste `hôte` (routage des ingress).
+    let default_port = if tls { 443 } else { 80 };
+    let authority = if port == default_port { host.clone() } else { format!("{host}:{port}") };
+    let req = format!("{}://{authority}{path}", if tls { "wss" } else { "ws" });
+    use anyhow::Context;
     if tls {
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -168,11 +196,20 @@ async fn session(
             .with_root_certificates(roots)
             .with_no_client_auth();
         let name = rustls::pki_types::ServerName::try_from(host.clone())?;
-        let stream = tokio_rustls::TlsConnector::from(Arc::new(cfg)).connect(name, tcp).await?;
-        let (ws, _) = tokio_tungstenite::client_async(req, stream).await?;
+        let stream = tokio::time::timeout(Duration::from_secs(10), tokio_rustls::TlsConnector::from(Arc::new(cfg)).connect(name, tcp))
+            .await
+            .map_err(|_| anyhow::anyhow!("TLS vers {host} : délai dépassé"))?
+            .with_context(|| format!("TLS vers {host}"))?;
+        let (ws, _) = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::client_async(req, stream))
+            .await
+            .map_err(|_| anyhow::anyhow!("poignée de main WebSocket : délai dépassé"))?
+            .context("poignée de main WebSocket")?;
         pump(p, ws, rx, incoming, up).await
     } else {
-        let (ws, _) = tokio_tungstenite::client_async(req, tcp).await?;
+        let (ws, _) = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::client_async(req, tcp))
+            .await
+            .map_err(|_| anyhow::anyhow!("poignée de main WebSocket : délai dépassé"))?
+            .context("poignée de main WebSocket")?;
         pump(p, ws, rx, incoming, up).await
     }
 }

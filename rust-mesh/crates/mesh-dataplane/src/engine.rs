@@ -120,6 +120,10 @@ impl Engine {
         let (shim_out_tx, mut shim_out_rx) = mpsc::channel::<(mesh_core::NodeId, Vec<u8>)>(2048);
         let shims = Shims::new(port, shim_out_tx);
         let (wss_in_tx, mut wss_in_rx) = mpsc::channel::<(mesh_core::NodeId, Vec<u8>)>(2048);
+        match &wss_params {
+            Some(p) => info!(url = %p.url, "client relais WSS démarré"),
+            None => info!("pas d'URL de relais (relay_url) : relais WSS client désactivé"),
+        }
         let wss = wss_params.map(|p| WssClient::start(p, wss_in_tx));
 
         let (seed_tx, mut seed_rx) = mpsc::channel::<Vec<SocketAddr>>(2);
