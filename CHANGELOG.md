@@ -10,6 +10,15 @@ Versions [semver](https://semver.org/lang/fr/) : un tag `vX.Y.Z` publie la relea
 
 ## Non publié
 
+## 0.2.0 — 2026-11-24
+
+- **Serveur HTTP du démon** : page de statut par nœud sur son IP mesh (`http://10.73.0.X:8080`, réservée aux membres), JSON `/api/status`.
+- **Portail d'enrôlement** (autorité) : QR code tournant et liens d'invitation à envoyer par mail (durée, nombre d'usages, révocation), privé derrière Keycloak (`mesh.priv.mortier.live`), usage public restreint par Cloudflare (`mesh.mortier.live`) ; codes de 130 bits, épinglage de l'autorité (`#ak=`), `mesh join <lien>`. Contrats v5.
+- **Topologie du mesh** : chaque nœud annonce ses liens dans le Hello (compatible 0.1.0) ; carte complète avec état des liens, nœud local sélectionné par défaut, toucher un nœud montre à quoi il est relié (Android et page web). Contrats v6.
+- **Android** : débit, volume par réseau sous-jacent (Wi-Fi / mobile / Ethernet), carte du mesh activable dans les paramètres, liens `https://mesh.mortier.live/j/…` (App Links), bouton « Scanner un QR code », changement de mesh avec sauvegarde.
+- **Linux** : routage par politique (fwmark + table 5274) : plus de boucle quand un pair est dans un sous-réseau routé.
+- **Data plane** : renégociation proactive du handshake à 120 s (`last_handshake_secs` toujours renseigné).
+
 ## 0.1.0 — 2026-11-24
 
 Première release : binaires Linux x86_64 et arm64, Windows (service + systray), DMG macOS universel (non signé, non testé sur un vrai Mac), APK Android (debug), image `harbor.nuc.mortier.live/homelab/rust-mesh:0.1.0`.
