@@ -5,9 +5,10 @@
 //!
 //! Les erreurs de `nativeRequest` sont renvoyées sous la forme `"ERROR: ..."`
 //! (le token `rmjoin1.` ne commence jamais ainsi).
-//! Pas de `android_logger` : dépendance supplémentaire pour peu de valeur ici ;
-//! les erreurs remontent via les valeurs de retour JSON et `tracing` (sans
-//! abonné par défaut).
+//! Le journal `tracing` du moteur part vers logcat (tag `rust-mesh`, niveau INFO) via
+//! la petite couche de `logcat.rs` (initialisée au premier appel JNI).
+
+mod logcat;
 
 use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::path::Path;
@@ -73,6 +74,7 @@ fn op_join(dir: &Path, token: &str) -> String {
 /// Nécessite `mesh_node::join_with_invite` : activer la feature `join-invite`
 /// (désactivée par défaut tant que la fonction n'existe pas dans mesh-node).
 fn op_join_invite(dir: &Path, invite: &str, name: &str) -> String {
+    logcat::init();
     let _ = std::fs::create_dir_all(dir);
     let res: anyhow::Result<(String, String)> = (|| {
         #[cfg(feature = "join-invite")]
@@ -103,6 +105,7 @@ fn op_join_invite(dir: &Path, invite: &str, name: &str) -> String {
 
 /// Adhésion par lien d'enrôlement `https://hôte/j/<code>#ak=…` (Contrats v5) : HTTPS, sans UDP.
 fn op_join_url(dir: &Path, url: &str, name: &str) -> String {
+    logcat::init();
     let _ = std::fs::create_dir_all(dir);
     let res: anyhow::Result<(String, String)> = (|| {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
@@ -127,6 +130,7 @@ fn op_request(dir: &Path, name: &str) -> String {
 
 /// Crée le socket UDP d'écoute et renvoie son fd brut (propriété transférée), -1 si échec.
 fn op_create_socket(dir: &Path) -> i32 {
+    logcat::init();
     let port = match mesh_node::load(dir) {
         Ok(n) => n.config.listen_port,
         Err(e) => {
@@ -423,6 +427,7 @@ fn run_engine(
 }
 
 fn op_start(dir: &Path, tun_fd: i32, udp_fd: i32) -> bool {
+    logcat::init();
     if tun_fd < 0 || udp_fd < 0 {
         return false;
     }

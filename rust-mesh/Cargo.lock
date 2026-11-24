@@ -1198,6 +1198,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "tun-rs",
  "ureq",
 ]
