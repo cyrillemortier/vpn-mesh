@@ -63,7 +63,7 @@ fn drop_rules_family_if_unused(fam: &str) {
 }
 
 // ---------------------------------------------------------------------------
-// Sortie Internet côté client (Contrats v11-exit)
+// Sortie Internet côté client (Contrats v12)
 // ---------------------------------------------------------------------------
 
 /// Commandes de la route par défaut dans la table 5274, sans les règles de politique (déjà posées par

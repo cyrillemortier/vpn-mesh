@@ -47,6 +47,21 @@ pub struct EnvConfig {
     pub relay_ws: bool,
     /// `MESH_K8S_LEADER_LEASE` : nom du Lease Kubernetes d'élection du pod leader.
     pub k8s_leader_lease: Option<String>,
+    /// Autorité répliquée par Raft (Contrats v11) : `MESH_RAFT=on` ou `MESH_RAFT_PEERS` défini.
+    pub raft: Option<RaftEnv>,
+    /// `MESH_K8S_LEADER_LABEL=on` : le label `leader=true` du pod suit la direction Raft (remplace le Lease).
+    pub k8s_leader_label: bool,
+}
+
+/// Réglages Raft de l'autorité (`MESH_RAFT_*`).
+#[derive(Clone, Debug)]
+pub struct RaftEnv {
+    /// `MESH_RAFT_ADDR` : écoute du transport Raft (défaut `0.0.0.0:7400`) ; il est annoncé sur l'IP mesh, même port.
+    pub listen: String,
+    /// `MESH_RAFT_PEERS` : noms des répliques (`rust-mesh-0,rust-mesh-1,rust-mesh-2`), vide = toute réplique d'autorité.
+    pub peers: Vec<String>,
+    /// Nombre de répliques attendues (`MESH_RAFT_REPLICAS`, sinon la taille de `MESH_RAFT_PEERS`, sinon 1).
+    pub replicas: usize,
 }
 
 fn env_str(k: &str) -> Option<String> {
@@ -73,6 +88,16 @@ impl EnvConfig {
             portal: None,
             relay_addr: env_str("MESH_RELAY_ADDR"),
             k8s_leader_lease: env_str("MESH_K8S_LEADER_LEASE"),
+            raft: {
+                let peers: Vec<String> = env_str("MESH_RAFT_PEERS").map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()).unwrap_or_default();
+                let on = env_str("MESH_RAFT").is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+                (on || !peers.is_empty()).then(|| RaftEnv {
+                    listen: env_str("MESH_RAFT_ADDR").unwrap_or_else(|| "0.0.0.0:7400".into()),
+                    replicas: env_str("MESH_RAFT_REPLICAS").and_then(|s| s.parse().ok()).unwrap_or(peers.len().max(1)),
+                    peers,
+                })
+            },
+            k8s_leader_label: env_str("MESH_K8S_LEADER_LABEL").is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")),
             relay_ws: env_str("MESH_RELAY_WS").is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")),
         }
     }
@@ -142,6 +167,14 @@ struct Daemon {
     /// État partagé (codes d'enrôlement) du portail HTTP et de l'API d'invitation par le mesh ; autorité seulement.
     portal: std::sync::Mutex<Option<Arc<mesh_web::PortalState>>>,
 relay_hub: std::sync::Mutex<Option<Arc<mesh_web::relay_ws::RelayHub>>>,
+    /// Réplique Raft de cette autorité (si `MESH_RAFT`), arrêtée avec le moteur.
+    raft: std::sync::Mutex<Option<Arc<mesh_raft::RaftAuthority>>>,
+    /// Magasin de codes partagé (portail, API d'invitation, commandes répliquées).
+    codes: Arc<mesh_web::codes::CodeStore>,
+    /// Arrêt de la tâche qui suit la direction Raft pour le label du pod.
+    label_stop: std::sync::Mutex<Option<watch::Sender<bool>>>,
+    /// Demande de redémarrage du moteur (traitée par `run`).
+    restart: tokio::sync::mpsc::UnboundedSender<()>,
 }
 
 fn revoked_message(e: &mesh_core::RevokedEntry) -> String {
@@ -207,7 +240,7 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
                 ),
                 (None, None) => return None,
             };
-            *g = mesh_web::PortalState::new(cfg).ok();
+            *g = mesh_web::PortalState::with_store(cfg, Some(self.codes.clone())).ok();
         }
         g.clone()
     }
@@ -317,13 +350,19 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
         }
         let (status_tx, status_rx) = watch::channel(Status::default());
         let (stop_tx, stop_rx) = watch::channel(false);
+        // Autorité répliquée : le journal Raft doit être prêt avant que le moteur ne traite une admission.
+        if let Some(rc) = self.env.raft.clone()
+            && cert.roles.iter().any(|r| r == "authority")
+        {
+            self.start_raft(&node, &rc, cert.mesh_ip, status_rx.clone()).await?;
+        }
 
         // Page de statut sur l'IP mesh (lecture seule, clients du mesh uniquement), liée au moteur.
         let (web_tx, web_rx) = watch::channel(false);
         if !self.env.web_off {
             let port = self.env.web_port.unwrap_or(DEFAULT_WEB_PORT);
             // Autorité : l'API d'invitation par le mesh et les routes publiques d'enrôlement sont servies ici aussi.
-            let api = if node.mesh.authority_key == node.identity.public() { self.shared_portal(Some(cert.mesh_ip)) } else { None };
+            let api = if node.is_authority() { self.shared_portal(Some(cert.mesh_ip)) } else { None };
             if let Some(a) = &api {
                 let tx = cmd_tx.clone();
                 a.set_crl_sink(Arc::new(move |crl| {
@@ -369,6 +408,84 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
         Ok(())
     }
 
+    /// Démarre la réplique Raft de cette autorité (refuse de démarrer sans clé d'état dès qu'il y a plusieurs répliques).
+    async fn start_raft(
+        self: &Arc<Self>,
+        node: &mesh_node::LoadedNode,
+        rc: &RaftEnv,
+        mesh_ip: std::net::Ipv4Addr,
+        status: watch::Receiver<Status>,
+    ) -> Result<()> {
+        let key = mesh_crypto::StateKey::from_env().map_err(|e| anyhow::anyhow!("{e}"))?;
+        let listen: std::net::SocketAddr = rc.listen.parse().with_context(|| format!("MESH_RAFT_ADDR invalide : {}", rc.listen))?;
+        let port = listen.port();
+        let (dir2, mesh2) = (self.dir.clone(), node.mesh.clone());
+        let filter = rc.peers.clone();
+        let discover = move || -> Vec<mesh_raft::PeerAddr> {
+            status
+                .borrow()
+                .peers
+                .iter()
+                .filter(|p| !p.offline && p.roles.iter().any(|r| r == "authority") && (filter.is_empty() || filter.contains(&p.name)))
+                .filter_map(|p| Some(mesh_raft::PeerAddr { node_id: p.node_id.parse().ok()?, addr: format!("{}:{port}", p.mesh_ip?) }))
+                .collect()
+        };
+        // Les commandes « codes » répliquées sont appliquées au magasin partagé du portail.
+        mesh_node::authority::set_ext_applier(&self.dir, Some(Arc::new(mesh_web::codes::CodeApplier(self.codes.clone()))));
+        let settings = mesh_raft::RaftSettings {
+            dir: self.dir.clone(),
+            node_id: node.config.node_id,
+            listen,
+            advertise: format!("{mesh_ip}:{port}"),
+            identity: node.identity.clone(),
+            cert: node.cert.clone(),
+            mesh: node.mesh.clone(),
+            key,
+            replicas: rc.replicas,
+            // Détenteur de la clé d'autorité (fondateur, ou état importé) et magasin vide : crée le cluster et importe l'état.
+            bootstrap: node.is_authority(),
+            is_revoked: Arc::new(move |id| mesh_node::load_revocations(&dir2, &mesh2).0.is_revoked(id)),
+            discover: Arc::new(discover),
+            heartbeat_ms: 0,
+            election_min_ms: 0,
+            election_max_ms: 0,
+            snapshot_every: 0,
+        }
+        .with_default_timing();
+        let r = mesh_raft::RaftAuthority::start(settings).await?;
+        info!(replicas = rc.replicas, addr = %rc.listen, "autorité répliquée (Raft) démarrée");
+        *self.raft.lock().unwrap_or_else(|e| e.into_inner()) = Some(r.clone());
+
+        // Label du pod leader suivant la direction Raft (remplace le Lease Kubernetes pour le point d'entrée).
+        if self.env.k8s_leader_label {
+            match k8s_leader::KubeClient::from_env("") {
+                Ok(kube) => {
+                    let (tx, rx) = watch::channel(false);
+                    *self.label_stop.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+                    let lw = r.leader_watch();
+                    tokio::task::spawn_blocking(move || k8s_leader::run_raft_label_blocking(&kube, &lw, &rx));
+                }
+                Err(e) => warn!(error = %e, "MESH_K8S_LEADER_LABEL : label non géré"),
+            }
+        }
+
+        // Réplique sans clé d'autorité : elle la reçoit par Raft (instantané) puis redémarre une fois pour servir le portail.
+        if !node.is_authority() {
+            let me = self.clone();
+            tokio::spawn(async move {
+                for _ in 0..300 {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    if mesh_node::is_authority(&me.dir) {
+                        info!("clé d'autorité reçue par Raft : redémarrage du moteur pour servir le portail");
+                        let _ = me.restart.send(());
+                        return;
+                    }
+                }
+            });
+        }
+        Ok(())
+    }
+
     async fn stop(&self) {
         let eng = {
             let mut inner = self.inner.lock().await;
@@ -378,6 +495,13 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
             }
             e
         };
+        if let Some(tx) = self.label_stop.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = tx.send(true);
+        }
+        let raft = self.raft.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(r) = raft {
+            r.shutdown().await;
+        }
         if let Some(e) = eng {
             let _ = e.stop.send(true);
             if tokio::time::timeout(std::time::Duration::from_secs(10), e.done).await.is_err() {
@@ -709,6 +833,7 @@ pub async fn run(opts: DaemonOptions, mut shutdown: watch::Receiver<bool>) -> Re
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
     }
+    let (restart_tx, mut restart_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     let d = Arc::new(Daemon {
         dir: dir.clone(),
         env: env.clone(),
@@ -716,6 +841,19 @@ pub async fn run(opts: DaemonOptions, mut shutdown: watch::Receiver<bool>) -> Re
         cmd: Mutex::new(()),
         portal: std::sync::Mutex::new(None),
         relay_hub: std::sync::Mutex::new(None),
+        raft: std::sync::Mutex::new(None),
+        codes: Arc::new(mesh_web::codes::CodeStore::open_in(&dir)),
+        label_stop: std::sync::Mutex::new(None),
+        restart: restart_tx,
+    });
+    let dr = d.clone();
+    tokio::spawn(async move {
+        while restart_rx.recv().await.is_some() {
+            dr.stop().await;
+            if let Err(e) = dr.start().await {
+                warn!(error = %e, "redémarrage après réception de la clé d'autorité");
+            }
+        }
     });
 
     // IPC d'abord : les clients peuvent interroger l'état pendant l'amorçage.

@@ -155,7 +155,7 @@ pub struct Peer {
     pub index: u32,
     pub shared: Arc<Shared>,
     pub allowed: Vec<Ipv4Net>,
-    /// Offre de sortie retenue (annonce du Hello ET rôle `exit` du certificat vérifié, Contrats v11-exit).
+    /// Offre de sortie retenue (annonce du Hello ET rôle `exit` du certificat vérifié, Contrats v12).
     pub exit: Option<mesh_proto::ExitOffer>,
     pub candidates: Vec<SocketAddr>,
     pub up: bool,

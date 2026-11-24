@@ -49,7 +49,7 @@ pub fn config_json(
 /// DNS par défaut d'une sortie qui n'en annonce pas : joints à travers le tunnel (jamais le résolveur du réseau local).
 pub const DEFAULT_EXIT_DNS: [&str; 2] = ["1.1.1.1", "9.9.9.9"];
 
-/// Bloc `exit` du JSON de configuration (Contrats v11-exit) : ce que `VpnService.Builder` doit faire quand une sortie est
+/// Bloc `exit` du JSON de configuration (Contrats v12) : ce que `VpnService.Builder` doit faire quand une sortie est
 /// choisie. `include` : routes à ajouter ; `exclude` : réseaux locaux à sortir du tunnel (`excludeRoute`, Android 13+) ;
 /// `complement` : routes équivalentes pour Android < 13 (tout 0.0.0.0/0 SAUF `exclude`). `keep` : réseaux qui doivent
 /// rester dans le tunnel même s'ils sont locaux (espace du mesh). IPv6 n'est pas porté : `blockV6` demande une route

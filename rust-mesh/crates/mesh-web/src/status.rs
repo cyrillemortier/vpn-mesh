@@ -59,7 +59,7 @@ pub struct StatusDto {
     pub observed_endpoints: Vec<String>,
     pub peers: Vec<PeerDto>,
     pub topology: Vec<mesh_dataplane::Edge>,
-    /// Nœuds de sortie Internet connus et sortie choisie (Contrats v11-exit).
+    /// Nœuds de sortie Internet connus et sortie choisie (Contrats v12).
     pub exit_nodes: Vec<mesh_dataplane::ExitNodeStatus>,
     pub exit_selected: Option<String>,
     pub exit_offering: bool,

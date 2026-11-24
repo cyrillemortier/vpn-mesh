@@ -1,4 +1,4 @@
-//! Nœud de sortie (Contrats v11-exit) : logique pure, sans E/S.
+//! Nœud de sortie (Contrats v12) : logique pure, sans E/S.
 //!
 //! - garde de rôle : une offre `exit` n'est retenue que si le certificat vérifié de l'émetteur porte le rôle `exit` ;
 //! - décision « le trafic Internet passe-t-il par la route système du tunnel ? » (kill switch, repli direct) ;

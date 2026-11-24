@@ -229,6 +229,31 @@ pub fn run_blocking(kube: &dyn Kube, me: &str, stop: &watch::Receiver<bool>) {
     let _ = kube.set_label(false);
 }
 
+/// Variante Raft (Contrats v11) : le label `leader=true` suit la direction Raft au lieu du Lease. Bloquante
+/// (à lancer dans `spawn_blocking`) ; s'arrête quand `stop` passe à vrai et retire alors le label.
+pub fn run_raft_label_blocking(kube: &dyn Kube, leader: &watch::Receiver<bool>, stop: &watch::Receiver<bool>) {
+    let mut was = None;
+    let mut ticks = 0u32;
+    while !*stop.borrow() {
+        let l = *leader.borrow();
+        // Réaffirme le label toutes les 5 s (un pod recréé, un label retiré à la main).
+        if was != Some(l) || ticks.is_multiple_of(20) {
+            match kube.set_label(l) {
+                Ok(()) => {
+                    if was != Some(l) {
+                        info!(leader = l, "direction Raft : label du pod mis à jour");
+                    }
+                    was = Some(l);
+                }
+                Err(e) => warn!(error = %e, "label du pod leader"),
+            }
+        }
+        ticks = ticks.wrapping_add(1);
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let _ = kube.set_label(false);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -11,10 +11,25 @@ android {
         applicationId = "com.rustmesh.vpn"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "0.3.2"
+        versionCode = 7
+        versionName = "0.4.0"
         // Les .so Rust sont dans src/main/jniLibs (cargo ndk -o ...)
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
+    }
+
+    // Keystore optionnel (fixe l'empreinte du signataire) : ANDROID_KEYSTORE_FILE + ANDROID_KEYSTORE_PASSWORD
+    // (défaut android), ANDROID_KEY_ALIAS (défaut androiddebugkey), ANDROID_KEY_PASSWORD. Absent : clé debug par défaut.
+    val ksFile = System.getenv("ANDROID_KEYSTORE_FILE")?.takeIf { it.isNotEmpty() }
+    if (ksFile != null) {
+        signingConfigs {
+            create("fixed") {
+                storeFile = file(ksFile)
+                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")?.takeIf { it.isNotEmpty() } ?: "android"
+                keyAlias = System.getenv("ANDROID_KEY_ALIAS")?.takeIf { it.isNotEmpty() } ?: "androiddebugkey"
+                keyPassword = System.getenv("ANDROID_KEY_PASSWORD")?.takeIf { it.isNotEmpty() } ?: storePassword
+            }
+        }
+        buildTypes.getByName("debug").signingConfig = signingConfigs.getByName("fixed")
     }
 
     buildTypes {

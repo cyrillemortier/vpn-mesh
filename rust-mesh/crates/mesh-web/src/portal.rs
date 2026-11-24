@@ -69,7 +69,7 @@ pub struct PortalState {
     mesh_uuid: String,
     pub(crate) fingerprint: String,
     public_url: String,
-    pub(crate) store: CodeStore,
+    pub(crate) store: Arc<CodeStore>,
     ip_rl: RateLimiter,
     code_rl: RateLimiter,
     /// Diffusion d'une nouvelle liste de révocation (Contrats v10 : admission qui remplace d'anciennes identités).
@@ -82,12 +82,17 @@ pub type CrlSink = Arc<dyn Fn(mesh_core::SignedRevocationList) + Send + Sync>;
 impl PortalState {
     /// Charge le mesh de l'autorité ; erreur si ce nœud n'est pas l'autorité.
     pub fn new(cfg: PortalConfig) -> anyhow::Result<Arc<Self>> {
+        Self::with_store(cfg, None)
+    }
+
+    /// Comme `new`, avec le magasin de codes partagé du démon (aussi branché sur le journal répliqué).
+    pub fn with_store(cfg: PortalConfig, store: Option<Arc<CodeStore>>) -> anyhow::Result<Arc<Self>> {
         let node = mesh_node::load(&cfg.state_dir)?;
-        if node.mesh.authority_key != node.identity.public() {
+        if !node.is_authority() {
             anyhow::bail!("ce nœud n'est pas l'autorité du mesh : portail désactivé");
         }
         let public_url = cfg.public_url.clone().unwrap_or_else(|| format!("http://{}", cfg.addr));
-        let store = CodeStore::open(&cfg.state_dir.join("authority/portal-codes.json"));
+        let store = store.unwrap_or_else(|| Arc::new(CodeStore::open_in(&cfg.state_dir)));
         Ok(Arc::new(Self {
             mesh_name: node.mesh.name.clone(),
             mesh_id: node.mesh.mesh_id.to_string(),

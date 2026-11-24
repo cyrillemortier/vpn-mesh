@@ -15,6 +15,9 @@ use mesh_core::{
 
 pub use boringtun::x25519;
 
+pub mod atrest;
+pub use atrest::{AtRestError, StateKey};
+
 #[derive(Debug, thiserror::Error)]
 pub enum CryptoError {
     #[error("signature invalide")]

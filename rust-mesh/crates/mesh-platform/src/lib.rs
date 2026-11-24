@@ -262,7 +262,7 @@ impl Drop for ForwardingGuard {
 
 /// Active le rôle subnet router (voir `linux::enable_subnet_router`).
 ///
-/// `exit` : ce nœud offre aussi une sortie Internet (Contrats v11-exit) : NAT de tout le trafic du mesh vers l'extérieur.
+/// `exit` : ce nœud offre aussi une sortie Internet (Contrats v12) : NAT de tout le trafic du mesh vers l'extérieur.
 /// Erreur claire hors Linux. Idempotent (table nft `rust_mesh` recréée), retiré au Drop du guard.
 pub fn enable_subnet_router(
     ifname: &str,

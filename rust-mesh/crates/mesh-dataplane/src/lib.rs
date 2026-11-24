@@ -47,13 +47,16 @@ pub struct EngineConfig {
     pub internal_cidrs: Vec<ipnet::Ipv4Net>,
     /// Relais WSS hébergé par CE nœud (démon avec `MESH_RELAY_WS=on`).
     pub relay_out: Option<Arc<dyn RelayOut>>,
-    /// Offre de sortie locale (Contrats v11-exit) : annoncée dans le Hello seulement si le certificat porte le rôle `exit`.
+    /// Offre de sortie locale (Contrats v12) : annoncée dans le Hello seulement si le certificat porte le rôle `exit`.
     pub exit_offer: Option<ExitOffer>,
     /// Sortie choisie sur ce client (persistée dans `node.toml`).
     pub exit: ExitSelection,
     /// La route par défaut vers la sortie est déjà en place au démarrage (Android : `VpnService` construit avec `0.0.0.0/0`) :
     /// le moteur ne la retire qu'après le délai de grâce sans sortie joignable (sans kill switch).
     pub exit_route_assumed: bool,
+    /// Réplique d'autorité (Contrats v11) : clé d'autorité qui signe JoinResponse et RenewResponse à la place de l'identité du nœud
+    /// (chaque réplique garde sa propre identité de nœud). Absent : l'identité du nœud signe (autorité unique, membres).
+    pub authority_signer: Option<Arc<mesh_crypto::DeviceIdentity>>,
 }
 
 pub enum EngineCmd {
@@ -120,7 +123,7 @@ pub trait Admission: Send + Sync + 'static {
 pub trait RouteSink: Send + Sync + 'static {
     /// Ensemble complet des sous-réseaux joignables via le mesh.
     fn set_routes(&self, routes: &[ipnet::Ipv4Net]);
-    /// Route par défaut et DNS de la sortie choisie (Contrats v11-exit). Par défaut : sans effet (Android : Kotlin).
+    /// Route par défaut et DNS de la sortie choisie (Contrats v12). Par défaut : sans effet (Android : Kotlin).
     fn set_exit(&self, _routing: &ExitRouting) {}
 }
 

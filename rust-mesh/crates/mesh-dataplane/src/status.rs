@@ -40,7 +40,7 @@ pub struct Status {
     /// Ce nœud est dans le réseau interne (Contrats v9) : il publie le relais, pas son endpoint public.
     #[serde(default)]
     pub internal_network: bool,
-    /// Ce nœud offre une sortie Internet (rôle `exit` + opt-in local, Contrats v11-exit).
+    /// Ce nœud offre une sortie Internet (rôle `exit` + opt-in local, Contrats v12).
     #[serde(default)]
     pub exit_offering: bool,
     /// Nœuds de sortie connus (annonce valide d'un pair dont le certificat porte le rôle `exit`).
@@ -131,6 +131,9 @@ pub struct PeerStatus {
     /// Secondes depuis le dernier signe de vie.
     #[serde(default)]
     pub last_seen_secs: Option<u64>,
+    /// Rôles du certificat du pair (Contrats v11 : `authority` = réplique d'autorité).
+    #[serde(default)]
+    pub roles: Vec<String>,
 }
 
 /// Écrit tmp puis renomme.

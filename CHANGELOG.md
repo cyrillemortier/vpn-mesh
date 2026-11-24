@@ -10,6 +10,15 @@ Versions [semver](https://semver.org/lang/fr/) : un tag `vX.Y.Z` publie la relea
 
 ## Non publié
 
+## 0.4.0 — 2026-11-24
+
+- **Autorité répliquée par Raft** (`openraft`) : 3 répliques identiques (StatefulSet), chacune votante, relais WSS et portail ; les appareils restent sans état. Écritures (admission, révocation, renouvellement, usage d'invitation, codes du portail) = commandes déterministes du journal ; un suiveur transmet au leader ; bascule du leader sans interruption d'enrôlement. Contrats v11.
+- **Chiffrement au repos** : journal et instantanés Raft scellés en XChaCha20-Poly1305 (`MESH_STATE_KEY_FILE`), clé d'autorité répliquée chiffrée ; démarrage refusé sans clé (plusieurs répliques) ou avec une clé fausse.
+- **Transport Raft** sur l'IP mesh (`MESH_RAFT_ADDR`, 7400), authentifié par certificat de rôle `authority`.
+- **Migration sans réenrôlement** : l'état d'une autorité unique (IPAM, CRL, invitations, codes, OIDC, clé d'autorité) est importé au premier démarrage avec `MESH_RAFT=on` ; mesh_id et clés inchangés.
+- **Élection** : la direction Raft remplace le Lease pour le label du pod leader (`MESH_K8S_LEADER_LABEL=on`) ; le Lease reste disponible.
+- Un mesh à une réplique (téléphone, CLI) fonctionne comme avant.
+
 ## 0.3.2 — 2026-11-24
 
 - **Remplacement d'identité** : un appareil qui se réenrôle dans le même mesh signe la demande avec son ancienne identité (`replaces`, Contrats v10) ; l'autorité révoque alors l'ancien nœud dans la même transaction (CRL) et réutilise son IP. Sans preuve valide, rien n'est révoqué.

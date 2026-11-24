@@ -177,13 +177,13 @@ pub struct Hello {
     /// l'AUTORITÉ est retenue par les autres nœuds (ceux sans `relay_url`) ; absente chez les nœuds 0.3.0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_url: Option<String>,
-    /// Offre de nœud de sortie (Contrats v11-exit). Ignorée par les pairs si le certificat de l'émetteur n'a pas
+    /// Offre de nœud de sortie (Contrats v12). Ignorée par les pairs si le certificat de l'émetteur n'a pas
     /// le rôle `exit` ; absente chez les nœuds <= 0.3.2 (qui ignorent aussi ce champ).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit: Option<ExitOffer>,
 }
 
-/// Offre de sortie Internet annoncée dans le Hello (Contrats v11-exit).
+/// Offre de sortie Internet annoncée dans le Hello (Contrats v12).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExitOffer {
     /// Relaie le trafic IPv4 vers Internet.
@@ -600,7 +600,7 @@ mod tests {
         assert_eq!(back.relay_url, None);
     }
 
-    /// Contrats v11-exit : un Hello portant `exit` se décode chez un pair 0.3.2 (champ inconnu ignoré),
+    /// Contrats v12 : un Hello portant `exit` se décode chez un pair 0.3.2 (champ inconnu ignoré),
     /// et un Hello 0.3.2 (sans le champ) se décode sans offre.
     #[test]
     fn hello_exit_compatible_0_3_2() {
