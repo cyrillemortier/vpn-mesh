@@ -43,6 +43,7 @@ Gitea Actions sur le runner `ubuntu-latest` (gmktec) ; jobs indépendants, paral
 | --- | --- |
 | pull request, push `main` | clippy, tests, build Windows, APK, image Docker + test de fumée |
 | push `main`, tout vert | image `harbor.nuc.mortier.live/homelab/rust-mesh:latest` et `:main-<sha7>` |
-| tag `vX.Y.Z` | release Gitea (Linux, Windows, APK) et image `:X.Y.Z`, `:stable` |
+| tag `vX.Y.Z` | release Gitea (Linux x86_64 et arm64, Windows, DMG macOS, APK) et image `:X.Y.Z`, `:stable` |
+| manuel (Actions > release > Run workflow) | essai à blanc de la release : tout est construit, rien n'est publié |
 
 Secret : `HARBOR_PASSWORD`, hérité du niveau global de Gitea (rien à déclarer dans le dépôt). Versions : [CHANGELOG.md](CHANGELOG.md).

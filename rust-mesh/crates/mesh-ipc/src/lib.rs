@@ -1,7 +1,7 @@
 //! IPC entre le démon et ses clients (CLI, tray, …).
 //!
 //! Protocole : une connexion = une requête JSON sur une ligne, une réponse JSON sur une ligne.
-//! Unix : socket `/run/rust-mesh/meshd.sock` ; Windows : named pipe `\\.\pipe\rust-mesh`.
+//! Unix : socket `/run/rust-mesh/meshd.sock` (macOS : `/var/run/rust-mesh/meshd.sock`) ; Windows : named pipe `\\.\pipe\rust-mesh`.
 //! Surchargeable par `MESH_SOCKET`.
 
 use std::future::Future;
@@ -135,7 +135,12 @@ pub fn default_endpoint() -> String {
     if let Some(s) = std::env::var_os("MESH_SOCKET").filter(|s| !s.is_empty()) {
         return s.to_string_lossy().into_owned();
     }
-    #[cfg(unix)]
+    // macOS : pas de /run (racine en lecture seule), /var/run est le répertoire d'exécution.
+    #[cfg(target_os = "macos")]
+    {
+        "/var/run/rust-mesh/meshd.sock".to_string()
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         "/run/rust-mesh/meshd.sock".to_string()
     }
@@ -145,7 +150,9 @@ pub fn default_endpoint() -> String {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
+const NOT_RUNNING: &str = "le démon ne tourne pas : sudo launchctl kickstart -k system/com.rustmesh.agent";
+#[cfg(all(unix, not(target_os = "macos")))]
 const NOT_RUNNING: &str = "le démon ne tourne pas : sudo systemctl start rust-mesh";
 #[cfg(not(unix))]
 const NOT_RUNNING: &str = "le démon ne tourne pas : démarrez le service « RustMesh » (net start RustMesh)";

@@ -1,5 +1,6 @@
-# Release sur tag vX.Y.Z (semver vérifié), runner z640, jobs de build en parallèle :
-#  - binaires Linux / Windows / APK Android attachés à une release Gitea ;
+# Release sur tag vX.Y.Z (semver vérifié) :
+#  - binaires Linux x86_64 et arm64, Windows, DMG macOS universel, APK Android attachés à une
+#    release Gitea (onglet Releases du dépôt) ;
 #  - image Docker poussée sur Harbor.
 #
 #    harbor.nuc.mortier.live/homelab/rust-mesh:X.Y.Z et :stable
@@ -9,6 +10,8 @@ name: release
 on:
   push:
     tags: ['v*.*.*']
+  # Essai à blanc depuis Gitea > Actions (ou l'API) : construit tout, ne publie rien.
+  workflow_dispatch:
 
 defaults:
   run:
@@ -24,7 +27,8 @@ jobs:
   version:
     runs-on: ubuntu-latest
     steps:
-      - run: |
+      - if: startsWith(github.ref, 'refs/tags/')
+        run: |
           echo "${GITHUB_REF_NAME#v}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "tag non semver : $GITHUB_REF_NAME"; exit 1; }
 
   linux:
@@ -64,6 +68,25 @@ jobs:
       - uses: actions/upload-artifact@v3
         with: { name: windows, path: out/ }
 
+  linux-arm64:
+    needs: [version]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rust-mesh/scripts/ci-build-linux-arm64.sh out rust-mesh-${GITHUB_REF_NAME}-linux-arm64
+      - uses: actions/upload-artifact@v3
+        with: { name: linux-arm64, path: out/ }
+
+  macos:
+    # Binaire universel (Intel + Apple Silicon) par cargo-zigbuild, DMG non signé (voir le script).
+    needs: [version]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rust-mesh/scripts/ci-build-macos-dmg.sh out rust-mesh-${GITHUB_REF_NAME}-macos-universal
+      - uses: actions/upload-artifact@v3
+        with: { name: macos, path: out/ }
+
   android:
     needs: [version]
     runs-on: ubuntu-latest
@@ -76,6 +99,7 @@ jobs:
         with: { name: android, path: out/ }
 
   docker:
+    if: startsWith(github.ref, 'refs/tags/')
     needs: [version]
     runs-on: ubuntu-latest
     steps:
@@ -95,7 +119,8 @@ jobs:
           docker push "$IMG:stable"
 
   publish:
-    needs: [linux, windows, android, docker]
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [linux, linux-arm64, macos, windows, android, docker]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v3

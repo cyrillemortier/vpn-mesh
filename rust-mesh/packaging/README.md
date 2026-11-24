@@ -37,11 +37,15 @@ subnet router nécessite `nft` et l'accès en écriture à `/proc/sys` (déjà a
 
 ## macOS (launchd)
 
+Le plus simple : le DMG de la release Gitea (`rust-mesh-vX.Y.Z-macos-universal.dmg`, Intel et Apple Silicon), puis double-clic sur `Installer.command`. Non signé : si macOS bloque, Réglages Système > Confidentialité et sécurité > « Ouvrir quand même ». À la main :
+
 ```sh
-sudo install -m 0755 target/release/mesh /usr/local/bin/mesh
+sudo install -m 0755 mesh /usr/local/bin/mesh
 sudo install -m 0644 packaging/macos/com.rustmesh.agent.plist /Library/LaunchDaemons/
-sudo launchctl load -w /Library/LaunchDaemons/com.rustmesh.agent.plist
+sudo launchctl bootstrap system /Library/LaunchDaemons/com.rustmesh.agent.plist
 ```
+
+Socket du démon : `/var/run/rust-mesh/meshd.sock` (groupe `rust-mesh`, créé par `Installer.command`).
 
 État : `/Library/Application Support/rust-mesh`. Journaux : `/var/log/rust-mesh.log`.
 
