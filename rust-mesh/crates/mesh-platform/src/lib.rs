@@ -122,6 +122,11 @@ pub fn bind_udp(port: u16) -> anyhow::Result<std::net::UdpSocket> {
     if let Err(e) = s.set_send_buffer_size(BUF) {
         tracing::debug!("SO_SNDBUF: {e}");
     }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        linux::mark_socket(s.as_raw_fd());
+    }
     s.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())
         .with_context(|| format!("bind UDP 0.0.0.0:{port}"))?;
     s.set_nonblocking(true).context("set_nonblocking")?;

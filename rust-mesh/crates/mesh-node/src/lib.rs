@@ -844,6 +844,17 @@ pub async fn join_with_invite_hooks(
         bail!("aucun seed joignable dans l'invitation");
     }
     let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
+    // Même marque que le socket du démon (mesh_platform::linux::FWMARK) : pas de capture par une
+    // route de sous-réseau du mesh lors d'un ré-enrôlement.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let mark: libc::c_int = 0x5274;
+        // SAFETY: socket valide le temps de l'appel ; échec ignoré (sans CAP_NET_ADMIN).
+        unsafe {
+            libc::setsockopt(sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_MARK, (&mark as *const libc::c_int).cast(), std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+        }
+    }
     let mut buf = vec![0u8; 65536];
     let mut last_err = String::from("pas de réponse de l'autorité");
     for _attempt in 0..4 {

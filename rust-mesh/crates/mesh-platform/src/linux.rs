@@ -19,11 +19,62 @@ pub fn is_privileged() -> bool {
     // SAFETY: geteuid n'a pas de précondition.
     unsafe { libc::geteuid() == 0 }
 }
+/// Marque (SO_MARK) du socket UDP du mesh et table de routage des sous-réseaux des pairs.
+///
+/// Routage par politique, comme wg-quick et Tailscale : une route de sous-réseau dans la table
+/// principale capturerait aussi les paquets WireGuard vers un pair situé DANS ce sous-réseau
+/// (ex. l'autorité sur 192.168.60.207 qui annonce 192.168.60.0/24) : boucle, handshake impossible.
+/// Ici les routes vont dans ROUTE_TABLE, consultée seulement par le trafic NON marqué ; le socket
+/// du mesh est marqué et suit donc la table principale. La règle `suppress_prefixlength 0` laisse
+/// gagner les routes spécifiques de la table principale (hôte déjà sur le sous-réseau : accès direct).
+pub const FWMARK: u32 = 0x5274;
+pub const ROUTE_TABLE: u32 = 5274;
+const RULE_PRIO_MAIN: u32 = 5273;
+const RULE_PRIO_MESH: u32 = 5274;
+
+fn ensure_rules() {
+    let out = Command::new("ip").args(["-4", "rule", "show"]).output();
+    let rules = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let table = ROUTE_TABLE.to_string();
+    if !rules.lines().any(|l| l.starts_with(&format!("{RULE_PRIO_MAIN}:"))) {
+        run_cmd("ip", &["-4", "rule", "add", "priority", &RULE_PRIO_MAIN.to_string(), "table", "main", "suppress_prefixlength", "0"]);
+    }
+    if !rules.lines().any(|l| l.starts_with(&format!("{RULE_PRIO_MESH}:"))) {
+        run_cmd("ip", &["-4", "rule", "add", "priority", &RULE_PRIO_MESH.to_string(), "not", "fwmark", &format!("{FWMARK:#x}"), "table", &table]);
+    }
+}
+
+fn drop_rules_if_unused() {
+    let out = Command::new("ip").args(["-4", "route", "show", "table", &ROUTE_TABLE.to_string()]).output();
+    let empty = out.map(|o| o.stdout.iter().all(|b| b.is_ascii_whitespace())).unwrap_or(false);
+    if empty {
+        run_cmd("ip", &["-4", "rule", "del", "priority", &RULE_PRIO_MESH.to_string()]);
+        run_cmd("ip", &["-4", "rule", "del", "priority", &RULE_PRIO_MAIN.to_string()]);
+    }
+}
+
 pub fn add_route(ifname: &str, _idx: u32, net: Ipv4Net) -> bool {
-    run_cmd("ip", &["route", "replace", &net.to_string(), "dev", ifname])
+    ensure_rules();
+    // Ancienne version : route dans la table principale (boucle possible), retirée au passage.
+    let _ = Command::new("ip").args(["route", "del", &net.to_string(), "dev", ifname]).output();
+    run_cmd("ip", &["route", "replace", &net.to_string(), "dev", ifname, "table", &ROUTE_TABLE.to_string()])
 }
 pub fn del_route(ifname: &str, _idx: u32, net: Ipv4Net) -> bool {
-    run_cmd("ip", &["route", "del", &net.to_string(), "dev", ifname])
+    let ok = run_cmd("ip", &["route", "del", &net.to_string(), "dev", ifname, "table", &ROUTE_TABLE.to_string()]);
+    drop_rules_if_unused();
+    ok
+}
+
+/// Marque le socket UDP du mesh (exige CAP_NET_ADMIN ; sans elle, avertissement et pas de marque).
+pub fn mark_socket(fd: std::os::fd::RawFd) {
+    let mark: libc::c_int = FWMARK as libc::c_int;
+    // SAFETY: fd est un socket valide le temps de l'appel ; option entière de taille correcte.
+    let r = unsafe {
+        libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_MARK, (&mark as *const libc::c_int).cast(), std::mem::size_of::<libc::c_int>() as libc::socklen_t)
+    };
+    if r != 0 {
+        tracing::warn!("SO_MARK impossible ({}) : un pair situé dans un sous-réseau routé pourrait être injoignable", std::io::Error::last_os_error());
+    }
 }
 
 /// Script nft idempotent : `table` (crée si absente) puis `delete table` puis recréation.
