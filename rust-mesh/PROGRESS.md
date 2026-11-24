@@ -92,3 +92,9 @@ Point de départ : 0,62 Gbit/s, 1 cœur saturé (WireGuard kernel : 2,81 Gbit/s)
 4. Phase 2 : Bootstrap API + Cloudflare Tunnel, JoinTicket multi-seeds (Keycloak OIDC : fait côté enrôlement, voir Contrats v4).
 5. Phase 3 : voters/Raft (openraft), révocation répliquée, rotation de la clé d'autorité.
 6. Phase 4 : NAT traversal avancé (punch coordonné, keepalive adaptatif, diagnostics).
+
+## 0.3.0 en cours (interrompu par la limite d'usage Claude, 2026-11-24)
+
+Fait et commité : fail fast WireGuard (mac1/cookies avant DH) et enrôlement (taille, code en lecture seule, 403 générique), Contrats v8 (invariant).
+Reste : relais WSS `/relay` (mesh-web), chemin `relay` côté data plane (adresses virtuelles 240.0.x.y, `RelayFrame`), perçage coordonné,
+Lease k8s (`MESH_K8S_LEADER_LEASE`, RBAC dans docker/README.md), `scripts/e2e-relay-ws.sh`, clippy/tests/build-android finaux.

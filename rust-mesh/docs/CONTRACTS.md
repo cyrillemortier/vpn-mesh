@@ -671,3 +671,25 @@ L'app n'est pas exclue de son propre VPN : le socket sortant du relais vers l'IP
 - Un relais malveillant (membre) peut lire code et `JoinRequest` en transit sur le LAN (HTTP clair) et consommer le code (déni de service) ; il ne peut ni forger de certificat ni changer d'autorité (`ak`).
 - Limites : HTTP clair sur le LAN (le code est à usage unique et court) ; `lan` IPv4 seulement ; l'autorité découverte par le relais suppose le même `MESH_WEB_PORT` sur tous les nœuds.
 - Tests : unitaires `mesh-core`, `mesh-node` (ordre lan -> privé -> public avec `ak`, `invite_caller`), `mesh-web` (API mesh refusée à un non-membre / sans droit / révoqué, CSRF, relais), `mesh-android` ; e2e `unshare -rn bash scripts/e2e-relay.sh`.
+
+# Contrats v8 — fail fast et relais WSS (0.3.0, en cours)
+
+## Invariant fail fast (appliqué)
+
+Tout client qui ne présente pas une clé ou un justificatif valide est rejeté immédiatement : connexion/datagramme
+abandonné, aucune session ni tampon conservé, aucune écriture. Les vérifications vont de la moins coûteuse à la plus coûteuse.
+
+- **WireGuard UDP** (`mesh-dataplane`, `State::classify`) : une initiation passe d'abord par `RateLimiter::verify_packet`
+  de boringtun (mac1 BLAKE2s, sans DH ; sous charge > 50 initiations/s, cookie mac2 exigé) ; seule une initiation au mac1
+  valide coûte le DH de `parse_handshake_anon`. Les `Tunn` des pairs partagent ce limiteur (`reset_count` à chaque tick).
+  Test : `initiation_au_mac1_faux_rejetee_avant_tout_dh` (1000 initiations forgées : 0 réponse, 0 pair, rejet < 1 ms chacune).
+- **Enrôlement** (`/api/enroll`, portail et relais d'enrôlement) : limite de débit IP, puis taille du corps
+  (`ENROLL_MAX_BODY` = 16 Kio ; `Content-Length` refusé avant toute lecture, lecture arrêtée à la limite), forme JSON, code
+  (recherche en lecture seule `CodeStore::is_valid_code`), et SEULEMENT ENSUITE consommation du code et décodage de la
+  JoinRequest. Échec : 403 générique, aucune écriture du magasin de codes. Tests : `enrolement_fail_fast_sans_ecriture`,
+  `corps_trop_gros_refuse_avant_lecture_et_sans_relayer`.
+
+## Reste à faire (non implémenté dans ce commit)
+
+Relais WSS `/relay` (preuve certificat + défi signé, anti-rejeu, quotas), chemin « relais » du data plane, perçage coordonné,
+élection par Lease Kubernetes, `scripts/e2e-relay-ws.sh`. Voir PROGRESS.md.
