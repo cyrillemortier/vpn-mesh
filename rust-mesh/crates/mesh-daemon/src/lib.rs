@@ -3,6 +3,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub mod k8s_leader;
+
 use anyhow::{Context, Result, bail};
 use ipnet::Ipv4Net;
 use mesh_dataplane::{Engine, Status};
@@ -43,6 +45,8 @@ pub struct EnvConfig {
     pub relay_addr: Option<String>,
     /// `MESH_RELAY_WS=on` : relais WSS (route publique `/relay` du serveur `MESH_RELAY_ADDR`, Contrats v8).
     pub relay_ws: bool,
+    /// `MESH_K8S_LEADER_LEASE` : nom du Lease Kubernetes d'élection du pod leader.
+    pub k8s_leader_lease: Option<String>,
 }
 
 fn env_str(k: &str) -> Option<String> {
@@ -68,6 +72,7 @@ impl EnvConfig {
             web_port: env_str("MESH_WEB_PORT").and_then(|s| s.parse().ok()),
             portal: None,
             relay_addr: env_str("MESH_RELAY_ADDR"),
+            k8s_leader_lease: env_str("MESH_K8S_LEADER_LEASE"),
             relay_ws: env_str("MESH_RELAY_WS").is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")),
         }
     }
@@ -673,6 +678,19 @@ pub async fn run(opts: DaemonOptions, mut shutdown: watch::Receiver<bool>) -> Re
         }
     }
 
+    // Élection du pod leader (Lease Kubernetes) : tâche bloquante, arrêtée avec le démon.
+    let (leader_stop_tx, leader_stop_rx) = watch::channel(false);
+    if let Some(lease) = env.k8s_leader_lease.clone() {
+        match k8s_leader::KubeClient::from_env(&lease) {
+            Ok(kube) => {
+                let me = kube.pod_name().to_string();
+                info!(%lease, pod = %me, "élection du leader par Lease Kubernetes");
+                tokio::task::spawn_blocking(move || k8s_leader::run_blocking(&kube, &me, &leader_stop_rx));
+            }
+            Err(e) => warn!(error = %e, "MESH_K8S_LEADER_LEASE : élection non démarrée"),
+        }
+    }
+
     let res = tokio::select! {
         r = &mut ipc => match r {
             Ok(Ok(())) => Ok(()),
@@ -685,6 +703,7 @@ pub async fn run(opts: DaemonOptions, mut shutdown: watch::Receiver<bool>) -> Re
     let _ = ipc_stop_tx.send(true);
     let _ = portal_stop_tx.send(true);
     let _ = relay_stop_tx.send(true);
+    let _ = leader_stop_tx.send(true);
     d.stop().await;
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ipc).await;
     res

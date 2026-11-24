@@ -53,6 +53,26 @@ Seule l'autorité porte `MESH_PUBLIC_URL`/`MESH_PRIVATE_URL` (c'est elle qui ré
 L'API d'invitation par le mesh (`POST /api/mesh/codes`) est servie par l'autorité sur son IP mesh, port `MESH_WEB_PORT` (8080), aux seuls membres dont le certificat porte le droit d'inviter ;
 elle n'est pas publiée. Droit d'inviter : `mesh invite --role invite` (nœud admis par invitation en ligne) ou case « peut inviter » du portail (administrateurs).
 
+## Relais WSS et pod leader (0.3.0, Contrats v8)
+
+- `MESH_RELAY_WS=on` : sert la route publique `/relay` (WebSocket) sur le serveur `MESH_RELAY_ADDR` (obligatoire). Premier message dans les 2 s :
+  certificat de membre + défi signé ; sinon fermeture immédiate (code 1008), sans session. Limite par IP (`CF-Connecting-IP`), 2 sessions par nœud.
+- `MESH_K8S_LEADER_LEASE=<nom>` : élection par Lease Kubernetes (bail 15 s, renouvellement 5 s). Le leader pose le label
+  `rust-mesh.mortier.live/leader=true` sur son pod, les autres le retirent (un Service peut le sélectionner pour la route publique).
+  Variables : `POD_NAMESPACE`, `POD_NAME` (downward API) ; compte de service monté (`/var/run/secrets/kubernetes.io/serviceaccount`).
+- RBAC minimal (dans le namespace du déploiement) :
+
+```yaml
+kind: Role
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "patch"]
+```
+
 ## Prérequis
 
 `cap_add: NET_ADMIN`, périphérique `/dev/net/tun`, volume pour `/var/lib/rust-mesh`
