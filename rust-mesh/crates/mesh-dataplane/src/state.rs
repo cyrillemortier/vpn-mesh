@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use boringtun::noise::handshake::parse_handshake_anon;
 use boringtun::noise::{Packet, Tunn, TunnResult};
@@ -16,8 +16,8 @@ use mesh_proto::{Hello, MAX_ENDPOINTS, MAX_HINTS, Message, PeerHint, VerifiedHel
 use tracing::{debug, info};
 
 use crate::peer::{
-    Peer, Shared, PunchSet, ReplayGuard, UpsertAction, alloc_index, decide_upsert, plan_hints,
-    valid_endpoint,
+    Peer, Shared, PunchSet, ReplayGuard, UpsertAction, alloc_index, decide_upsert, handshake_age,
+    plan_hints, rekey_due, valid_endpoint,
 };
 use crate::routing::{RouteTable, compute_sink_routes, ip_allowed};
 use crate::status::{PeerStatus, Status};
@@ -46,6 +46,8 @@ pub struct State {
     own_cert: SignedCert,
     own: MemberCert,
     keepalive: Option<u16>,
+    /// Âge de session déclenchant la renégociation proactive (réglable pour les tests).
+    rekey_after: Duration,
     listen_port: u16,
     peers: HashMap<NodeId, Peer>,
     by_index: HashMap<u32, NodeId>,
@@ -110,6 +112,7 @@ impl State {
             wg_public,
             own_cert: cfg.cert,
             own,
+            rekey_after: crate::peer::REKEY_AFTER,
             keepalive: if cfg.persistent_keepalive == 0 { None } else { Some(cfg.persistent_keepalive) },
             listen_port,
             peers: HashMap::new(),
@@ -244,6 +247,7 @@ impl State {
         let Some(peer) = self.peers.get_mut(&id) else { return };
         let ip = src.ip();
         let mut authed = false;
+        let mut handshake_done = false;
         for i in 0..64 {
             let first = i == 0;
             let dg: &[u8] = if first { data } else { &[] };
@@ -261,6 +265,8 @@ impl State {
                 TunnResult::WriteToNetwork(d) => {
                     if first && !is_cookie_reply(d) {
                         authed = true;
+                        // Init reçu (réponse émise) ou réponse reçue (keepalive émis) : handshake abouti.
+                        handshake_done = matches!(kind, Kind::Init | Kind::Response);
                     }
                     io.udp(src, d);
                 }
@@ -281,6 +287,9 @@ impl State {
         }
         if authed {
             let now = Instant::now();
+            if handshake_done {
+                peer.shared.touch_handshake(now);
+            }
             if peer.shared.rx_authed(src, now) {
                 info!(peer = %id.short(), endpoint = %src, "endpoint du pair mis à jour");
             }
@@ -834,6 +843,20 @@ impl State {
                 TunnResult::Err(e) => debug!(peer = %p.node_id.short(), ?e, "timer"),
                 _ => {}
             }
+            // Renégociation proactive d'une session qui vieillit (tunnel au repos compris).
+            // Le verrou du Tunn est pris en deux temps (un verrou std n'est pas réentrant).
+            let age = p.shared.tunn().time_since_last_handshake();
+            if p.up
+                && let Some(ep) = p.endpoint()
+                && let Some(age) = age
+                && rekey_due(age, self.node_id.0 < p.node_id.0, self.rekey_after)
+            {
+                let init = p.shared.tunn().format_handshake_initiation(out, false);
+                if let TunnResult::WriteToNetwork(d) = init {
+                    debug!(peer = %p.node_id.short(), age_s = age.as_secs(), "renégociation du handshake");
+                    io.udp(ep, d);
+                }
+            }
             let c = p.is_connected(now);
             if c != p.up {
                 p.up = c;
@@ -883,7 +906,7 @@ impl State {
                     mesh_ip: Some(p.cert.mesh_ip),
                     endpoint: p.endpoint(),
                     state: state.to_string(),
-                    last_handshake_secs: hs.map(|d| d.as_secs()),
+                    last_handshake_secs: handshake_age(hs, p.shared.last_handshake(), now).map(|d| d.as_secs()),
                     tx_bytes: tx as u64,
                     rx_bytes: rx as u64,
                     rtt_ms: rtt,
@@ -1094,6 +1117,33 @@ mod tests {
         let s = a.st.status();
         assert_eq!(s.peers.len(), 1);
         assert_eq!(s.peers[0].state, "connected");
+        // Handshake terminé et trafic échangé : l'âge du dernier handshake doit être renseigné
+        // des deux côtés (initiateur et répondeur).
+        assert!(s.peers[0].last_handshake_secs.is_some(), "A : last_handshake_secs absent");
+        assert!(b.st.status().peers[0].last_handshake_secs.is_some(), "B : last_handshake_secs absent");
+    }
+
+    /// Le rekey proactif ne doit ni bloquer (verrou du Tunn non réentrant) ni rester muet.
+    #[test]
+    fn rekey_proactif_emet_un_handshake() {
+        let (mut a, mut b) = mk_nodes();
+        let hello = a.st.build_hello(false, None).unwrap();
+        a.io.udp.push((b.addr, hello));
+        pump(&mut a, &mut b);
+        let mut out = vec![0u8; 65536];
+        let pkt = ipv4(Ipv4Addr::new(10, 73, 0, 1), Ipv4Addr::new(10, 73, 0, 2));
+        a.st.on_tun(&pkt, &mut out, &mut a.io);
+        pump(&mut a, &mut b);
+        // seuil à zéro : les deux côtés (échelonnés ou non) doivent initier
+        a.st.rekey_after = Duration::ZERO;
+        b.st.rekey_after = Duration::ZERO;
+        for p in a.st.peers.values_mut().chain(b.st.peers.values_mut()) {
+            p.up = true;
+        }
+        a.st.on_timer(&mut out, &mut a.io);
+        assert!(!a.io.udp.is_empty(), "A n'a émis aucun handshake de renégociation");
+        pump(&mut a, &mut b);
+        assert!(a.st.status().peers[0].last_handshake_secs.is_some());
     }
 
     #[test]

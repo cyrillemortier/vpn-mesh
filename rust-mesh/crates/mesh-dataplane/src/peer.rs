@@ -15,6 +15,10 @@ use mesh_proto::{MAX_ENDPOINTS, MAX_HINTS, PeerHint};
 pub const ENDPOINT_ACTIVE: Duration = Duration::from_secs(15);
 /// Délai sans réception WG au-delà duquel le pair n'est plus « connecté ».
 pub const CONNECTED_WINDOW: Duration = Duration::from_secs(40);
+/// Âge de session (REKEY_AFTER_TIME de WireGuard) à partir duquel on renégocie proactivement.
+pub const REKEY_AFTER: Duration = Duration::from_secs(120);
+/// Délai supplémentaire laissé au pair de plus grand `node_id` (évite deux initiations simultanées).
+pub const REKEY_STAGGER: Duration = Duration::from_secs(15);
 pub const PUNCH_DURATION: Duration = Duration::from_secs(60);
 const MAX_CANDIDATES: usize = 8;
 const MAX_PUNCH: usize = 64;
@@ -39,6 +43,9 @@ pub struct Shared {
     endpoint: Mutex<Option<SocketAddr>>,
     last_seen: AtomicU64,
     last_wg_rx: AtomicU64,
+    /// Dernier handshake mené à terme (0 = jamais). Indépendant de l'état interne de boringtun,
+    /// dont l'âge disparaît quand la session expire ou n'est pas encore « courante ».
+    last_handshake: AtomicU64,
 }
 
 impl Shared {
@@ -48,6 +55,7 @@ impl Shared {
             endpoint: Mutex::new(None),
             last_seen: AtomicU64::new(0),
             last_wg_rx: AtomicU64::new(0),
+            last_handshake: AtomicU64::new(0),
         }
     }
     pub fn tunn(&self) -> MutexGuard<'_, Tunn> {
@@ -64,6 +72,12 @@ impl Shared {
     }
     pub fn last_wg_rx(&self) -> Option<Instant> {
         unstamp(self.last_wg_rx.load(Ordering::Relaxed))
+    }
+    pub fn last_handshake(&self) -> Option<Instant> {
+        unstamp(self.last_handshake.load(Ordering::Relaxed))
+    }
+    pub fn touch_handshake(&self, now: Instant) {
+        self.last_handshake.store(stamp(now), Ordering::Relaxed);
     }
     pub fn touch_seen(&self, now: Instant) {
         self.last_seen.store(stamp(now), Ordering::Relaxed);
@@ -82,6 +96,18 @@ impl Shared {
             false
         }
     }
+}
+
+/// Âge du dernier handshake : celui de boringtun s'il a une session courante, sinon l'âge
+/// de notre propre horodatage (`None` seulement si aucun handshake n'a jamais abouti).
+pub fn handshake_age(tunn_age: Option<Duration>, own: Option<Instant>, now: Instant) -> Option<Duration> {
+    tunn_age.or_else(|| own.map(|t| now.saturating_duration_since(t)))
+}
+
+/// Faut-il renégocier maintenant ? boringtun ne le fait qu'à l'émission d'un paquet de données :
+/// sur un tunnel au repos la session expirait (180 s) et le pair paraissait déconnecté.
+pub fn rekey_due(age: Duration, lower_id_first: bool, after: Duration) -> bool {
+    age >= if lower_id_first { after } else { after + REKEY_STAGGER }
 }
 
 pub struct Peer {
@@ -257,6 +283,41 @@ pub fn alloc_index(next: &mut u32, used: impl Fn(u32) -> bool) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn handshake_age_fallback_sur_horodatage_propre() {
+        let now = Instant::now();
+        let earlier = now.checked_sub(Duration::from_secs(30)).unwrap_or(now);
+        // session boringtun courante : son âge prime
+        assert_eq!(handshake_age(Some(Duration::from_secs(5)), Some(earlier), now), Some(Duration::from_secs(5)));
+        // pas de session courante (responder avant 1er paquet, session expirée) : notre horodatage
+        assert!(handshake_age(None, Some(earlier), now).is_some());
+        // jamais de handshake
+        assert_eq!(handshake_age(None, None, now), None);
+    }
+
+    #[test]
+    fn shared_memorise_le_handshake() {
+        let sh = Shared::new(boringtun::noise::Tunn::new(
+            boringtun::x25519::StaticSecret::from([1u8; 32]),
+            boringtun::x25519::PublicKey::from([2u8; 32]),
+            None,
+            None,
+            1,
+            None,
+        ));
+        assert!(sh.last_handshake().is_none());
+        sh.touch_handshake(Instant::now());
+        assert!(sh.last_handshake().is_some());
+    }
+
+    #[test]
+    fn rekey_proactif_echelonne() {
+        assert!(!rekey_due(Duration::from_secs(119), true, REKEY_AFTER));
+        assert!(rekey_due(Duration::from_secs(120), true, REKEY_AFTER));
+        assert!(!rekey_due(Duration::from_secs(120), false, REKEY_AFTER));
+        assert!(rekey_due(Duration::from_secs(135), false, REKEY_AFTER));
+    }
+
     use super::*;
     use std::net::Ipv4Addr;
 
