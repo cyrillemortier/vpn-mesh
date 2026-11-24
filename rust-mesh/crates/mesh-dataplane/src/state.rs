@@ -14,7 +14,7 @@ use mesh_core::{MemberCert, MeshParams, NodeId, RevocationList, SignedCert, Sign
 use mesh_crypto::DeviceIdentity;
 use mesh_crypto::x25519::{PublicKey, StaticSecret};
 use mesh_proto::{Hello, LINK_INTERNET, LINK_LAN, LINK_UNKNOWN, LinkInfo, MAX_ENDPOINTS, MAX_HINTS, MAX_LINKS, PeerHint, VerifiedHello};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::peer::{
     Peer, Shared, PunchSet, ReplayGuard, UpsertAction, alloc_index, decide_upsert, handshake_age,
@@ -110,6 +110,19 @@ pub struct State {
     my_relay_clients: Vec<NodeId>,
     relay_probed: HashMap<NodeId, Instant>,
     relay_boot: Instant,
+    /// URL de relais de ce nœud (config, ou apprise de l'autorité) et URL à annoncer dans les Hello (Contrats v9).
+    relay_url: Option<String>,
+    announce_relay_url: Option<String>,
+    /// URL apprise à chaud, pas encore reprise par le moteur (démarrage du client WSS).
+    learned_relay_url: Option<String>,
+}
+
+/// URL de relais acceptable : `ws(s)://`, taille bornée, sans espace ni caractère de contrôle.
+pub fn valid_relay_url(u: &str) -> bool {
+    u.len() <= 256
+        && (u.starts_with("wss://") || u.starts_with("ws://"))
+        && u.len() > 6
+        && u.chars().all(|c| c.is_ascii_graphic())
 }
 
 /// Fusionne liens locaux et liens annoncés en arêtes dédupliquées (a < b) ; le local l'emporte.
@@ -225,6 +238,9 @@ impl State {
             my_relay_clients: Vec::new(),
             relay_probed: HashMap::new(),
             relay_boot: Instant::now() - Duration::from_secs(60),
+            relay_url: cfg.relay_url,
+            announce_relay_url: cfg.announce_relay_url,
+            learned_relay_url: None,
         })
     }
 
@@ -274,6 +290,27 @@ impl State {
             info!(up, "relais WSS");
         }
         self.relay_up = up;
+    }
+
+    /// URL de relais apprise de l'autorité et pas encore reprise (le moteur démarre alors le client WSS).
+    pub fn take_learned_relay_url(&mut self) -> Option<String> {
+        self.learned_relay_url.take()
+    }
+
+    /// Contrats v9 : un nœud sans `relay_url` retient celle que l'AUTORITÉ annonce dans son Hello (jamais celle d'un autre pair).
+    fn learn_relay_url(&mut self, sender_key: &mesh_core::Key32, url: Option<&str>) {
+        let Some(u) = url else { return };
+        if self.relay_url.is_some() || *sender_key != self.mesh.authority_key || !valid_relay_url(u) {
+            return;
+        }
+        if let Some(p) = &self.persist
+            && let Err(e) = p.save_relay_url(u)
+        {
+            warn!(error = %e, "relay_url apprise de l'autorité : écriture impossible");
+        }
+        info!(url = %u, "URL de relais apprise de l'autorité");
+        self.relay_url = Some(u.to_string());
+        self.learned_relay_url = Some(u.to_string());
     }
 
     pub fn set_my_relay_clients(&mut self, v: Vec<NodeId>) {
@@ -855,6 +892,7 @@ impl State {
             }
             return;
         }
+        self.learn_relay_url(&cert.identity_key, hello.relay_url.as_deref());
         if !self.mesh.address_space.contains(&cert.mesh_ip) || cert.mesh_ip == self.own.mesh_ip {
             debug!(peer = %sender.short(), "mesh_ip invalide");
             return;
@@ -1094,6 +1132,7 @@ impl State {
             crl_version: self.crl.version,
             links,
             relay_clients: self.my_relay_clients.iter().take(64).copied().collect(),
+            relay_url: self.announce_relay_url.clone().or_else(|| self.relay_url.clone()),
         };
         let ts = self.next_ts();
         match mesh_proto::encode_hello(&self.identity, self.node_id, ts, msg) {
@@ -1396,6 +1435,8 @@ mod tests {
                 persist: None,
                 commands: None,
                 relay_url: None,
+                announce_relay_url: None,
+                internal_cidrs: vec![],
                 relay_out: None,
             };
             let st = State::new(cfg, Arc::new(NoRoutes), port, vec![addr]).unwrap();
@@ -1476,6 +1517,64 @@ mod tests {
         // des deux côtés (initiateur et répondeur).
         assert!(s.peers[0].last_handshake_secs.is_some(), "A : last_handshake_secs absent");
         assert!(b.st.status().peers[0].last_handshake_secs.is_some(), "B : last_handshake_secs absent");
+    }
+
+    struct RecPersist(std::sync::Mutex<Vec<String>>);
+    impl crate::Persist for RecPersist {
+        fn save_revocations(&self, _: &mesh_core::SignedRevocationList) -> Result<(), String> {
+            Ok(())
+        }
+        fn save_cert(&self, _: &SignedCert) -> Result<(), String> {
+            Ok(())
+        }
+        fn save_relay_url(&self, u: &str) -> Result<(), String> {
+            self.0.lock().unwrap().push(u.to_string());
+            Ok(())
+        }
+    }
+
+    /// Contrats v9 : seule l'URL annoncée par l'autorité est retenue, une fois, et persistée.
+    #[test]
+    fn url_de_relais_apprise_de_l_autorite_seulement() {
+        let (_a, mut b, _auth, mesh) = mk_full(None);
+        let rec = Arc::new(RecPersist(Default::default()));
+        b.st.persist = Some(rec.clone());
+        let url = "wss://mesh.example.org/relay";
+        // un pair quelconque : ignoré
+        b.st.learn_relay_url(&mesh_core::Key32([9; 32]), Some(url));
+        assert!(b.st.take_learned_relay_url().is_none());
+        // URL invalides de l'autorité : ignorées
+        for bad in ["http://x/relay", "wss://", "wss://a b/relay", &format!("wss://{}", "a".repeat(300))] {
+            b.st.learn_relay_url(&mesh.authority_key, Some(bad));
+        }
+        assert!(b.st.take_learned_relay_url().is_none());
+        // l'autorité : retenue, persistée, signalée une seule fois
+        b.st.learn_relay_url(&mesh.authority_key, Some(url));
+        assert_eq!(b.st.take_learned_relay_url().as_deref(), Some(url));
+        assert!(b.st.take_learned_relay_url().is_none());
+        assert_eq!(*rec.0.lock().unwrap(), vec![url.to_string()]);
+        // déjà une URL : une autre annonce ne la remplace pas
+        b.st.learn_relay_url(&mesh.authority_key, Some("wss://autre.example/relay"));
+        assert_eq!(rec.0.lock().unwrap().len(), 1);
+    }
+
+    /// Un nœud qui a déjà une `relay_url` (config) ne la remplace pas.
+    #[test]
+    fn url_de_relais_configuree_prime() {
+        let (_a, mut b, _auth, mesh) = mk_full(None);
+        b.st.relay_url = Some("wss://config.example/relay".into());
+        b.st.learn_relay_url(&mesh.authority_key, Some("wss://mesh.example.org/relay"));
+        assert!(b.st.take_learned_relay_url().is_none());
+    }
+
+    /// L'autorité annonce `announce_relay_url` dans ses Hello (champ absent sinon).
+    #[test]
+    fn hello_annonce_l_url_de_relais() {
+        let (mut a, _b, _auth, mesh) = mk_full(None);
+        a.st.announce_relay_url = Some("wss://mesh.example.org/relay".into());
+        let pkt = a.st.build_hello(false, None).unwrap();
+        let v = mesh_proto::open(&pkt, &mesh, mesh_core::now_millis()).unwrap();
+        assert_eq!(v.hello.relay_url.as_deref(), Some("wss://mesh.example.org/relay"));
     }
 
     fn relay_pret(n: &mut Node, peer: NodeId) -> SocketAddr {
@@ -1688,7 +1787,7 @@ mod tests {
             mesh: mesh.clone(), node_id: nid, identity: Arc::new(id), wg,
             cert: mesh_crypto::sign_cert(&auth, &cert).unwrap(), seeds: vec![], persistent_keepalive: 0,
             status_file: None, admission: None, revocations: Some(crl(&auth, &mesh, 1, &[nid])),
-            persist: None, commands: None, relay_url: None, relay_out: None,
+            persist: None, commands: None, relay_url: None, announce_relay_url: None, internal_cidrs: vec![], relay_out: None,
         };
         let st = State::new(cfg, Arc::new(NoRoutes), 1, vec![]).unwrap();
         assert_eq!(st.self_revoked(), Some("test"));

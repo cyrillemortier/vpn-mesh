@@ -57,6 +57,9 @@ pub struct NodeConfig {
     /// URL du relais WSS (Contrats v8), déduite du lien d'enrôlement ; `MESH_RELAY_URL` l'emporte.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_url: Option<String>,
+    /// Réseaux internes (Contrats v9) : CIDR dans lesquels ce nœud est « à l'intérieur » ; `MESH_INTERNAL_CIDRS` l'emporte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal_cidrs: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -220,6 +223,7 @@ fn ensure_node_config(dir: &Path, name: &str, port: u16) -> Result<NodeConfig> {
             persistent_keepalive: default_keepalive(),
             cert_ttl_secs: None,
             relay_url: None,
+            internal_cidrs: None,
         }
     };
     write_toml(&path, &cfg)?;
@@ -952,6 +956,18 @@ pub async fn join_with_url(dir: &Path, url: &str, node_name: &str, listen_port: 
     Ok(cert)
 }
 
+/// Écrit `relay_url` dans `node.toml` s'il n'y en a pas (Contrats v9) ; vrai si elle a été écrite.
+pub fn set_relay_url_if_absent(dir: &Path, url: &str) -> Result<bool> {
+    let path = dir.join(NODE_FILE);
+    let mut c: NodeConfig = read_toml(&path)?;
+    if c.relay_url.is_some() {
+        return Ok(false);
+    }
+    c.relay_url = Some(url.to_string());
+    write_toml(&path, &c)?;
+    Ok(true)
+}
+
 /// `https://hôte[:port]` -> `wss://hôte[:port]/relay` (idem `http` -> `ws`).
 pub fn relay_url_from_base(base: &str) -> Option<String> {
     let b = base.trim_end_matches('/');
@@ -1198,9 +1214,52 @@ impl LoadedNode {
             persist: Some(Arc::new(NodeStore::new(self.dir.clone()))),
             commands: None,
             relay_url: std::env::var("MESH_RELAY_URL").ok().filter(|s| !s.trim().is_empty()).or_else(|| self.config.relay_url.clone()),
+            announce_relay_url: self.announce_relay_url(),
+            internal_cidrs: self.internal_cidrs(),
             relay_out: None,
         }
     }
+
+    /// Autorité : URL de relais publique annoncée aux membres (Contrats v9), dérivée de `MESH_PUBLIC_URL`.
+    pub fn announce_relay_url(&self) -> Option<String> {
+        if self.mesh.authority_key != self.identity.public() {
+            return None;
+        }
+        std::env::var("MESH_PUBLIC_URL").ok().and_then(|u| relay_url_from_base(u.trim()))
+    }
+
+    /// Réseaux « internes » (Contrats v9) : `MESH_INTERNAL_CIDRS` (liste séparée par des virgules), sinon `internal_cidrs`
+    /// de `node.toml`, sinon [`DEFAULT_INTERNAL_CIDRS`].
+    pub fn internal_cidrs(&self) -> Vec<Ipv4Net> {
+        let env = std::env::var("MESH_INTERNAL_CIDRS").ok().filter(|s| !s.trim().is_empty());
+        let list: Vec<String> = match (env, &self.config.internal_cidrs) {
+            (Some(e), _) => e.split(',').map(|s| s.trim().to_string()).collect(),
+            (None, Some(v)) => v.clone(),
+            _ => return default_internal_cidrs(),
+        };
+        parse_cidrs(&list)
+    }
+}
+
+/// Réseaux internes par défaut : LAN du homelab et pods k3s.
+pub const DEFAULT_INTERNAL_CIDRS: [&str; 2] = ["192.168.0.0/16", "10.42.0.0/16"];
+
+pub fn default_internal_cidrs() -> Vec<Ipv4Net> {
+    parse_cidrs(&DEFAULT_INTERNAL_CIDRS.map(String::from))
+}
+
+/// Analyse une liste de CIDR ; les entrées invalides sont ignorées (journalisées).
+pub fn parse_cidrs(list: &[String]) -> Vec<Ipv4Net> {
+    list.iter()
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| match s.parse::<Ipv4Net>() {
+            Ok(n) => Some(n),
+            Err(e) => {
+                tracing::warn!("réseau interne « {s} » ignoré : {e}");
+                None
+            }
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1236,6 +1295,9 @@ impl mesh_dataplane::Persist for NodeStore {
     }
     fn save_cert(&self, cert: &SignedCert) -> std::result::Result<(), String> {
         write_toml(&self.dir.join(CERT_FILE), cert).map_err(|e| format!("{e:#}"))
+    }
+    fn save_relay_url(&self, url: &str) -> std::result::Result<(), String> {
+        set_relay_url_if_absent(&self.dir, url).map(|_| ()).map_err(|e| format!("{e:#}"))
     }
 }
 
@@ -1476,6 +1538,24 @@ pub fn status_file(dir: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_url_apprise_ecrite_une_fois() {
+        let d = tmp();
+        ensure_node_config(&d, "n", 51820).unwrap();
+        assert!(set_relay_url_if_absent(&d, "wss://a.example/relay").unwrap());
+        assert!(!set_relay_url_if_absent(&d, "wss://b.example/relay").unwrap(), "ne remplace pas");
+        let c: NodeConfig = read_toml(&d.join(NODE_FILE)).unwrap();
+        assert_eq!(c.relay_url.as_deref(), Some("wss://a.example/relay"));
+    }
+
+    #[test]
+    fn reseaux_internes_par_defaut_et_analyse() {
+        let d: Vec<String> = default_internal_cidrs().iter().map(|n| n.to_string()).collect();
+        assert_eq!(d, ["192.168.0.0/16", "10.42.0.0/16"]);
+        let v = parse_cidrs(&["10.0.0.0/8".into(), "n'importe quoi".into(), "".into()]);
+        assert_eq!(v.len(), 1);
+    }
 
     fn tmp() -> PathBuf {
         let p = std::env::temp_dir().join(format!("mesh-node-test-{}", NodeId::random().unwrap().short()));

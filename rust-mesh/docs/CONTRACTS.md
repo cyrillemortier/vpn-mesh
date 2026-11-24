@@ -702,3 +702,30 @@ Voir `crates/mesh-web/src/relay_ws.rs` et PROGRESS.md (« 0.3.0 en cours »). Pr
 - Hello : `relay_clients: Vec<NodeId>` (absent si vide, compatible 0.2.x). `LinkInfo` : `LINK_RELAY = 3`. `Status.peers[].path` : `lan` | `internet` | `relay` | `inconnu`.
 - Bascule : 8 s sans trafic direct authentifié -> relais ; handshake direct tenté dès qu'un Hello direct arrive (3 s entre deux essais) ; direct prioritaire tant qu'il a reçu un paquet authentifié dans les 5 dernières secondes.
 - Tests : `bash`/`unshare -rn bash scripts/e2e-relay-ws.sh` (C sans UDP -> ping C<->B par le relais, chemin `relay`, client sans certificat rejeté en < 100 ms, puis UDP débloqué -> `direct`).
+
+# Contrats v9 — correctifs relais, URL de relais annoncée, politique d'endpoints (0.3.1)
+
+Rétrocompatible avec 0.3.0 : tous les ajouts sont des champs / paramètres optionnels ignorés par les anciens nœuds.
+
+## Bascule vers le relais (corrige le battement direct/relais)
+
+Un lien au repos ne reçoit que des keepalives (~25 s) : le silence n'est donc pas un signe de panne. Un pair ne bascule sur le relais
+(`State::relay_fallback`) que si une **initiation de handshake envoyée en direct** (hors adresse virtuelle du relais) est restée **sans
+réponse directe authentifiée** depuis `RELAY_AFTER` (8 s). `Peer::note_tx` arme l'attente, `Peer::direct_unanswered` la teste. Un lien avec un
+handshake récent et rien en vol reste direct ; si le chemin direct tombe, boringtun réinitie au bout de ~15 s sans réponse, ce qui déclenche la bascule.
+
+## Client WSS (journalisation et délais)
+
+Chaque échec de session est journalisé en WARN (`relais WSS : session échouée`, avec l'étape : DNS, TCP vers `ip:port`, TLS, WebSocket,
+accueil) et la prochaine attente. Délais par étape : DNS 10 s, TCP 5 s **par adresse** (IPv4 d'abord), TLS 10 s, WebSocket 10 s, accueil 5 s.
+L'en-tête `Host` omet le port par défaut. Android : le journal `tracing` va vers logcat (tag `rust-mesh`, INFO).
+
+## URL de relais annoncée par l'autorité
+
+- `Hello.relay_url: Option<String>` (CBOR, `serde(default, skip_serializing_if)`) : URL publique du relais de l'émetteur.
+  L'autorité la dérive de `MESH_PUBLIC_URL` (`https://h` -> `wss://h/relay`, `EngineConfig.announce_relay_url`).
+- Seule l'URL émise par l'**autorité** (certificat dont `identity_key` = clé d'autorité) est retenue, et seulement par un nœud sans `relay_url` ;
+  forme `ws(s)://`, ≤ 256 octets, ASCII imprimable. Le nœud la persiste dans `node.toml` (`Persist::save_relay_url`, jamais d'écrasement) et le
+  moteur démarre le client WSS à chaud. `MESH_RELAY_URL` et un `relay_url` déjà configuré priment.
+- Limite : l'annonce voyage dans un Hello (UDP direct ou relayé) ; un nœud qui n'a aucun chemin vers l'autorité ne peut pas l'apprendre.
+

@@ -113,7 +113,11 @@ impl Engine {
         let status_file = cfg.status_file.clone();
         let mut cmd_rx = cfg.commands.take();
         let relay_hub = cfg.relay_out.clone();
-        let wss_params = cfg.relay_url.clone().map(|url| WssParams { url, identity: cfg.identity.clone(), cert: cfg.cert.clone(), mesh_id: cfg.mesh.mesh_id });
+        let wss_mk = {
+            let (identity, cert, mesh_id) = (cfg.identity.clone(), cfg.cert.clone(), cfg.mesh.mesh_id);
+            move |url: String| WssParams { url, identity: identity.clone(), cert: cert.clone(), mesh_id }
+        };
+        let wss_params = cfg.relay_url.clone().map(&wss_mk);
         let mut state = State::new(cfg, routes, port, crate::local_endpoints(port))?;
 
         // Relais (Contrats v8) : sockets virtuels par nœud, client WSS éventuel.
@@ -124,7 +128,7 @@ impl Engine {
             Some(p) => info!(url = %p.url, "client relais WSS démarré"),
             None => info!("pas d'URL de relais (relay_url) : relais WSS client désactivé"),
         }
-        let wss = wss_params.map(|p| WssClient::start(p, wss_in_tx));
+        let mut wss = wss_params.map(|p| WssClient::start(p, wss_in_tx.clone()));
 
         let (seed_tx, mut seed_rx) = mpsc::channel::<Vec<SocketAddr>>(2);
         let _seed_task = AbortOnDrop(tokio::spawn(async move {
@@ -198,6 +202,13 @@ impl Engine {
                     _ = tick.tick() => {
                         let mut io = NetIo { udp: &udp, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref() };
                         state.on_timer(&mut out_buf, &mut io);
+                        // Contrats v9 : URL de relais apprise de l'autorité -> démarrage à chaud du client WSS.
+                        if let Some(u) = state.take_learned_relay_url()
+                            && wss.is_none()
+                        {
+                            info!(url = %u, "client relais WSS démarré (URL apprise)");
+                            wss = Some(WssClient::start(wss_mk(u), wss_in_tx.clone()));
+                        }
                         state.set_relay_up(relay_hub.is_some() || wss.as_ref().is_some_and(|w| *w.up.borrow()));
                         if let Some(h) = &relay_hub { state.set_my_relay_clients(h.attached()); }
                         if relay_hub.is_some() || wss.is_some() {

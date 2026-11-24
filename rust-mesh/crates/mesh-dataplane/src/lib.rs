@@ -36,6 +36,10 @@ pub struct EngineConfig {
     pub commands: Option<tokio::sync::mpsc::UnboundedReceiver<EngineCmd>>,
     /// URL du relais WSS (`wss://hôte/relay`, `MESH_RELAY_URL`) : chemin de repli sans UDP.
     pub relay_url: Option<String>,
+    /// URL publique du relais WSS que CE nœud annonce dans ses Hello (autorité : dérivée de `MESH_PUBLIC_URL`, Contrats v9).
+    pub announce_relay_url: Option<String>,
+    /// Réseaux internes (Contrats v9) : un nœud dont une adresse locale y tombe ne publie pas son endpoint public.
+    pub internal_cidrs: Vec<ipnet::Ipv4Net>,
     /// Relais WSS hébergé par CE nœud (démon avec `MESH_RELAY_WS=on`).
     pub relay_out: Option<Arc<dyn RelayOut>>,
 }
@@ -51,6 +55,10 @@ pub enum EngineCmd {
 pub trait Persist: Send + Sync + 'static {
     fn save_revocations(&self, crl: &mesh_core::SignedRevocationList) -> Result<(), String>;
     fn save_cert(&self, cert: &mesh_core::SignedCert) -> Result<(), String>;
+    /// URL de relais apprise de l'autorité (Contrats v9) ; à écrire dans `node.toml` si aucune n'y figure.
+    fn save_relay_url(&self, _url: &str) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Erreur renvoyée par `Engine::run` quand ce nœud apprend qu'il est lui-même révoqué.

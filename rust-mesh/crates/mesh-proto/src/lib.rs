@@ -173,6 +173,10 @@ pub struct Hello {
     /// Nœuds accrochés au relais WSS de l'émetteur (Contrats v8) : permet aux autres pods de leur router des trames.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relay_clients: Vec<NodeId>,
+    /// URL du relais WSS public (`wss://hôte/relay`) annoncée par l'émetteur (Contrats v9). Seule celle de
+    /// l'AUTORITÉ est retenue par les autres nœuds (ceux sans `relay_url`) ; absente chez les nœuds 0.3.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
 }
 
 /// Trame opaque (paquet WireGuard ou Hello) de `src` à `dest`, portée par l'émetteur de l'enveloppe.
@@ -546,6 +550,7 @@ mod tests {
             crl_version: 0,
             links: vec![],
             relay_clients: vec![],
+            relay_url: None,
         })
     }
 
