@@ -212,7 +212,7 @@ impl Engine {
                         }
                     },
                     _ = hello_tick.tick() => {
-                        let iv = if state.any_connected() { 5 } else { 2 };
+                        let iv = if state.any_connected() && !state.any_relayed() { 5 } else { 2 };
                         if last_hello.elapsed() >= Duration::from_secs(iv) {
                             last_hello = Instant::now();
                             let mut io = NetIo { udp: &udp, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref() };

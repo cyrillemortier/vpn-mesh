@@ -1934,4 +1934,11 @@ mod tests {
         assert!(nodes.iter().any(|n| n.name == "bob" && n.serial >= c2.serial));
         assert!(nodes.iter().all(|n| !n.revoked));
     }
+
+    #[test]
+    fn url_de_relais_depuis_le_lien() {
+        assert_eq!(relay_url_from_base("https://mesh.mortier.live/").as_deref(), Some("wss://mesh.mortier.live/relay"));
+        assert_eq!(relay_url_from_base("http://1.2.3.4:8081").as_deref(), Some("ws://1.2.3.4:8081/relay"));
+        assert_eq!(relay_url_from_base("ftp://x"), None);
+    }
 }

@@ -256,10 +256,6 @@ impl State {
         self.peers.keys().copied().collect()
     }
 
-    pub fn node_id(&self) -> NodeId {
-        self.node_id
-    }
-
     pub fn is_relay_addr(&self, a: &SocketAddr) -> bool {
         self.relay_addrs.contains_key(a)
     }

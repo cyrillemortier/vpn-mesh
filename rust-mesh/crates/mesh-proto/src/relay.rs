@@ -45,3 +45,30 @@ pub fn build_hello(identity: &DeviceIdentity, cert: &SignedCert, mesh_id: &MeshI
 pub fn decode_hello(raw: &[u8]) -> mesh_core::Result<ClientHello> {
     from_cbor(raw)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{RelayFrame, encode_relay_frame, open_relay_frame};
+    use mesh_core::NodeId;
+
+    #[test]
+    fn relay_frame_fail_fast() {
+        let id = DeviceIdentity::generate().unwrap();
+        let (me, a, b) = (NodeId([1; 16]), NodeId([2; 16]), NodeId([3; 16]));
+        let now = mesh_core::now_millis();
+        let f = RelayFrame { src: a, dest: b, payload: ByteBuf(b"opaque".to_vec()) };
+        let pkt = encode_relay_frame(&id, me, now, &f).unwrap();
+        let known = |n: &NodeId| (*n == me).then(|| id.public());
+        let (sender, got) = open_relay_frame(&pkt, now, known).unwrap();
+        assert_eq!((sender, got.src, got.dest, &got.payload.0[..]), (me, a, b, &b"opaque"[..]));
+        // émetteur inconnu : rejet sans vérifier la signature ; horodatage périmé ; signature d'une autre clé ; trop gros
+        assert!(open_relay_frame(&pkt, now, |_| None).is_err());
+        assert!(open_relay_frame(&pkt, now + 10 * 60_000, known).is_err());
+        let other = DeviceIdentity::generate().unwrap();
+        assert!(open_relay_frame(&pkt, now, |n| (*n == me).then(|| other.public())).is_err());
+        assert!(open_relay_frame(&vec![0xFF; 4096], now, known).is_err());
+        let big = RelayFrame { src: a, dest: b, payload: ByteBuf(vec![0; crate::MAX_RELAY_PAYLOAD + 1]) };
+        assert!(open_relay_frame(&encode_relay_frame(&id, me, now, &big).unwrap(), now, known).is_err());
+    }
+}

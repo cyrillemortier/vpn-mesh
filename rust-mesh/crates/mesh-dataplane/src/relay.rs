@@ -72,7 +72,13 @@ impl Shims {
     pub fn inject(self: &Arc<Self>, src: NodeId, payload: &[u8]) {
         match self.get_or_create(src) {
             Ok((sock, _)) => {
-                let _ = sock.try_send_to(payload, self.main);
+                if sock.try_send_to(payload, self.main).is_err() {
+                    // Socket pas encore prêt en écriture (création récente) : envoi asynchrone.
+                    let (p, main) = (payload.to_vec(), self.main);
+                    tokio::spawn(async move {
+                        let _ = sock.send_to(&p, main).await;
+                    });
+                }
             }
             Err(e) => debug!(error = %e, "relais : socket virtuel"),
         }
@@ -214,3 +220,34 @@ where
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urls_de_relais() {
+        assert_eq!(parse_url("wss://mesh.mortier.live/relay").unwrap(), (true, "mesh.mortier.live".into(), 443, "/relay".into()));
+        assert_eq!(parse_url("ws://10.0.0.1:8081/relay").unwrap(), (false, "10.0.0.1".into(), 8081, "/relay".into()));
+        assert_eq!(parse_url("ws://h").unwrap().3, "/relay");
+        assert!(parse_url("http://h/relay").is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sockets_virtuels_aller_retour() {
+        let main = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        main.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+        let shims = Shims::new(main.local_addr().unwrap().port(), tx);
+        let id = NodeId([9; 16]);
+        shims.inject(id, b"entrant");
+        let created = shims.take_created();
+        assert_eq!(created.len(), 1);
+        let mut buf = [0u8; 64];
+        let (n, from) = main.recv_from(&mut buf).unwrap();
+        assert_eq!((&buf[..n], from), (&b"entrant"[..], created[0].1));
+        main.send_to(b"sortant", created[0].1).unwrap();
+        let (dest, data) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+        assert_eq!((dest, &data[..]), (id, &b"sortant"[..]));
+    }
+}
