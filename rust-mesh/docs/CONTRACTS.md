@@ -796,3 +796,12 @@ sauvegarde, ancien `node_id` perdu) obtenait un nouveau `node_id` et laissait l'
 - Android (carte, liste, « Pairs : n (+ k hors ligne) »), page web (`/api/status`, carte et tableau, « n pair(s) joignable(s) ») et `mesh status` grisent / marquent
   « hors ligne » ; les révoqués n'apparaissent jamais (ils sont retirés des pairs à la révocation). Source des fantômes : la table de pairs du moteur,
   qui ne retirait un pair qu'à l'expiration de son certificat.
+
+## Nom public par mesh (rien en dur)
+
+- L'URL publique d'un mesh ne vient que de la configuration : `MESH_PUBLIC_URL` / `MESH_PRIVATE_URL` (autorité) -> lien d'invitation (`https://<hôte>/j/<code>#ak=…`),
+  `/api/info` (`public_url`, `private_url`), `relay_url` du bundle et du Hello. Forme cible décidée : `https://<uuid du mesh>.mortier.live` ; `mesh.mortier.live` est
+  seulement le déploiement homelab actuel. Plus aucun nom d'hôte n'est utilisé comme comportement dans le code Rust, les scripts ou l'app Kotlin (le filtre App Links d'Android
+  est passé à `*.mortier.live`).
+- `MeshId::uuid()` (8-4-4-4-12). Exposé par `GET /api/info` (`mesh_uuid`, en plus de `mesh_id` hexadécimal), `Status.mesh_uuid`, `/api/status` (`mesh_uuid`),
+  `mesh status` (ligne `UUID :`) et `mesh status --json` (`mesh.mesh_uuid`), pour que l'auteur GitOps nomme l'hôte. Voir « Déployer un mesh » dans `docker/README.md`.

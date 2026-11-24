@@ -10,8 +10,12 @@ Versions [semver](https://semver.org/lang/fr/) : un tag `vX.Y.Z` publie la relea
 
 ## Non publié
 
+## 0.3.2 — 2026-11-24
+
 - **Remplacement d'identité** : un appareil qui se réenrôle dans le même mesh signe la demande avec son ancienne identité (`replaces`, Contrats v10) ; l'autorité révoque alors l'ancien nœud dans la même transaction (CRL) et réutilise son IP. Sans preuve valide, rien n'est révoqué.
 - **Pairs hors ligne** : plus de signe de vie depuis 10 min = grisé « hors ligne » (Android, page web, CLI) et non compté parmi les pairs ; oubliés après 1 h.
+- **Nom public par mesh** : plus aucun nom d'hôte en dur (le filtre App Links Android passe à `*.mortier.live`) ; l'UUID du mesh est exposé (`mesh status`, `/api/info`, `/api/status`) pour nommer l'hôte `<uuid>.mortier.live` ; section « Déployer un mesh » dans `docker/README.md`.
+- Contrats v10, compatible 0.3.1.
 
 ## 0.3.1 — 2026-11-24
 

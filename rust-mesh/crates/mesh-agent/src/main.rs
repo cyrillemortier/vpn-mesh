@@ -504,6 +504,9 @@ fn status(endpoint: &str, json: bool) -> Result<()> {
         eprintln!("attention : état vieux de {age}s (démon arrêté ?)");
     }
     println!("Mesh : {}", st.mesh_name);
+    if !st.mesh_uuid.is_empty() {
+        println!("UUID : {}  (hôte public : {}.<domaine>)", st.mesh_uuid, st.mesh_uuid);
+    }
     println!("Nœud : {} ({})", st.node_name, st.node_id.chars().take(8).collect::<String>());
     match st.mesh_ip {
         Some(ip) => println!("IP   : {ip}"),

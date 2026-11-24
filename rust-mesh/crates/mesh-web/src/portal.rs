@@ -66,6 +66,7 @@ pub struct PortalState {
     pub(crate) cfg: PortalConfig,
     pub(crate) mesh_name: String,
     mesh_id: String,
+    mesh_uuid: String,
     pub(crate) fingerprint: String,
     public_url: String,
     pub(crate) store: CodeStore,
@@ -90,6 +91,7 @@ impl PortalState {
         Ok(Arc::new(Self {
             mesh_name: node.mesh.name.clone(),
             mesh_id: node.mesh.mesh_id.to_string(),
+            mesh_uuid: node.mesh.mesh_id.uuid(),
             fingerprint: mesh_core::authority_fingerprint(&node.mesh.authority_key),
             public_url,
             store,
@@ -254,7 +256,7 @@ pub(crate) async fn landing(Path(_code): Path<String>) -> Response {
 pub(crate) async fn info_route(State(st): State<Arc<PortalState>>) -> Response {
     json_resp(
         StatusCode::OK,
-        json!({ "name": st.mesh_name, "mesh_id": st.mesh_id, "authority_fingerprint": st.fingerprint,
+        json!({ "name": st.mesh_name, "mesh_id": st.mesh_id, "mesh_uuid": st.mesh_uuid, "authority_fingerprint": st.fingerprint,
                 "public_url": st.cfg.public_url, "private_url": st.cfg.private_url }),
     )
 }

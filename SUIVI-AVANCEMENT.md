@@ -1,7 +1,7 @@
 # Suivi d'avancement — `rust-mesh`
 
 **Référence :** [Note de cadrage](mesh-rust-note-cadrage.md)
-**Dernière mise à jour :** 23 novembre 2026
+**Dernière mise à jour :** 24 novembre 2026 (0.3.2 : remplacement d'identité à l'enrôlement, pairs hors ligne, nom public par mesh ; voir `rust-mesh/PROGRESS.md`)
 **Code :** [`rust-mesh/`](rust-mesh/) · détails techniques : [`rust-mesh/PROGRESS.md`](rust-mesh/PROGRESS.md)
 
 Légende : ✅ fait et testé · 🟢 fait, pas encore testé en conditions réelles · 🟡 en cours · ⬜ pas commencé · ➖ sans objet pour l'instant

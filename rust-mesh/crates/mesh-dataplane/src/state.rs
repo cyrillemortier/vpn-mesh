@@ -1454,6 +1454,7 @@ impl State {
         let topology = build_topology(self.node_id, &self.local_links(now), &announced);
         Status {
             mesh_name: self.mesh.name.clone(),
+            mesh_uuid: self.mesh.mesh_id.uuid(),
             node_id: self.node_id.to_string(),
             node_name: self.own.name.clone(),
             mesh_ip: Some(self.own.mesh_ip),

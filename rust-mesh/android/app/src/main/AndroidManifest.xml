@@ -37,8 +37,8 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="https" />
-                <data android:host="mesh.mortier.live" />
-                <data android:host="mesh.priv.mortier.live" />
+                <!-- Hôte public propre à chaque mesh (<uuid>.mortier.live) ou nom choisi par le GitOps : tout sous-domaine du domaine du déploiement. -->
+                <data android:host="*.mortier.live" />
                 <data android:pathPrefix="/j/" />
             </intent-filter>
         </activity>

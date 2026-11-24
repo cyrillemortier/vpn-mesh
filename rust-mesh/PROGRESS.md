@@ -62,6 +62,13 @@ Référence : `../mesh-rust-note-cadrage.md`. Contrats d'API : `docs/CONTRACTS.m
 - Tests : unitaires `mesh-web`/`mesh-node`, e2e `unshare -rn bash scripts/e2e-portal.sh`.
 - Reste : manifestes k8s (NetworkPolicy, Traefik, oauth2-proxy), UI Android (scan QR, App Links), numéro de version 0.2.0 du workspace, TLS direct non géré (derrière proxy).
 
+## 0.3.2 : identités remplacées, pairs hors ligne, nom public par mesh (2026-11-24, Contrats v10)
+
+- **Remplacement d'identité** : `JoinRequestBody.replaces` (preuves signées par les anciennes clés, retrouvées dans `backup-*/`) ; l'autorité révoque l'ancien nœud dans la même admission (CRL + 1, IP réutilisée), jamais sans preuve valide. La nouvelle liste est diffusée par le moteur (UDP : `Admission::current_revocations` ; portail : `PortalState::set_crl_sink`).
+- **Pairs hors ligne** : `PeerStatus.offline` (aucun signe de vie > 10 min et non cité par un lien frais), grisés dans Android, page web et CLI ; oubliés après 1 h (la table de pairs du moteur était la source des fantômes : retrait seulement à l'expiration du certificat).
+- **Nom public par mesh** : rien en dur ; `mesh_uuid` exposé ; manifeste App Links `*.mortier.live` ; « Déployer un mesh » (`docker/README.md`).
+- Tests : 3 de remplacement (`mesh-node`), 1 de pair hors ligne (`mesh-dataplane`), 1 UUID (`mesh-core`).
+
 ## Limites connues
 
 - `parse_handshake_anon` fait un DH avant la vérification mac1 du rate limiter : risque CPU en cas de flood d'initiations.

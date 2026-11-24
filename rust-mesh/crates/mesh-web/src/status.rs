@@ -47,6 +47,7 @@ pub struct PeerDto {
 #[derive(Serialize)]
 pub struct StatusDto {
     pub mesh_name: String,
+    pub mesh_uuid: String,
     pub node_id: String,
     pub node_name: String,
     pub mesh_ip: Option<Ipv4Addr>,
@@ -65,6 +66,7 @@ pub use mesh_dataplane::path_kind;
 pub fn to_dto(s: &Status) -> StatusDto {
     StatusDto {
         mesh_name: s.mesh_name.clone(),
+        mesh_uuid: s.mesh_uuid.clone(),
         node_id: s.node_id.clone(),
         node_name: s.node_name.clone(),
         mesh_ip: s.mesh_ip,

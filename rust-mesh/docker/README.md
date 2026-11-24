@@ -29,6 +29,44 @@ Image publiée par la CI Gitea (`.gitea/workflows/`) sur Harbor :
 | `MESH_RELAY_ADDR` | tout nœud : relais d'enrôlement (ex. `0.0.0.0:8081`), routes publiques relayées à l'autorité par le mesh (Contrats v7) |
 | `RUST_LOG` | niveau de journalisation |
 
+## Déployer un mesh : nom public propre à chaque mesh
+
+Aucun nom d'hôte n'est écrit dans le code : l'URL publique d'un mesh vient du déploiement (`MESH_PUBLIC_URL`, `MESH_PRIVATE_URL`), puis voyage dans le lien
+d'invitation, le bundle d'admission et le Hello de l'autorité (`relay_url`). Convention retenue : **`https://<uuid du mesh>.mortier.live`** (l'UUID rend le nom
+unique et non devinable). `mesh.mortier.live` n'est que le nom du déploiement homelab actuel.
+
+1. Créer le mesh (premier démarrage de l'autorité), puis lire son UUID : `mesh status` (ligne `UUID :`), `mesh status --json` (`mesh.mesh_uuid`) ou `GET /api/info`
+   (`mesh_uuid`, plus `mesh_id` en hexadécimal). Le même UUID se lit dans le manifeste du mesh créé.
+2. Écrire (GitOps) l'hôte `<uuid>.mortier.live` dans `MESH_PUBLIC_URL` et dans la route publique ; redéployer.
+3. Route publique : une IngressRoute portant le label `cloudflare-tunnel.mortier.live/public: "true"` (le réconciliateur Cloudflare Tunnel publie alors l'hôte) vers le Service
+   des pods (relais d'entrée, port 8082) ; le portail privé reste sur un autre hôte derrière oauth2-proxy.
+
+```yaml
+# Exemple (à adapter) : remplacer <uuid> par la valeur lue à l'étape 1
+- name: MESH_PUBLIC_URL
+  value: https://<uuid>.mortier.live
+- name: MESH_PRIVATE_URL
+  value: https://<uuid>.priv.mortier.live
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: rust-mesh-public
+  namespace: rust-mesh
+  labels:
+    cloudflare-tunnel.mortier.live/public: "true"
+spec:
+  entryPoints: [web]
+  routes:
+    - match: Host(`<uuid>.mortier.live`) && (PathPrefix(`/j/`) || PathPrefix(`/api/enroll`) || PathPrefix(`/api/info`) || PathPrefix(`/.well-known/`) || PathPrefix(`/relay`))
+      kind: Rule
+      services:
+        - name: rust-mesh-portail
+          port: 8082
+```
+
+L'application Android ouvre tout `https://*.mortier.live/j/…` (App Link) ; pour un autre domaine, adapter l'hôte du filtre d'intention de `AndroidManifest.xml`.
+
 ## Portail d'enrôlement (Contrats v5)
 
 Sur l'autorité : `MESH_PORTAL_ADDR=0.0.0.0:8081`. Le portail fait confiance aux en-têtes `X-Forwarded-Email/User/Groups` posés par oauth2-proxy :

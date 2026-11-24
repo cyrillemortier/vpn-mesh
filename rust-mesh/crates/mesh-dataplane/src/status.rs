@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Status {
     pub mesh_name: String,
+    /// Identifiant du mesh en UUID (Contrats v10) : sert à nommer l'hôte public `<uuid>.<domaine>`.
+    #[serde(default)]
+    pub mesh_uuid: String,
     pub node_id: String,
     pub node_name: String,
     pub mesh_ip: Option<Ipv4Addr>,

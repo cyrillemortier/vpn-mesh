@@ -233,6 +233,11 @@ macro_rules! id16 {
             pub fn short(&self) -> String {
                 hex::encode(&self.0[..4])
             }
+            /// Forme UUID (8-4-4-4-12 hexadécimaux) : nom d'hôte public d'un mesh (`<uuid>.<domaine>`, Contrats v10).
+            pub fn uuid(&self) -> String {
+                let h = hex::encode(self.0);
+                format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
+            }
         }
 
         impl fmt::Display for $name {
@@ -558,6 +563,13 @@ pub fn decode_token<T: for<'de> Deserialize<'de>>(prefix: &str, token: &str) -> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mesh_id_en_uuid() {
+        let id = MeshId([0xab; 16]);
+        assert_eq!(id.uuid(), "abababab-abab-abab-abab-abababababab");
+        assert_eq!(id.uuid().replace('-', ""), id.to_string());
+    }
+
     use super::*;
 
     #[test]
