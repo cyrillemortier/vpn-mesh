@@ -113,7 +113,7 @@ class MeshMapView(ctx: Context) : View(ctx) {
         val me = byId[s.selfId]
         if (me != null) {
             for (sp in list) {
-                if (sp.peer == null) continue
+                if (sp.peer == null || sp.peer.offline) continue
                 if (s.edges.any { it.local && it.touches(sp.id) }) continue
                 edge.color = withAlpha(cDown, if (sel == null || sp.id == sel || sel == me.id) 255 else 70)
                 edge.strokeWidth = 1.5f * d
@@ -145,8 +145,10 @@ class MeshMapView(ctx: Context) : View(ctx) {
         }
         for (sp in list) {
             val linked = s.edges.firstOrNull { it.local && it.touches(sp.id) }
+            val off = sp.peer?.offline == true
             fill.color = when {
                 sp.self -> cSelf
+                off -> withAlpha(cDown, 110)
                 linked != null -> colorOf(linked.path)
                 else -> cDown
             }
@@ -157,13 +159,17 @@ class MeshMapView(ctx: Context) : View(ctx) {
             }
             val above = sp.y < cy - 4 * d
             val y0 = if (above) sp.y - 38 * d else sp.y + 32 * d
+            name.alpha = if (off) 110 else 255
             c.drawText(if (sp.self && s.nodeName.isNotEmpty()) sp.name + " (moi)" else sp.name, sp.x, y0, name)
-            if (sp.ip.isNotEmpty() || sp.peer?.rttMs != null) {
+            name.alpha = 255
+            if (off) {
+                c.drawText(sp.ip + " · hors ligne", sp.x, y0 + 14 * d, small)
+            } else if (sp.ip.isNotEmpty() || sp.peer?.rttMs != null) {
                 val l2 = sp.ip + (sp.peer?.rttMs?.let { " · $it ms" } ?: "")
                 c.drawText(l2, sp.x, y0 + 14 * d, small)
             }
         }
-        if (s.peers.isEmpty()) c.drawText("Aucun pair", width / 2f, cy + 90 * d, small)
+        if (s.peers.none { !it.offline }) c.drawText("Aucun pair joignable", width / 2f, cy + 90 * d, small)
     }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {

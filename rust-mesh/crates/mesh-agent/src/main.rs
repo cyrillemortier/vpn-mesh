@@ -528,7 +528,8 @@ fn status(endpoint: &str, json: bool) -> Result<()> {
             (None, _) => "-".to_string(),
         };
         let hs = p.last_handshake_secs.map(human_age).unwrap_or_else(|| "jamais".into());
-        println!("{:<16} {:<15} {:<22} {:<12} {:<16} {:>10} {:>10}", p.name, ip, ep, p.state, hs, human_bytes(p.rx_bytes), human_bytes(p.tx_bytes));
+        let state = if p.offline { "hors ligne" } else { p.state.as_str() };
+        println!("{:<16} {:<15} {:<22} {:<12} {:<16} {:>10} {:>10}", p.name, ip, ep, state, hs, human_bytes(p.rx_bytes), human_bytes(p.tx_bytes));
     }
     Ok(())
 }

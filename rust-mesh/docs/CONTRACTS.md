@@ -761,3 +761,38 @@ pods k3s ; `mesh_node::DEFAULT_INTERNAL_CIDRS`). Liste vide = jamais à l'intér
 - Journal INFO : client (`premier paquet envoyé/reçu par le relais`, `première trame reçue du relais WSS`, `amorçage par le relais`, bascule), serveur
   (`client authentifié`, `trame transmise à un autre nœud du mesh`). Un contrôle reçu par le relais et rejeté (ex. horloge décalée de plus de 2 min) est journalisé en WARN.
 - Compatibilité : le serveur (pods, autorité) n'a pas besoin d'être en 0.3.1 pour que le client relaie ; seul le bundle doit venir d'une autorité 0.3.1 pour porter `authority_cert`.
+
+---
+
+# Contrats v10 — remplacement d'identité à l'enrôlement, pairs hors ligne (0.3.2)
+
+Compatible 0.3.1 dans les deux sens (champs `serde(default)`).
+
+## Remplacement d'une ancienne identité (`replaces`)
+
+Un appareil qui s'enrôle à nouveau dans le MÊME mesh (changement de mesh d'Android qui supprime `node.toml`, réinstallation avec
+sauvegarde, ancien `node_id` perdu) obtenait un nouveau `node_id` et laissait l'ancien « actif » dans le registre et sur les cartes.
+
+- `JoinRequestBody.replaces: Vec<ReplaceProof>` (absent = vide, omis à la sérialisation). `ReplaceProof { node_id, signature }` : `node_id` est
+  l'**ancien** nœud, `signature` est celle de l'ancienne clé d'identité (contexte `rust-mesh/replace/v1`) sur un `ReplaceStatement`
+  `{ old_node_id, new_node_id, new_identity_key, new_wg_key, created_at }` : la preuve est liée à la nouvelle demande et ne se rejoue pas.
+  `mesh_crypto::{sign_replace_proof, verify_replace_proof}`.
+- Côté appareil (`mesh_node::new_join_body`) : anciennes identités cherchées dans le répertoire d'état (`backup-*/node.toml` et `cert.toml`, créés par
+  l'app Android) ; la clé qui signe est celle dont la clé publique figure dans l'ancien `cert.toml` (clé courante conservée par Android, ou
+  `backup-*/identity.key`) ; sans ancien certificat, la clé courante est essayée. Les trois chemins d'adhésion (lien HTTPS, invitation UDP, `mesh request`) l'emploient.
+- Côté autorité (`admit_body`, sous le verrou d'admission) : pour chaque preuve (8 au plus) le nœud doit exister dans l'IPAM, ne pas être l'autorité ni
+  la nouvelle demande, et la signature doit vérifier avec l'`identity_key` de son DERNIER certificat émis. Alors : liste de révocation signée, version + 1,
+  écrite AVANT l'IPAM (motif « remplacé par … »), IP de l'ancien nœud libérée puis réutilisée pour le nouveau (sauf `--ip`). Un nœud déjà révoqué est toléré.
+  **Sans preuve valide, rien n'est révoqué** : détenir un code ne permet jamais d'évincer un autre nœud (preuve forgée avec une autre clé, rejouée sur une autre
+  demande, visant l'autorité : tests).
+- Diffusion : l'admission par UDP (`Admission::current_revocations`) et par le portail (`PortalState::set_crl_sink`, branché sur `EngineCmd::Revocations`
+  par le démon) applique la nouvelle liste dans le moteur et la pousse aux pairs. `mesh_node::admit_portal` renvoie en plus `Option<SignedRevocationList>`.
+
+## Pairs hors ligne
+
+- `PeerStatus.offline` et `PeerStatus.last_seen_secs` (serde default). Dernier signe de vie : Hello valide, paquet WireGuard reçu, handshake, création de
+  l'entrée, ou lien frais annoncé par un autre pair. Sans signe de vie depuis **10 min** (`PEER_OFFLINE_AFTER`) : `offline = true`.
+- Un pair sans signe de vie depuis **1 h** (`PEER_FORGET_AFTER`) est oublié (il revient par son Hello ou les hints s'il existe encore).
+- Android (carte, liste, « Pairs : n (+ k hors ligne) »), page web (`/api/status`, carte et tableau, « n pair(s) joignable(s) ») et `mesh status` grisent / marquent
+  « hors ligne » ; les révoqués n'apparaissent jamais (ils sont retirés des pairs à la révocation). Source des fantômes : la table de pairs du moteur,
+  qui ne retirait un pair qu'à l'expiration de son certificat.

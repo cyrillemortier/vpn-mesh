@@ -89,6 +89,13 @@ pub struct PeerStatus {
     /// `lan`, `internet`, `relay` ou `inconnu` (vide chez les anciens statuts : déduit de `endpoint`).
     #[serde(default)]
     pub path: String,
+    /// Aucun signe de vie depuis plus de 10 minutes (ni Hello, ni paquet, ni lien annoncé par un autre pair) :
+    /// à griser, à ne pas compter parmi les pairs joignables (Contrats v10).
+    #[serde(default)]
+    pub offline: bool,
+    /// Secondes depuis le dernier signe de vie.
+    #[serde(default)]
+    pub last_seen_secs: Option<u64>,
 }
 
 /// Écrit tmp puis renomme.

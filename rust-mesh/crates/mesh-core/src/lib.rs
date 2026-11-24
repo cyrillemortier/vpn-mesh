@@ -40,6 +40,8 @@ pub mod sig_context {
     pub const JOIN_ONLINE: &[u8] = b"rust-mesh/join-online/v1\0";
     pub const REVOCATION_LIST: &[u8] = b"rust-mesh/revocation-list/v1\0";
     pub const RENEW: &[u8] = b"rust-mesh/renew/v1\0";
+    /// Preuve de remplacement d'une ancienne identité (Contrats v10).
+    pub const REPLACE: &[u8] = b"rust-mesh/replace/v1\0";
 }
 
 // ---------------------------------------------------------------------------
@@ -385,6 +387,29 @@ pub struct JoinRequestBody {
     pub name: String,
     pub identity_key: Key32,
     pub wg_key: Key32,
+    pub created_at: u64,
+    /// Anciennes identités de cet appareil que la nouvelle remplace (Contrats v10) : chaque preuve est signée
+    /// par la clé de l'ancienne identité. L'autorité ne révoque que sur preuve valide. Absent : aucun remplacement.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replaces: Vec<ReplaceProof>,
+}
+
+/// Preuve qu'une ancienne identité (`node_id`) accepte d'être remplacée par la nouvelle demande (Contrats v10).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReplaceProof {
+    /// Ancien nœud à remplacer.
+    pub node_id: NodeId,
+    /// Signature (contexte `REPLACE`) de l'ancienne clé d'identité sur un `ReplaceStatement` lié à la nouvelle demande.
+    pub signature: Sig64,
+}
+
+/// Texte signé par l'ancienne identité : lie le remplacement à la nouvelle identité et à la date de la demande.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReplaceStatement {
+    pub old_node_id: NodeId,
+    pub new_node_id: NodeId,
+    pub new_identity_key: Key32,
+    pub new_wg_key: Key32,
     pub created_at: u64,
 }
 

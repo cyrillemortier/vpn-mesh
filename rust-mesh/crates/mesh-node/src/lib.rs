@@ -319,18 +319,67 @@ pub fn init_mesh(dir: &Path, o: &InitOptions) -> Result<MemberCert> {
 // request
 // ---------------------------------------------------------------------------
 
+/// Anciennes identités de cet appareil retrouvées localement (Contrats v10) : le répertoire d'état lui-même
+/// (`node.toml` d'un autre `node_id` que le courant) et les sauvegardes `backup-*/` laissées par l'app Android
+/// quand on change de mesh (`node.toml` + `cert.toml`). Retourne `(ancien node_id, clé d'identité qui le prouve)`.
+/// Une clé n'est utilisée que si elle correspond à la clé d'identité de l'ancien certificat sauvegardé ;
+/// sans certificat sauvegardé, la clé courante est essayée (l'autorité tranchera).
+fn previous_identities(dir: &Path, current: &DeviceIdentity, current_node: &NodeId) -> Vec<(NodeId, DeviceIdentity)> {
+    let mut keys: Vec<DeviceIdentity> = vec![DeviceIdentity::from_seed(current.seed())];
+    let mut sources: Vec<PathBuf> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            let is_backup = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("backup-"));
+            if is_backup && p.is_dir() {
+                if let Ok(seed) = read_secret(&p.join(IDENTITY_FILE)) {
+                    keys.push(DeviceIdentity::from_seed(seed));
+                }
+                sources.push(p);
+            }
+        }
+    }
+    sources.sort();
+    let mut out: Vec<(NodeId, DeviceIdentity)> = Vec::new();
+    for src in sources {
+        let Ok(cfg) = read_toml::<NodeConfig>(&src.join(NODE_FILE)) else { continue };
+        if cfg.node_id == *current_node || out.iter().any(|(n, _)| *n == cfg.node_id) {
+            continue;
+        }
+        let wanted = read_toml::<SignedCert>(&src.join(CERT_FILE)).ok().and_then(|c| c.decode_unverified().ok()).map(|c| c.identity_key);
+        let key = match wanted {
+            Some(k) => keys.iter().find(|i| i.public() == k),
+            None => keys.first(),
+        };
+        if let Some(k) = key {
+            out.push((cfg.node_id, DeviceIdentity::from_seed(k.seed())));
+        }
+    }
+    out
+}
+
+/// Corps de la demande d'adhésion, avec les preuves de remplacement des anciennes identités locales (Contrats v10).
+fn new_join_body(dir: &Path, identity: &DeviceIdentity, wg: &WgKeys, cfg: &NodeConfig) -> Result<JoinRequestBody> {
+    let mut body = JoinRequestBody {
+        version: 1,
+        node_id: cfg.node_id,
+        name: cfg.name.clone(),
+        identity_key: identity.public(),
+        wg_key: wg.public(),
+        created_at: mesh_core::now_secs(),
+        replaces: Vec::new(),
+    };
+    for (old, key) in previous_identities(dir, identity, &cfg.node_id) {
+        body.replaces.push(mesh_crypto::sign_replace_proof(&key, &old, &body)?);
+    }
+    Ok(body)
+}
+
 /// Prépare (ou réutilise) l'identité locale et renvoie un token `rmjoin1.`.
 pub fn create_join_request(dir: &Path, node_name: &str, listen_port: u16) -> Result<String> {
     let (identity, wg) = ensure_keys(dir)?;
     let cfg = ensure_node_config(dir, node_name, listen_port)?;
-    let body = JoinRequestBody {
-        version: 1,
-        node_id: cfg.node_id,
-        name: cfg.name,
-        identity_key: identity.public(),
-        wg_key: wg.public(),
-        created_at: mesh_core::now_secs(),
-    };
+    let body = new_join_body(dir, &identity, &wg, &cfg)?;
     let req = mesh_crypto::sign_join_request(&identity, &body)?;
     Ok(mesh_core::encode_token(JOIN_REQUEST_PREFIX, &req)?)
 }
@@ -357,7 +406,7 @@ pub fn admit(authority_dir: &Path, request_token: &str, o: &AdmitOptions) -> Res
     let req: JoinRequest = mesh_core::decode_token(JOIN_REQUEST_PREFIX, request_token)
         .map_err(|e| anyhow!("token de demande invalide : {e}"))?;
     let body = mesh_crypto::verify_join_request(&req).map_err(|e| anyhow!("demande invalide : {e}"))?;
-    let bundle = admit_body(authority_dir, &body, o)?;
+    let (bundle, _) = admit_body(authority_dir, &body, o)?;
     let cert = mesh_crypto::verify_cert(
         &bundle.mesh.authority_key,
         &bundle.mesh.mesh_id,
@@ -369,7 +418,7 @@ pub fn admit(authority_dir: &Path, request_token: &str, o: &AdmitOptions) -> Res
 }
 
 /// Cœur de l'admission (IPAM, certificat, seeds) pour une demande DÉJÀ vérifiée.
-fn admit_body(authority_dir: &Path, body: &JoinRequestBody, o: &AdmitOptions) -> Result<AdmissionBundle> {
+fn admit_body(authority_dir: &Path, body: &JoinRequestBody, o: &AdmitOptions) -> Result<(AdmissionBundle, Option<SignedRevocationList>)> {
     // Sérialise les admissions (moteur UDP et portail HTTP) : lecture-modification-écriture de l'IPAM.
     static ADMIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = ADMIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -391,6 +440,8 @@ fn admit_body(authority_dir: &Path, body: &JoinRequestBody, o: &AdmitOptions) ->
 
     let mut ipam = load_ipam(authority_dir)?;
     let key = body.node_id.to_string();
+    // Contrats v10 : remplacement prouvé d'anciennes identités (révocation dans la même transaction).
+    let (new_crl, freed_ip) = apply_replacements(authority_dir, &mesh, &identity, &node_cfg, &body, &mut ipam)?;
     let used: Vec<Ipv4Addr> = ipam
         .assigned
         .iter()
@@ -411,11 +462,14 @@ fn admit_body(authority_dir: &Path, body: &JoinRequestBody, o: &AdmitOptions) ->
             ip
         }
         (None, Some(ip)) => *ip,
-        (None, None) => mesh
-            .address_space
-            .hosts()
-            .find(|h| !used.contains(h))
-            .ok_or_else(|| anyhow!("plus d'adresse libre dans {}", mesh.address_space))?,
+        (None, None) => match freed_ip.filter(|ip| !used.contains(ip)) {
+            Some(ip) => ip,
+            None => mesh
+                .address_space
+                .hosts()
+                .find(|h| !used.contains(h))
+                .ok_or_else(|| anyhow!("plus d'adresse libre dans {}", mesh.address_space))?,
+        },
     };
 
     let now = mesh_core::now_secs();
@@ -461,7 +515,59 @@ fn admit_body(authority_dir: &Path, body: &JoinRequestBody, o: &AdmitOptions) ->
     write_toml(&authority_dir.join(IPAM_FILE), &ipam)?;
     // Contrats v9 : le certificat de l'autorité (clé WG, IP mesh) accompagne le bundle.
     let authority_cert = read_toml::<SignedCert>(&authority_dir.join(CERT_FILE)).ok();
-    Ok(AdmissionBundle { version: 1, mesh, cert: signed, seeds, authority_cert })
+    Ok((AdmissionBundle { version: 1, mesh, cert: signed, seeds, authority_cert }, new_crl))
+}
+
+/// Contrats v10 : pour chaque preuve de `body.replaces`, vérifie la signature de l'ancienne identité avec la clé
+/// du certificat de l'ancien nœud (registre de l'autorité) ; si elle est valide, révoque l'ancien nœud (liste
+/// signée, version + 1, écrite avant le registre) et libère son IP. Une preuve invalide, un nœud inconnu,
+/// l'autorité elle-même ou la demande qui se remplacerait elle-même sont ignorés : jamais de révocation sans preuve.
+/// Retourne la nouvelle liste (si elle a changé) et l'IP de l'ancien nœud à réutiliser.
+fn apply_replacements(
+    dir: &Path,
+    mesh: &MeshParams,
+    identity: &DeviceIdentity,
+    node_cfg: &NodeConfig,
+    body: &JoinRequestBody,
+    ipam: &mut Ipam,
+) -> Result<(Option<SignedRevocationList>, Option<Ipv4Addr>)> {
+    if body.replaces.is_empty() {
+        return Ok((None, None));
+    }
+    let (cur, _) = load_revocations(dir, mesh);
+    let mut entries = cur.entries.clone();
+    let now = mesh_core::now_secs();
+    let mut changed = false;
+    let mut freed: Option<Ipv4Addr> = None;
+    for proof in body.replaces.iter().take(8) {
+        let old = proof.node_id;
+        if old == body.node_id || old == node_cfg.node_id {
+            continue;
+        }
+        let Some(rec) = ipam.nodes.get(&old.to_string()) else { continue };
+        if mesh_crypto::verify_replace_proof(&rec.identity_key, proof, body).is_err() {
+            tracing::warn!(old = %old.short(), new = %body.node_id.short(), "remplacement refusé : preuve invalide");
+            continue;
+        }
+        let ip = rec.mesh_ip;
+        if !entries.iter().any(|e| e.node_id == old) {
+            if entries.len() >= MAX_CRL_ENTRIES {
+                bail!("liste de révocation pleine ({MAX_CRL_ENTRIES} entrées) : impossible de remplacer l'ancienne identité");
+            }
+            entries.push(RevokedEntry { node_id: old, reason: format!("remplacé par {}", body.node_id.short()), revoked_at: now });
+            changed = true;
+        }
+        ipam.assigned.remove(&old.to_string());
+        freed.get_or_insert(ip);
+        tracing::info!(old = %old.short(), new = %body.node_id.short(), "ancienne identité remplacée (révoquée)");
+    }
+    if !changed {
+        return Ok((None, freed));
+    }
+    let list = RevocationList { mesh_id: mesh.mesh_id, version: cur.version + 1, entries, issued_at: now };
+    let signed = mesh_crypto::sign_revocations(identity, &list)?;
+    write_toml(&dir.join(REVOCATIONS_FILE), &signed)?;
+    Ok((Some(signed), freed))
 }
 
 // ---------------------------------------------------------------------------
@@ -716,7 +822,7 @@ impl NodeAdmission {
             ttl_days: None,
             ttl_secs: inv.cert_ttl_secs,
         };
-        let bundle = admit_body(&self.dir, body, &opts)?;
+        let (bundle, _) = admit_body(&self.dir, body, &opts)?;
         if !already {
             entry.nodes.push(node_key);
         }
@@ -737,12 +843,23 @@ impl mesh_dataplane::Admission for NodeAdmission {
     fn renew(&self, cert: &MemberCert) -> std::result::Result<SignedCert, String> {
         renew_cert(&self.dir, cert).map_err(|e| format!("{e:#}"))
     }
+
+    fn current_revocations(&self) -> Option<SignedRevocationList> {
+        read_toml::<SignedRevocationList>(&self.dir.join(REVOCATIONS_FILE)).ok()
+    }
 }
 
 /// Admission par le portail HTTP (Contrats v5) : la demande signée (`rmjoin1.`) est vérifiée ici
 /// (preuve de possession), l'appelant a déjà validé le code d'enrôlement. `owner` = (nom, identifiant).
 /// `invite` : accorde en plus le droit d'inviter (rôle `invite`) au nouveau nœud.
-pub fn admit_portal(authority_dir: &Path, request_token: &str, owner: (String, String), invite: bool) -> Result<(MemberCert, AdmissionBundle)> {
+/// Retourne aussi la nouvelle liste de révocation si l'admission a remplacé d'anciennes identités (Contrats v10) :
+/// l'appelant doit la diffuser (moteur) ; elle est déjà persistée.
+pub fn admit_portal(
+    authority_dir: &Path,
+    request_token: &str,
+    owner: (String, String),
+    invite: bool,
+) -> Result<(MemberCert, AdmissionBundle, Option<SignedRevocationList>)> {
     let req: JoinRequest = mesh_core::decode_token(JOIN_REQUEST_PREFIX, request_token)
         .map_err(|e| anyhow!("demande invalide : {e}"))?;
     let body = mesh_crypto::verify_join_request(&req).map_err(|e| anyhow!("demande invalide : {e}"))?;
@@ -750,9 +867,9 @@ pub fn admit_portal(authority_dir: &Path, request_token: &str, owner: (String, S
         bail!("nom de nœud invalide");
     }
     let roles = if invite { vec!["member".to_string(), mesh_core::ROLE_INVITE.to_string()] } else { vec![] };
-    let bundle = admit_body(authority_dir, &body, &AdmitOptions { owner: Some(owner), roles, ..Default::default() })?;
+    let (bundle, crl) = admit_body(authority_dir, &body, &AdmitOptions { owner: Some(owner), roles, ..Default::default() })?;
     let cert = mesh_crypto::verify_cert(&bundle.mesh.authority_key, &bundle.mesh.mesh_id, &bundle.cert, mesh_core::now_secs())?;
-    Ok((cert, bundle))
+    Ok((cert, bundle, crl))
 }
 
 // ---------------------------------------------------------------------------
@@ -938,14 +1055,7 @@ pub async fn join_with_url(dir: &Path, url: &str, node_name: &str, listen_port: 
     }
     let (identity, wg) = ensure_keys(dir)?;
     let cfg = ensure_node_config(dir, node_name, listen_port)?;
-    let body = JoinRequestBody {
-        version: 1,
-        node_id: cfg.node_id,
-        name: cfg.name.clone(),
-        identity_key: identity.public(),
-        wg_key: wg.public(),
-        created_at: mesh_core::now_secs(),
-    };
+    let body = new_join_body(dir, &identity, &wg, &cfg)?;
     let request = mesh_crypto::sign_join_request(&identity, &body)?;
     let token = mesh_core::encode_token(JOIN_REQUEST_PREFIX, &request)?;
     let payload = serde_json::json!({ "code": link.code, "join_request": token }).to_string();
@@ -1123,14 +1233,7 @@ pub async fn join_with_invite_hooks(
     };
     let (identity, wg) = ensure_keys(dir)?;
     let cfg = ensure_node_config(dir, node_name, listen_port)?;
-    let body = JoinRequestBody {
-        version: 1,
-        node_id: cfg.node_id,
-        name: cfg.name.clone(),
-        identity_key: identity.public(),
-        wg_key: wg.public(),
-        created_at: mesh_core::now_secs(),
-    };
+    let body = new_join_body(dir, &identity, &wg, &cfg)?;
     let request = mesh_crypto::sign_join_request(&identity, &body)?;
     let online = mesh_proto::OnlineJoin { request, invite, id_token };
 
@@ -1416,12 +1519,12 @@ pub fn revoke(dir: &Path, target: &str, reason: &str) -> Result<(RevokedEntry, S
     if id == cfg.node_id {
         bail!("l'autorité ne peut pas se révoquer elle-même");
     }
-    if !ipam.assigned.contains_key(&id.to_string()) {
-        bail!("nœud inconnu : {target}");
-    }
     let (cur, _) = load_revocations(dir, &mesh);
     if cur.is_revoked(&id) {
         bail!("nœud déjà révoqué");
+    }
+    if !ipam.assigned.contains_key(&id.to_string()) && !ipam.nodes.contains_key(&id.to_string()) {
+        bail!("nœud inconnu : {target}");
     }
     if cur.entries.len() >= MAX_CRL_ENTRIES {
         bail!("liste de révocation pleine ({MAX_CRL_ENTRIES} entrées, limite de la phase 1)");
@@ -1839,7 +1942,7 @@ mod tests {
         let (a, b) = (tmp(), tmp());
         init(&a, "m");
         let req = create_join_request(&b, "tel", 51820).unwrap();
-        let (cert, _) = admit_portal(&a, &req, ("alice".into(), "alice@x".into()), true).unwrap();
+        let (cert, _, _) = admit_portal(&a, &req, ("alice".into(), "alice@x".into()), true).unwrap();
         assert!(cert.can_invite() && cert.roles.contains(&"member".to_string()));
     }
 
@@ -1848,7 +1951,7 @@ mod tests {
         let (a, b) = (tmp(), tmp());
         init(&a, "m");
         let req = create_join_request(&b, "tel", 51820).unwrap();
-        let (cert, bundle) = admit_portal(&a, &req, ("alice".into(), "alice@x".into()), false).unwrap();
+        let (cert, bundle, _) = admit_portal(&a, &req, ("alice".into(), "alice@x".into()), false).unwrap();
         assert_eq!(cert.owner.as_deref(), Some("alice"));
         assert_eq!(cert.owner_sub.as_deref(), Some("alice@x"));
         let ak = mesh_core::authority_fingerprint(&bundle.mesh.authority_key);
@@ -2096,6 +2199,102 @@ mod tests {
         enroll(&other, &tmp(), "z", None);
         let (_, foreign) = revoke(&other, "z", "x").unwrap();
         assert!(store.save_revocations(&foreign).is_err());
+    }
+
+    /// Simule le changement de mesh d'Android : sauvegarde `node.toml` et `cert.toml` dans `backup-N/`, retire
+    /// `node.toml`, `cert.toml`, `mesh.toml` ; les clés sont conservées (ou non, si `keep_keys` est faux).
+    fn android_backup(dir: &Path, n: u32, keep_keys: bool) {
+        let bk = dir.join(format!("backup-{n}"));
+        std::fs::create_dir_all(&bk).unwrap();
+        for f in ["cert.toml", "mesh.toml", "node.toml"] {
+            std::fs::copy(dir.join(f), bk.join(f)).unwrap();
+            std::fs::remove_file(dir.join(f)).unwrap();
+        }
+        if !keep_keys {
+            for f in ["identity.key", "wireguard.key"] {
+                std::fs::rename(dir.join(f), bk.join(f)).unwrap();
+            }
+        }
+    }
+
+    fn revoked_ids(a: &Path) -> Vec<NodeId> {
+        list_nodes(a).unwrap().into_iter().filter(|n| n.revoked).map(|n| n.node_id).collect()
+    }
+
+    #[test]
+    fn remplacement_avec_preuve_revoque_l_ancienne_identite() {
+        let (a, b) = (tmp(), tmp());
+        init(&a, "m");
+        let old = enroll(&a, &b, "tablette", None);
+        // Android : même clé d'identité, nouveau node_id après sauvegarde.
+        android_backup(&b, 1, true);
+        let req = create_join_request(&b, "tablette", 51820).unwrap();
+        let (new, tok) = admit(&a, &req, &AdmitOptions::default()).unwrap();
+        assert_ne!(new.node_id, old.node_id);
+        assert_eq!(revoked_ids(&a), vec![old.node_id], "l'ancienne identité est révoquée");
+        assert_eq!(new.mesh_ip, old.mesh_ip, "l'adresse est réutilisée");
+        let (mesh, _) = authority_identity(&a).unwrap();
+        let (crl, _) = load_revocations(&a, &mesh);
+        assert_eq!(crl.version, 1, "une seule montée de CRL");
+        join(&b, &tok).unwrap();
+        assert_eq!(load(&b).unwrap().config.node_id, new.node_id);
+        // Seconde adhésion identique : l'ancien est déjà révoqué, rien ne casse ni ne remonte la CRL.
+        let req = create_join_request(&b, "tablette", 51820).unwrap();
+        admit(&a, &req, &AdmitOptions::default()).unwrap();
+        assert_eq!(load_revocations(&a, &mesh).0.version, 1);
+    }
+
+    #[test]
+    fn remplacement_avec_ancienne_cle_differente() {
+        let (a, b) = (tmp(), tmp());
+        init(&a, "m");
+        let old = enroll(&a, &b, "tel", None);
+        android_backup(&b, 1, false); // les anciennes clés partent avec la sauvegarde
+        let req = create_join_request(&b, "tel", 51820).unwrap(); // nouvelles clés
+        let (new, _) = admit(&a, &req, &AdmitOptions::default()).unwrap();
+        assert_ne!(new.identity_key, old.identity_key);
+        assert_eq!(revoked_ids(&a), vec![old.node_id]);
+    }
+
+    #[test]
+    fn sans_preuve_ou_preuve_invalide_rien_n_est_revoque() {
+        let (a, b, c) = (tmp(), tmp(), tmp());
+        init(&a, "m");
+        let victim = enroll(&a, &b, "victime", None);
+        // Sans preuve : un autre appareil s'enrôle, la victime reste.
+        let cc = enroll(&a, &c, "intrus", None);
+        assert!(revoked_ids(&a).is_empty());
+        // Preuve forgée : l'intrus signe avec SA clé un remplacement de la victime.
+        let (identity, wg) = ensure_keys(&c).unwrap();
+        let cfg: NodeConfig = read_toml(&c.join(NODE_FILE)).unwrap();
+        let mut body = new_join_body(&c, &identity, &wg, &cfg).unwrap();
+        body.replaces.push(mesh_crypto::sign_replace_proof(&identity, &victim.node_id, &body).unwrap());
+        let req = mesh_crypto::sign_join_request(&identity, &body).unwrap();
+        let token = mesh_core::encode_token(JOIN_REQUEST_PREFIX, &req).unwrap();
+        admit(&a, &token, &AdmitOptions::default()).unwrap();
+        assert!(revoked_ids(&a).is_empty(), "la clé de l'intrus ne prouve rien sur la victime");
+        // Preuve valide mais rejouée sur une autre demande (autre created_at) : refusée aussi.
+        let (vid, _) = ensure_keys(&b).unwrap();
+        let mut other = body.clone();
+        other.replaces.clear();
+        other.created_at += 1;
+        let p = mesh_crypto::sign_replace_proof(&vid, &victim.node_id, &body).unwrap();
+        other.replaces.push(p);
+        let req = mesh_crypto::sign_join_request(&identity, &other).unwrap();
+        let token = mesh_core::encode_token(JOIN_REQUEST_PREFIX, &req).unwrap();
+        admit(&a, &token, &AdmitOptions::default()).unwrap();
+        assert!(revoked_ids(&a).is_empty(), "une preuve est liée à sa demande");
+        // L'autorité ne peut pas être révoquée par ce biais.
+        let auth_id = load(&a).unwrap().config.node_id;
+        let mut b2 = body.clone();
+        b2.replaces.clear();
+        let (aid, _) = ensure_keys(&a).unwrap();
+        b2.replaces.push(mesh_crypto::sign_replace_proof(&aid, &auth_id, &b2).unwrap());
+        let req = mesh_crypto::sign_join_request(&identity, &b2).unwrap();
+        let token = mesh_core::encode_token(JOIN_REQUEST_PREFIX, &req).unwrap();
+        admit(&a, &token, &AdmitOptions::default()).unwrap();
+        assert!(revoked_ids(&a).is_empty());
+        let _ = cc;
     }
 
     #[test]

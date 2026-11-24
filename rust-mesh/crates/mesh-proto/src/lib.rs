@@ -672,6 +672,7 @@ mod tests {
             identity_key: node.public(),
             wg_key: Key32([1; 32]),
             created_at: 0,
+            replaces: vec![],
         };
         let request = mesh_crypto::sign_join_request(node, &body).unwrap();
         let ib = mesh_core::InviteBody {

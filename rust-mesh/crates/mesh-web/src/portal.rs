@@ -71,7 +71,12 @@ pub struct PortalState {
     pub(crate) store: CodeStore,
     ip_rl: RateLimiter,
     code_rl: RateLimiter,
+    /// Diffusion d'une nouvelle liste de révocation (Contrats v10 : admission qui remplace d'anciennes identités).
+    crl_sink: std::sync::Mutex<Option<CrlSink>>,
 }
+
+/// Rappel appelé avec la liste de révocation produite par une admission (déjà persistée).
+pub type CrlSink = Arc<dyn Fn(mesh_core::SignedRevocationList) + Send + Sync>;
 
 impl PortalState {
     /// Charge le mesh de l'autorité ; erreur si ce nœud n'est pas l'autorité.
@@ -91,8 +96,14 @@ impl PortalState {
             // 10 demandes / minute / IP ; 5 tentatives / minute / code (anti-bruteforce et rejeu).
             ip_rl: RateLimiter::new(10, 60),
             code_rl: RateLimiter::new(5, 60),
+            crl_sink: std::sync::Mutex::new(None),
             cfg,
         }))
+    }
+
+    /// Branche la diffusion des révocations (le démon l'envoie au moteur).
+    pub fn set_crl_sink(&self, sink: CrlSink) {
+        *self.crl_sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(sink);
     }
 
     pub(crate) fn link(&self, code: &str) -> String {
@@ -313,7 +324,12 @@ pub(crate) async fn enroll(State(st): State<Arc<PortalState>>, ConnectInfo(peer)
     let grant_invite = redeemed.grant_invite;
     let res = tokio::task::spawn_blocking(move || mesh_node::admit_portal(&dir, &jr, owner, grant_invite)).await;
     match res {
-        Ok(Ok((cert, bundle))) => {
+        Ok(Ok((cert, bundle, crl))) => {
+            if let Some(crl) = crl
+                && let Some(sink) = st.crl_sink.lock().unwrap_or_else(|e| e.into_inner()).clone()
+            {
+                sink(crl);
+            }
             info!(owner = %redeemed.owner, node = %cert.name, ip = %cert.mesh_ip, "nœud admis par le portail");
             match mesh_core::encode_token(mesh_core::ADMISSION_PREFIX, &bundle) {
                 Ok(tok) => json_resp(StatusCode::OK, json!({ "bundle": tok })),

@@ -682,6 +682,12 @@ impl State {
         let result = match adm.admit_online(&body, &join) {
             Ok(bundle) => {
                 info!(node = %body.node_id.short(), name = %body.name, "adhésion en ligne acceptée");
+                // Contrats v10 : une admission qui remplace d'anciennes identités a fait monter la liste de révocation.
+                if let Some(crl) = adm.current_revocations()
+                    && crl.decode_unverified().is_ok_and(|l| l.version > self.crl.version)
+                {
+                    self.apply_crl(crl, None, io);
+                }
                 mesh_proto::JoinResult { bundle: Some(bundle), error: None }
             }
             Err(e) => {
@@ -1340,6 +1346,27 @@ impl State {
             }
         }
         self.maybe_renew(io);
+        // Pairs sans aucun signe de vie depuis une heure (nœud remplacé, appareil disparu) : oubliés.
+        let linked_ids: std::collections::HashSet<NodeId> = self
+            .peers
+            .values()
+            .filter(|p| p.links_at.is_some_and(|t| now.saturating_duration_since(t) < crate::peer::LINKS_TTL))
+            .flat_map(|p| p.links.iter().map(|l| l.0))
+            .collect();
+        let forgotten: Vec<NodeId> = self
+            .peers
+            .values()
+            .filter(|p| now.saturating_duration_since(p.last_alive()) >= crate::peer::PEER_FORGET_AFTER && !linked_ids.contains(&p.node_id))
+            .map(|p| p.node_id)
+            .collect();
+        if !forgotten.is_empty() {
+            for id in forgotten {
+                if self.remove_peer(&id) {
+                    info!(peer = %id.short(), "aucun signe de vie depuis une heure, pair oublié");
+                }
+            }
+            self.refresh_routes();
+        }
         // Certificats expirés
         let nows = mesh_core::now_secs();
         let expired: Vec<NodeId> =
@@ -1374,11 +1401,24 @@ impl State {
     }
 
     pub fn status(&self) -> Status {
-        let now = Instant::now();
+        self.status_at(Instant::now())
+    }
+
+    /// Statut à l'instant `now` (testable : on avance l'horloge pour vieillir les pairs).
+    pub fn status_at(&self, now: Instant) -> Status {
+        // Nœuds cités comme liens frais par un autre pair : vivants même sans échange direct avec nous.
+        let linked: std::collections::HashSet<NodeId> = self
+            .peers
+            .values()
+            .filter(|p| p.links_at.is_some_and(|t| now.saturating_duration_since(t) < crate::peer::LINKS_TTL))
+            .flat_map(|p| p.links.iter().map(|l| l.0))
+            .collect();
         let mut peers: Vec<PeerStatus> = self
             .peers
             .values()
             .map(|p| {
+                let idle = now.saturating_duration_since(p.last_alive());
+                let offline = idle >= crate::peer::PEER_OFFLINE_AFTER && !linked.contains(&p.node_id);
                 let (hs, tx, rx, _loss, rtt) = p.shared.tunn().stats();
                 let state = if p.endpoint().is_none() {
                     "no-endpoint"
@@ -1399,6 +1439,8 @@ impl State {
                     rx_bytes: rx as u64,
                     rtt_ms: rtt,
                     routes: p.cert.routes.clone(),
+                    offline,
+                    last_seen_secs: Some(idle.as_secs()),
                 }
             })
             .collect();
@@ -2179,6 +2221,24 @@ mod tests {
             a.st.peers.get_mut(&b_id).unwrap().links_at = Some(old);
             assert!(a.st.status().topology.iter().all(|e| e.source != "annonce"));
         }
+    }
+
+    #[test]
+    fn pair_sans_signe_de_vie_est_hors_ligne() {
+        let (mut a, mut b, _auth, _mesh) = mk_full(None);
+        connect(&mut a, &mut b);
+        let b_id = b.st.node_id;
+        let now = Instant::now();
+        let s = a.st.status_at(now);
+        assert!(!s.peers[0].offline, "pair frais : joignable");
+        assert!(s.peers[0].last_seen_secs.is_some());
+        // 11 minutes plus tard, sans nouveau Hello ni paquet : hors ligne.
+        let later = now + crate::peer::PEER_OFFLINE_AFTER + Duration::from_secs(60);
+        let s = a.st.status_at(later);
+        let p = s.peers.iter().find(|p| p.node_id == b_id.to_string()).unwrap();
+        assert!(p.offline && p.last_seen_secs.unwrap() >= 600);
+        // Seuls les pairs joignables comptent dans « Pairs ».
+        assert_eq!(s.peers.iter().filter(|p| !p.offline).count(), 0, "le compte des joignables est vide");
     }
 
     #[test]

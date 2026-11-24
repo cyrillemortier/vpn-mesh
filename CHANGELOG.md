@@ -10,6 +10,9 @@ Versions [semver](https://semver.org/lang/fr/) : un tag `vX.Y.Z` publie la relea
 
 ## Non publié
 
+- **Remplacement d'identité** : un appareil qui se réenrôle dans le même mesh signe la demande avec son ancienne identité (`replaces`, Contrats v10) ; l'autorité révoque alors l'ancien nœud dans la même transaction (CRL) et réutilise son IP. Sans preuve valide, rien n'est révoqué.
+- **Pairs hors ligne** : plus de signe de vie depuis 10 min = grisé « hors ligne » (Android, page web, CLI) et non compté parmi les pairs ; oubliés après 1 h.
+
 ## 0.3.1 — 2026-11-24
 
 - **Fin du battement direct/relais** : un lien sain au repos reste direct ; la bascule vers le relais n'a lieu que si une initiation de handshake directe reste sans réponse pendant 8 s (plus de « aucun trafic direct » toutes les 9 s).

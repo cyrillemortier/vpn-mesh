@@ -77,6 +77,8 @@ class PeerSample(
     var downBps: Double = 0.0,
     /** Chemin annoncé par le moteur (`lan`, `internet`, `relay`, `inconnu`). */
     val wirePath: String = "",
+    /** Aucun signe de vie depuis plus de 10 minutes (Contrats v10) : grisé, non compté parmi les pairs joignables. */
+    val offline: Boolean = false,
 ) {
     val path: PathKind get() = PathKind.of(endpoint, state, handshakeSecs, wirePath)
 }
@@ -333,6 +335,7 @@ object TrafficMonitor {
         txBytes = o.optLong("tx_bytes"),
         rxBytes = o.optLong("rx_bytes"),
         wirePath = o.optString("path"),
+        offline = o.optBoolean("offline", false),
     )
 
     // ------------------------------------------------------------ réseau sous-jacent

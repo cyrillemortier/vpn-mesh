@@ -47,10 +47,10 @@ const by=new Map(ns.map(o=>[o.id,o]));const es=s.topology||[];
 const order=es.slice().sort((x,y)=>(x.a==sel||x.b==sel)-(y.a==sel||y.b==sel));
 for(const e of order){const A=by.get(e.a),B=by.get(e.b);if(!A||!B)continue;const hl=e.a==sel||e.b==sel;
 svg('line',{x1:A.x,y1:A.y,x2:B.x,y2:B.y,stroke:col(e),'stroke-width':hl?3:(e.source=='local'?1.6:1),'stroke-opacity':hl?1:.45},m)}
-for(const o of ns){const live=o.self||es.some(e=>(e.a==o.id||e.b==o.id)&&(e.a==s.node_id||e.b==s.node_id));
+for(const o of ns){const live=o.self||(!(o.p&&o.p.offline)&&es.some(e=>(e.a==o.id||e.b==o.id)&&(e.a==s.node_id||e.b==s.node_id)));
 const g=svg('g',{style:'cursor:pointer'},m);g.addEventListener('click',()=>{sel=o.id;draw(last)});
 svg('circle',{cx:o.x,cy:o.y,r:o.self?13:10,fill:o.self?'#2563eb':live?'#16a34a':'#98a2b3',stroke:o.id==sel?'#f59e0b':'none','stroke-width':3},g);
-const t=svg('text',{x:o.x,y:o.y+(o.y<cy?-18:26),'text-anchor':'middle'},g);t.textContent=o.name+(o.self?' (ce nœud)':'')}
+const t=svg('text',{x:o.x,y:o.y+(o.y<cy?-18:26),'text-anchor':'middle'},g);t.textContent=o.name+(o.self?' (ce nœud)':'')+(o.p&&o.p.offline?' (hors ligne)':'')}
 links(s,by)}
 function links(s,by){const d=$('rel'),o=by.get(sel);d.replaceChildren();if(!o)return;
 const h=document.createElement('strong');h.textContent=o.name+(o.ip?' ('+o.ip+')':'')+' — relié à :';d.appendChild(h);
@@ -60,11 +60,11 @@ const ul=document.createElement('ul');for(const e of es){const q=by.get(e.a==sel
 li.textContent=(q?q.name+(q.ip?' ('+q.ip+')':''):'?')+' · '+(e.path=='lan'?'LAN':e.path=='internet'?'Internet':e.path=='relay'?'Relais':'chemin inconnu')+(e.rtt_ms!=null?' · '+e.rtt_ms+' ms':'')+(e.source=='local'?'':' · annoncé par un pair');ul.appendChild(li)}d.appendChild(ul)}
 async function tick(){try{const s=await(await fetch('/api/status',{cache:'no-store'})).json(),now=Date.now()/1000;
 $('t').textContent='Nœud '+s.node_name+' — '+s.mesh_name;
-$('sub').textContent='IP mesh '+(s.mesh_ip||'—')+' · port UDP '+s.listen_port+' · '+s.peers.length+' pair(s)'+(s.cert_expires_at?' · certificat expire le '+new Date(s.cert_expires_at*1000).toLocaleDateString():'');
+$('sub').textContent='IP mesh '+(s.mesh_ip||'—')+' · port UDP '+s.listen_port+' · '+s.peers.filter(p=>!p.offline).length+' pair(s) joignable(s)'+(s.peers.some(p=>p.offline)?' · '+s.peers.filter(p=>p.offline).length+' hors ligne':'')+(s.cert_expires_at?' · certificat expire le '+new Date(s.cert_expires_at*1000).toLocaleDateString():'');
 const tb=$('peers');tb.replaceChildren();
 for(const p of s.peers){const o=prev[p.node_id];let dr=null,du=null;if(o&&now>o.t){dr=(p.rx_bytes-o.rx)/(now-o.t);du=(p.tx_bytes-o.tx)/(now-o.t);if(dr<0||du<0){dr=du=null}}
 prev[p.node_id]={t:now,rx:p.rx_bytes,tx:p.tx_bytes};
-const tr=document.createElement('tr');td(tr,p.name);td(tr,p.mesh_ip||'—','mono');td(tr,p.endpoint||'—','mono');td(tr,p.path=='lan'?'LAN':p.path=='internet'?'Internet':p.path=='relay'?'Relais':'—');
+const tr=document.createElement('tr');if(p.offline){tr.style.opacity='.5'}td(tr,p.offline?p.name+' (hors ligne)':p.name);td(tr,p.mesh_ip||'—','mono');td(tr,p.endpoint||'—','mono');td(tr,p.path=='lan'?'LAN':p.path=='internet'?'Internet':p.path=='relay'?'Relais':'—');
 td(tr,p.rtt_ms!=null?p.rtt_ms+' ms':'—');td(tr,p.last_handshake_secs!=null?'il y a '+p.last_handshake_secs+' s':'—',p.last_handshake_secs!=null&&p.last_handshake_secs<180?'ok':'warn');
 td(tr,fb(p.rx_bytes));td(tr,fb(p.tx_bytes));td(tr,fr(dr));td(tr,fr(du));tb.appendChild(tr)}
 draw(s)}catch(e){$('sub').textContent='statut indisponible'}}

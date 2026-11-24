@@ -95,6 +95,12 @@ pub trait Admission: Send + Sync + 'static {
     fn renew(&self, _cert: &mesh_core::MemberCert) -> Result<mesh_core::SignedCert, String> {
         Err("renouvellement non supporté".into())
     }
+
+    /// Liste de révocation courante de l'autorité (persistée) : après une admission qui a remplacé d'anciennes
+    /// identités (Contrats v10), le moteur l'applique et la diffuse. Défaut : rien.
+    fn current_revocations(&self) -> Option<mesh_core::SignedRevocationList> {
+        None
+    }
 }
 
 pub trait RouteSink: Send + Sync + 'static {

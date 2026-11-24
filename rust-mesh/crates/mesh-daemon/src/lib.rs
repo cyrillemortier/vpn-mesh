@@ -313,6 +313,12 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
             let port = self.env.web_port.unwrap_or(DEFAULT_WEB_PORT);
             // Autorité : l'API d'invitation par le mesh et les routes publiques d'enrôlement sont servies ici aussi.
             let api = if node.mesh.authority_key == node.identity.public() { self.shared_portal(Some(cert.mesh_ip)) } else { None };
+            if let Some(a) = &api {
+                let tx = cmd_tx.clone();
+                a.set_crl_sink(Arc::new(move |crl| {
+                    let _ = tx.send(mesh_dataplane::EngineCmd::Revocations(crl));
+                }));
+            }
             match mesh_web::start_status(cert.mesh_ip, port, node.mesh.address_space, status_rx.clone(), web_rx, api).await {
                 Ok(_) => info!("page de statut : http://{}:{port}/", cert.mesh_ip),
                 Err(e) => warn!(error = %e, "page de statut indisponible"),

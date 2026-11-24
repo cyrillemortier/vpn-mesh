@@ -403,7 +403,11 @@ class MainActivity : Activity() {
         val running = MeshVpnService.running
         val st = MeshBridge.parse(MeshBridge.nativeStatus())
         val peers = st.optJSONArray("peers")
-        val n = peers?.length() ?: 0
+        var n = 0
+        var off = 0
+        for (i in 0 until (peers?.length() ?: 0)) {
+            if (peers?.optJSONObject(i)?.optBoolean("offline", false) == true) off++ else n++
+        }
         stateView.text = if (running) "Connecté" else "Déconnecté"
         card.background = GradientDrawable().apply {
             cornerRadius = dp(16).toFloat()
@@ -414,6 +418,7 @@ class MainActivity : Activity() {
             sb.append("Réseau : ${st.optString("mesh_name")}\n")
             sb.append("Mon IP : ${st.optString("mesh_ip", "-")}\n")
             sb.append("Pairs : $n")
+            if (off > 0) sb.append(" (+ $off hors ligne)")
         } else {
             sb.append(if (running) "Démarrage…" else "VPN arrêté")
         }
@@ -444,18 +449,19 @@ class MainActivity : Activity() {
             })
             return
         }
-        for (p in snap.peers) peersBox.addView(peerView(p, snap.peerHistory[p.nodeId].orEmpty()))
+        for (p in snap.peers.sortedBy { it.offline }) peersBox.addView(peerView(p, snap.peerHistory[p.nodeId].orEmpty()))
     }
 
     private fun peerView(p: PeerSample, hist: List<RatePoint>): View {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(0, dp(8), 0, dp(8))
+            alpha = if (p.offline) 0.45f else 1f
         }
         val hs = p.handshakeSecs?.let { "handshake il y a ${Format.age(it)}" } ?: "pas de handshake"
         val rtt = p.rttMs?.let { "RTT $it ms" } ?: "RTT -"
         box.addView(TextView(this).apply {
-            text = "${p.name}  ${p.meshIp}"
+            text = "${p.name}  ${p.meshIp}" + if (p.offline) "  (hors ligne)" else ""
             textSize = 16f
             setTypeface(typeface, Typeface.BOLD)
         })

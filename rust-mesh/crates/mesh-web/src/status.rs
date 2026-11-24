@@ -39,6 +39,9 @@ pub struct PeerDto {
     pub rx_bytes: u64,
     pub rtt_ms: Option<u32>,
     pub routes: Vec<String>,
+    /// Aucun signe de vie depuis plus de 10 minutes : grisé, non compté (Contrats v10).
+    pub offline: bool,
+    pub last_seen_secs: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -87,6 +90,8 @@ pub fn to_dto(s: &Status) -> StatusDto {
                 rx_bytes: p.rx_bytes,
                 rtt_ms: p.rtt_ms,
                 routes: p.routes.iter().map(|r| r.to_string()).collect(),
+                offline: p.offline,
+                last_seen_secs: p.last_seen_secs,
             })
             .collect(),
     }

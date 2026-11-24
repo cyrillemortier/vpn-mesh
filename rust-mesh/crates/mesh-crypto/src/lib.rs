@@ -9,7 +9,7 @@
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use mesh_core::{
-    Invite, InviteBody, JoinRequest, RevocationList, SignedRevocationList, MAX_CRL_ENTRIES, JoinRequestBody, Key32, MeshParams, MemberCert, MeshId, Sig64, SignedCert, ByteBuf,
+    Invite, InviteBody, JoinRequest, ReplaceProof, ReplaceStatement, RevocationList, SignedRevocationList, MAX_CRL_ENTRIES, JoinRequestBody, Key32, MeshParams, MemberCert, MeshId, NodeId, Sig64, SignedCert, ByteBuf,
     from_cbor, random_bytes, sig_context, to_cbor,
 };
 
@@ -179,6 +179,29 @@ pub fn verify_join_request(req: &JoinRequest) -> Result<JoinRequestBody> {
     let body: JoinRequestBody = from_cbor(&req.body.0)?;
     verify(&body.identity_key, sig_context::JOIN_REQUEST, &req.body.0, &req.signature)?;
     Ok(body)
+}
+
+/// Texte à signer par l'ancienne identité pour un remplacement (Contrats v10).
+fn replace_statement(old: &NodeId, new: &JoinRequestBody) -> Result<Vec<u8>> {
+    Ok(to_cbor(&ReplaceStatement {
+        old_node_id: *old,
+        new_node_id: new.node_id,
+        new_identity_key: new.identity_key,
+        new_wg_key: new.wg_key,
+        created_at: new.created_at,
+    })?)
+}
+
+/// Preuve de remplacement : l'ancienne identité signe « l'ancien nœud `old` est remplacé par cette demande ».
+/// `new.replaces` n'entre pas dans le texte signé (la preuve ne peut pas se contenir elle-même).
+pub fn sign_replace_proof(old_identity: &DeviceIdentity, old: &NodeId, new: &JoinRequestBody) -> Result<ReplaceProof> {
+    let signature = old_identity.sign(sig_context::REPLACE, &replace_statement(old, new)?);
+    Ok(ReplaceProof { node_id: *old, signature })
+}
+
+/// Vérifie une preuve avec la clé d'identité de l'ancien certificat (registre de l'autorité).
+pub fn verify_replace_proof(old_identity_key: &Key32, proof: &ReplaceProof, new: &JoinRequestBody) -> Result<()> {
+    verify(old_identity_key, sig_context::REPLACE, &replace_statement(&proof.node_id, new)?, &proof.signature)
 }
 
 // ---------------------------------------------------------------------------

@@ -23,6 +23,11 @@ pub const REKEY_STAGGER: Duration = Duration::from_secs(15);
 pub const LINK_FRESH: Duration = Duration::from_secs(180);
 /// Les liens annoncés par un pair expirent après ce délai sans Hello.
 pub const LINKS_TTL: Duration = Duration::from_secs(300);
+/// Un pair sans aucun signe de vie (Hello, paquet WireGuard, handshake, lien annoncé par un autre) depuis ce délai
+/// est « hors ligne » : grisé dans les cartes, exclu du compte des pairs.
+pub const PEER_OFFLINE_AFTER: Duration = Duration::from_secs(600);
+/// Au-delà, le pair est oublié (il reviendra par son Hello ou les hints s'il existe encore).
+pub const PEER_FORGET_AFTER: Duration = Duration::from_secs(3600);
 pub const PUNCH_DURATION: Duration = Duration::from_secs(60);
 const MAX_CANDIDATES: usize = 8;
 const MAX_PUNCH: usize = 64;
@@ -155,6 +160,8 @@ pub struct Peer {
     /// Liens annoncés par ce pair dans son dernier Hello valide, et leur horodatage.
     pub links: Vec<LinkInfo>,
     pub links_at: Option<Instant>,
+    /// Création de l'entrée (départ du délai « hors ligne » pour un pair jamais vu).
+    pub born: Instant,
     /// Nœuds accrochés au relais WSS de ce pair (annoncés dans son Hello).
     pub relay_clients: Vec<NodeId>,
     /// Dernière tentative de passage en direct (limite de débit).
@@ -186,6 +193,7 @@ impl Peer {
             up: false,
             links: Vec::new(),
             links_at: None,
+            born: Instant::now(),
             relay_clients: Vec::new(),
             last_upgrade: None,
             direct_init_at: std::cell::Cell::new(None),
@@ -212,6 +220,14 @@ impl Peer {
 
     pub fn endpoint(&self) -> Option<SocketAddr> {
         self.shared.endpoint()
+    }
+
+    /// Dernier signe de vie direct : Hello, paquet WireGuard reçu, paquet authentifié, handshake, ou création.
+    pub fn last_alive(&self) -> Instant {
+        [self.shared.last_seen(), self.shared.last_wg_rx(), self.shared.last_handshake(), self.links_at]
+            .into_iter()
+            .flatten()
+            .fold(self.born, Instant::max)
     }
 
     pub fn endpoint_active(&self, now: Instant) -> bool {
