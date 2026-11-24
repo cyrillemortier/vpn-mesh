@@ -149,6 +149,15 @@ Mesure de départ (i7-1265U) : rust-mesh **0,62 Gbit/s**, WireGuard kernel **2,8
 
 ---
 
+## 2 bis. Feuille de route des versions (décidée le 2026-11-24)
+
+| Version | Contenu | État |
+| --- | --- | --- |
+| 0.1.0 | Première release : Linux x86_64/arm64, Windows, DMG macOS, APK ; image Harbor ; déploiement k3s (autorité + 2 membres) | ✅ publiée |
+| 0.2.0 | Serveur HTTP du démon : page de statut par nœud (IP mesh), portail d'enrôlement (QR code, liens d'invitation par mail, `mesh.priv.mortier.live` derrière Keycloak, `mesh.mortier.live` public restreint) ; topologie du mesh (liens annoncés dans le Hello) et **état des liens** sur la carte (Android et web, nœud local sélectionné par défaut) ; Android : liens App Links, bouton « Scanner un QR code » | 🟡 en cours |
+| 0.2.1 | **QR code généré depuis l'app Android** (code demandé à l'autorité par le mesh, droit « inviter » inscrit dans le certificat) ; **QR multi-entrées** (relais direct par le téléphone sur le LAN, puis URL privée, puis publique, même code) ; **une seule URL servie par les 3 pods k3s** (un membre relaie l'enrôlement à l'autorité par le mesh) | ⬜ planifiée |
+| plus tard | Enrôlement par **Bluetooth LE** (sans réseau commun) ; phase 3 **Raft** (plusieurs voters capables d'admettre : vraie réplication) | ⬜ |
+
 ## 3 bis. Évolutions futures (backlog produit)
 
 | ID | Fonction | Principe | Pré-requis |
