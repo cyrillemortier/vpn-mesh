@@ -1,6 +1,7 @@
-# CI/CD rust-mesh (Gitea Actions). Tout tourne sur le runner z640 (24 threads, 8 jobs simultanés,
-# Docker-in-Docker : démon distant du job, d'où les `docker build` + `docker cp` sans montage `-v`).
-# Le Z640 est allumé à la demande : le job reveil-z640 (runner gmktec) l'allume par Wake-on-LAN.
+# CI/CD rust-mesh (Gitea Actions), runner « ubuntu-latest » (gmktec). Les builds Docker passent par
+# `docker build` + `docker cp`, sans montage `-v` : ils marchent aussi sur un runner Docker-in-Docker.
+# Runner z640 (plus rapide, allumé à la demande) : remplacer le label et réactiver le job de réveil
+# (scripts/ci-reveil-z640.sh, procédure dans le wiki z640).
 # Les 5 jobs de vérification sont indépendants et tournent en parallèle ; `publier` attend qu'ils soient verts.
 #  - CI (push main + pull_request) : clippy + tests, build Windows (mingw), APK Android, image Docker.
 #  - CD (push main uniquement, tout vert) : image poussée sur Harbor
@@ -23,16 +24,8 @@ env:
   IMAGE: rust-mesh
 
 jobs:
-  reveil-z640:
-    # Sur gmktec (VLAN 60) : allume le Z640 par Wake-on-LAN ; ses jobs démarrent quand son runner
-    # revient (~2 min). Sans effet s'il tourne déjà. Procédure : wiki z640 (homelab-architecture).
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: rust-mesh/scripts/ci-reveil-z640.sh || (rust-mesh/scripts/ci-docker-cli.sh && rust-mesh/scripts/ci-reveil-z640.sh)
-
   clippy:
-    runs-on: z640
+    runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: rust-mesh
@@ -52,7 +45,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
   test:
-    runs-on: z640
+    runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: rust-mesh
@@ -72,7 +65,7 @@ jobs:
       - run: cargo test --workspace
 
   windows-build:
-    runs-on: z640
+    runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: rust-mesh
@@ -100,7 +93,7 @@ jobs:
             rust-mesh/target/x86_64-pc-windows-gnu/release/mesh-tray.exe
 
   android:
-    runs-on: z640
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: rust-mesh/scripts/ci-docker-cli.sh
@@ -109,7 +102,7 @@ jobs:
         with: { name: android-apk, path: out/ }
 
   image:
-    runs-on: z640
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: rust-mesh/scripts/ci-docker-cli.sh
@@ -122,7 +115,7 @@ jobs:
     # CD : uniquement sur push vers main, une fois toutes les vérifications vertes.
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [clippy, test, windows-build, android, image]
-    runs-on: z640
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: rust-mesh/scripts/ci-docker-cli.sh
