@@ -185,7 +185,7 @@ fn op_invite_call(authority_ip: &str, method: &str, path: &str, body: Option<Str
     };
     let mut resp = match res {
         Ok(r) => r,
-        Err(e) => return err(format!("autorité injoignable : {e}")),
+        Err(e) => return err(format!("autorité injoignable : {e} (l'autorité est peut-être antérieure à la version 0.2.1)")),
     };
     let status = resp.status().as_u16();
     let text = resp.body_mut().read_to_string().unwrap_or_default();
