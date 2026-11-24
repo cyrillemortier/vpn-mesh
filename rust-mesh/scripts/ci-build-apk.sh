@@ -5,6 +5,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="${1:-$ROOT/../out}"
 TAG="ci-${GITHUB_RUN_ID:-local}"
 mkdir -p "$OUT"
+OUT="$(cd "$OUT" && pwd)"   # absolu : le cd qui suit ne doit pas changer la cible
 cd "$ROOT"
 docker build -t rust-mesh-android-build -f docker/android-build.Dockerfile docker
 docker build --build-arg BUILDER=rust-mesh-android-build -f docker/android-apk.Dockerfile -t "rust-mesh-apk:$TAG" .
