@@ -18,6 +18,7 @@
 | [v10](#contrats-v10-remplacement-didentité-à-lenrôlement-pairs-hors-ligne-032) | remplacement d'identité à l'enrôlement, pairs hors ligne | 0.3.2 |
 | [v11](#contrats-v11-autorité-répliquée-par-raft-chiffrée-au-repos-040) | autorité répliquée par Raft, chiffrée au repos | 0.4.0 |
 | [v12](#contrats-v12-nœud-de-sortie-internet-exit-node-040) | nœud de sortie Internet (« exit node », 0.4.0) | 0.4.0 |
+| [v13](#contrats-v13-quorum-en-mémoire-contexte-du-mesh-promotion-des-votants-frost-050) | quorum en mémoire, contexte du mesh partagé, promotion des votants, FROST et parts de secours | 0.5.0 |
 
 
 Ce document fige les API publiques entre crates pour permettre un développement
@@ -962,3 +963,56 @@ serde ; un nœud 0.3.2 ignore l'annonce (champ inconnu) et n'en propose pas.
   persistance (`selection_de_sortie_persistee_et_roles`), compatibilité Hello 0.3.2 (`hello_exit_compatible_0_3_2`), règles nft et commandes `ip` / `resolvectl` (`mesh-platform`).
 ---
 
+---
+
+# Contrats v13 : quorum en mémoire, contexte du mesh, promotion des votants, FROST (0.5.0)
+
+> Ajouts seulement : un nœud 0.4.x ignore tout ce qui suit (champs `serde(default)`, aucun message nouveau envoyé à un pair qui ne l'annonce pas). État : le quorum en mémoire, le contexte, la promotion et le retrait des votants révoqués sont **branchés** ; FROST est livré sous forme de **bibliothèque testée** (`mesh_crypto::threshold`), pas encore branchée à la signature de l'autorité (voir « Limites »).
+
+## 1. Quorum Raft en mémoire (`MESH_RAFT_STORAGE`)
+
+| Valeur | Effet |
+| --- | --- |
+| `memory` (défaut avec `MESH_RAFT=on`) | journal, vote et instantanés uniquement en RAM (`mesh_raft::Storage::Memory`, `Store::memory`) ; durabilité = quorum (2 répliques sur 3). Une réplique relancée repart **vide** (même `node_id` ou non) et rattrape le leader par instantané. `MESH_STATE_KEY_FILE` n'est plus exigé. |
+| `disk` | comportement 0.4.x : `raft/raft.state`, scellé par `MESH_STATE_KEY_FILE` (obligatoire dès 2 répliques). |
+
+Les fichiers de la machine à états (`authority/ipam.toml`, `revocations.toml`, `authority/invites.toml`, `context.toml`…) restent des fichiers du dossier d'état : en mode mémoire, ce dossier doit lui-même être en RAM (`emptyDir` avec `medium: Memory` en k3s, voir docker/README.md). Un mesh à une réplique est inchangé (mode `memory` ou `disk`, sans clé).
+`MESH_INIT_NODE=<nom>` : seul le nœud de ce nom fonde le mesh (pods identiques d'un StatefulSet) ; **si `MESH_INVITE` est aussi fourni, le nœud rejoint au lieu de fonder** (jamais de nouveau mesh après une perte d'état).
+
+## 2. Contexte du mesh signé (`MeshContext`, `SignedContext`)
+
+Corps CBOR signé par l'autorité (contexte de signature `rust-mesh/mesh-context/v1`), `MAX_CONTEXT_BYTES` = 128 Kio :
+`mesh` (`MeshParams` : clé d'autorité, CIDR, nom, uuid), `version` (strictement croissante), `issued_at`, `members` (`node_id`, `name`, `mesh_ip`, `identity_key`, `roles`, `serial`), `crl_version` + `crl` (liste de révocation signée embarquée), `voters` (identifiants Raft, 16 hex), `entry_points` (`public_url`, `relay_url`).
+
+- **Production** : chaque réplique reconstruit le contexte de façon déterministe dans `apply_cmd` après `Admit`, `Revoke`, `Renew`, `SetRole`, `SetContext` ; la version n'augmente que si le contenu change (`same_content`). `AuthCmd::SetContext { voters, entry_points, now }` est écrite par le leader (boucle de 2 s) quand les votants ou les points d'entrée changent. Fichiers : `context.toml` (tous les appareils, public), `authority/ctxinfo.toml` (état de l'autorité) ; tous deux dans l'instantané Raft.
+- **Gossip** : `Hello.ctx_version: Option<u64>` (absent chez 0.4.x). Un pair qui reçoit un Hello dont la version est plus ancienne que la sienne lui envoie `Message::ContextChunk { version, index, total, data }` (fragments de 900 octets, au plus une fois par 20 s et par pair, jamais à un révoqué ni à un pair sans `ctx_version`). `ContextAssembler` : une version en cours, `total` et taille bornés.
+- **Adoption** (`State::adopt_context`) : signature d'autorité, `mesh_id`, clé d'autorité identique, liste embarquée cohérente (`verify_context`), version **strictement** supérieure ; puis persistance (`Persist::save_context`) et application de la liste de révocation embarquée (`apply_crl`) **sans joindre le quorum**. Un contexte forgé, d'un autre mesh ou plus ancien est ignoré.
+- `Persist::{load_context, save_context}` ; `mesh_node::{load_context, save_context, context_version, verify_member_in_context}`.
+- **Affichage** : `Status.ctx_version` (`mesh status` : « Contexte du mesh : vN »), statut web (`ctx_version`), Android (« Ce nœud · … · contexte vN »).
+- `mesh_core::from_cbor` utilise un tampon de travail par fil de `MAX_CONTEXT_BYTES + 4 Kio` (ciborium refusait les chaînes d'octets de plus de 4 Kio : listes de révocation volumineuses comprises).
+
+## 3. Promotion d'un votant par le quorum
+
+`mesh grant <nœud> authority` (`AuthCmd::SetRole`, répliqué) remplace l'invitation `authority`. Le nœud rejoint comme **membre ordinaire**, puis : (1) l'IPAM porte le rôle ; (2) le nœud renouvelle son certificat (demande toutes les 20 s tant qu'il attend, `MESH_RAFT` actif sans rôle) ; (3) dès que son certificat porte `authority`, le moteur redémarre et démarre sa réplique Raft ; (4) le leader, qui le voit en ligne avec le rôle, l'ajoute apprenant puis votant (`membership_loop`) et lui envoie l'état par instantané.
+**Retrait** : un votant dont l'identité est révoquée (remplacement d'identité, appareil perdu) est retiré du quorum par le leader. `mesh revoke` accepte désormais une réplique votante ; seule la clé d'autorité elle-même reste irrévocable. Retirer le rôle (`--remove`) ne retire pas encore le votant (révoquer le nœud).
+
+## 4. FROST 2 sur 3 (`mesh_crypto::threshold`, crate `frost-ed25519` 3.0)
+
+- **Compatibilité** : `frost-ed25519` 3.0.0 dépend de `curve25519-dalek` 4.1 ; l'espace de travail utilise `ed25519-dalek` 3 (`curve25519-dalek` 5). Les deux versions coexistent (aucun type partagé : l'échange se fait en octets). Pas de dépendance à `CoreFoundation` : compilation macOS inchangée (`openraft` toujours absent de `mesh-agent` sur macOS).
+- Les signatures FROST(Ed25519, SHA-512) **sont des signatures Ed25519 ordinaires** : `verify`, `verify_cert`, `verify_revocations`, `verify_context` ne changent pas. Le message signé est `contexte || message`, comme `DeviceIdentity::sign`.
+- API : DKG à trois tours (`dkg_part1/2/3`, aucun dépositaire de confiance), signature à deux tours (`sign_round1`, `signing_package`, `sign_round2`, `aggregate`) coordonnée par le leader, `sign_with` (parts réunies dans un même processus).
+- **Parts de secours** (identifiants ≥ 4) : `backup_deltas` → `backup_sigma` → `backup_share` (partage réparable de FROST) : deux détenteurs de parts émettent à un appareil désigné une part du même polynôme sans reconstituer la clé ; `with_backup` ajoute sa part publique au paquet public. Stockage prévu : dossier d'état de l'appareil, `0600`, jamais retransmise.
+- **Récupération après perte totale du quorum** : deux parts de secours (ex. PC et téléphone du propriétaire) signent ensemble (`sign_with`) un `MeshContext` de version supérieure listant les nouveaux votants ; tout appareil l'accepte (`verify_context`) car la clé de groupe est la clé d'autorité. Procédure cible : `mesh recover --with-shares` sur un appareil détenteur, qui contacte l'autre détenteur par le mesh ; les nouveaux votants sont promus par `mesh grant … authority` et repartent d'un état reconstruit depuis les membres du contexte.
+- Un mesh à un votant (téléphone, CLI) garde une clé simple.
+
+## Limites (0.5.0, à lire avant de s'y fier)
+
+- **FROST n'est pas branché à l'autorité** : les répliques reçoivent encore la clé d'autorité complète dans l'instantané Raft (`authority/authority.key`, en RAM avec un dossier d'état en mémoire). Raison : `apply_cmd` signe les certificats et listes à l'application, de façon déterministe sur chaque réplique ; une signature à seuil est interactive et non déterministe, ce qui impose de signer **avant** de proposer la commande (le leader calcule l'IPAM, obtient la signature, puis propose la commande portant l'objet signé). Reste à faire : cette inversion, le DKG par le mesh (messages entre votants), `mesh frost backup-share <nœud>` et `mesh recover --with-shares` (CLI, IPC, stockage des parts), le rafraîchissement des parts quand un votant est remplacé (`refresh_dkg_*` de `frost-core`).
+- Sans dossier d'état en RAM, `MESH_RAFT_STORAGE=memory` n'empêche pas la clé d'autorité et l'IPAM d'être écrits sur disque (fichiers de la machine à états) : la garantie « rien sur disque » est celle du déploiement (tmpfs).
+- Un pod fondateur qui perd son état et n'a pas d'invitation fonderait un **nouveau** mesh ; d'où `MESH_INIT_NODE` + `MESH_INVITE`.
+- Perte totale du quorum aujourd'hui : l'état est perdu (pas de sauvegarde sur disque en mode mémoire) ; seule la récupération par parts de secours (bibliothèque livrée, procédure à brancher) permettra de réamorcer sans réenrôler.
+- Tests : `contexte_signe_suit_les_admissions_et_les_revocations`, `quorum_en_memoire_perte_du_leader_et_replique_relancee_vide` (3 répliques, contexte identique partout), `promotion_d_un_membre_en_votant_par_le_quorum`, `un_votant_revoque_est_retire_du_quorum` (mesh-raft) ; `contexte_propage_de_pair_a_pair_rejette_le_forge_et_applique_les_revocations` (mesh-dataplane) ; `contexte_fragmente_puis_reassemble_et_hello_ancien_sans_champ` (mesh-proto) ; `dkg_puis_signature_2_sur_3_verifiee_par_le_code_existant`, `une_seule_part_ne_signe_pas`, `parts_de_secours_signent_sans_les_votants_apres_perte_du_quorum`, `contexte_signature_mesh_et_liste_embarquee` (mesh-crypto) ; `autorite_unique_importee_sans_cle_comme_avant` (une réplique inchangée).
+
+## Correctif : auto-attribution d'un rôle
+
+`mesh grant <soi> exit|authority` sur l'autorité ré-émet `cert.toml` ; le démon envoie `EngineCmd::ReloadCert(cert)` au moteur, qui vérifie (signature, mêmes clés et IP, série supérieure) et adopte le certificat **sans redémarrage** : l'annonce de sortie devient active tout de suite. Le NAT de l'offre de sortie est posé dès que l'offre locale est activée (le rôle peut arriver à chaud).

@@ -10,6 +10,16 @@ Versions [semver](https://semver.org/lang/fr/) : un tag `vX.Y.Z` publie la relea
 
 ## Non publié
 
+## 0.5.0 — 2026-11-25
+
+- **Quorum Raft en mémoire** (`MESH_RAFT_STORAGE=memory`, défaut avec `MESH_RAFT=on`) : journal, vote et instantanés uniquement en RAM, durabilité = quorum (2 sur 3) ; une réplique relancée repart vide et rattrape le leader par instantané. Le magasin chiffré (`MESH_RAFT_STORAGE=disk`, `MESH_STATE_KEY_FILE`) reste disponible mais n'est plus exigé. Un mesh à une réplique est inchangé. Contrats v13.
+- **Contexte du mesh signé, porté par chaque appareil** : paramètres, membres (identité, IP, rôles, série), version de la liste de révocation (liste embarquée), votants, points d'entrée. Versionné, signé par l'autorité, propagé de pair à pair par fragments après le Hello (seulement si le pair est plus ancien), persisté dans `context.toml`. Un appareil vérifie un membre et applique une révocation sans joindre le quorum ; les contextes forgés ou plus anciens sont ignorés. Version affichée dans `mesh status`, le statut web et Android.
+- **Promotion des votants par le quorum** : `mesh grant <nœud> authority` remplace l'invitation `authority` ; le membre renouvelle son certificat, rejoint le quorum et reçoit l'état. Un votant révoqué est retiré du quorum ; `mesh revoke` accepte une réplique votante.
+- **FROST 2 sur 3** (`frost-ed25519`) : bibliothèque de DKG, de signature à seuil (signatures Ed25519 ordinaires, vérifiées par le code existant) et de parts de secours (partage réparable) pour la récupération après perte du quorum. **Pas encore branchée à la signature de l'autorité** : les répliques reçoivent toujours la clé d'autorité par l'instantané Raft (voir Contrats v13, « Limites »).
+- `MESH_INIT_NODE` : seul le pod nommé fonde le mesh ; avec `MESH_INVITE`, le nœud rejoint (pas de nouveau mesh après une perte d'état).
+- **Correctif** : `mesh grant <soi> exit` sur l'autorité est pris en compte tout de suite (le moteur recharge son certificat, l'offre de sortie devient active sans redémarrage).
+- Tests : `cargo clippy --workspace --all-targets -- -D warnings` propre ; `cargo test --workspace` OK (voir PROGRESS.md pour les nombres) ; compilation macOS sans `openraft` ni `CoreFoundation`.
+
 ## 0.4.1 — 2026-11-25
 
 - **Correctif release macOS** : Raft n'est plus lié sur macOS (openraft → chrono → `CoreFoundation`, introuvable en compilation croisée) ; un nœud macOS n'est jamais votant. La release 0.4.0 n'avait pas été publiée à cause de cet échec (image Docker `0.4.0` publiée, binaires non).
