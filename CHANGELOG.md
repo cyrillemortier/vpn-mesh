@@ -10,6 +10,12 @@ Versions [semver](https://semver.org/lang/fr/) : un tag `vX.Y.Z` publie la relea
 
 ## Non publié
 
+## 0.5.2 — 2026-11-25
+
+- **Correctif : le relais d'enrôlement est identique sur chaque réplique d'autorité.** Le fondateur répondait 403 à `/api/info` (il relayait vers sa propre IP mesh, source non reconnue) et les pods admis par jeton n'avaient pas `/relay` (hub WSS créé seulement si un mesh existait au démarrage). Une réplique d'autorité sert maintenant elle-même `/j/`, `/api/enroll`, `/api/info`, `/.well-known/assetlinks.json` et `/relay` ; hub et portail sont résolus à chaque requête ; un membre simple continue de relayer à l'autorité.
+- **Correctif : `mesh invite` dans le pod fondateur** (403 « accès réservé aux membres du mesh ») : un appel local à l'API d'invitation est identifié comme ce nœud.
+- `mesh show <nœud>` : enregistrement d'un nœud (nom ou préfixe du `node_id`) depuis le registre d'une réplique d'autorité.
+
 ## 0.5.1 — 2026-11-25
 
 - **Admission Kubernetes des pods du StatefulSet, sans secret stocké** (`MESH_K8S_ADMISSION=on`, Contrats v14) : un pod sans état présente son jeton de compte de service projeté (audience `rust-mesh`, 10 min) à une autre réplique ; elle le fait valider par l'API TokenReview, vérifie le compte de service, l'audience et que le pod figure dans `MESH_RAFT_PEERS`, puis l'admet avec le rôle `authority` (promotion en votant par le quorum). Plus de `MESH_INVITE`, de Secret ni d'étape manuelle (`kubectl exec`, `mesh join`, `mesh grant`) : trois votants dès le démarrage.
