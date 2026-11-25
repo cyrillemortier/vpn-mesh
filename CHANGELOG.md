@@ -10,6 +10,10 @@ Versions [semver](https://semver.org/lang/fr/) : un tag `vX.Y.Z` publie la relea
 
 ## Non publié
 
+## 0.6.2 — 2026-11-25
+
+- **Correctif : un pod d'autorité relancé perdait ses rôles accordés** (`exit`, `invite`) : à chaque mise à jour du StatefulSet, le pod repart sans état avec une nouvelle identité ; l'admission par jeton lui donnait `member, authority` seulement, et `rust-mesh-0` cessait d'offrir la sortie Internet. La nouvelle identité reprend maintenant les rôles `exit` et `invite` de la dernière identité du même nom de pod. Test : pod relancé qui garde `exit`, l'autre pod non touché.
+
 ## 0.6.1 — 2026-11-25
 
 - **Correctif : un renouvellement de certificat produisait 4 certificats.** La demande partait vers toutes les adresses connues de toutes les répliques d'autorité, et chaque réplique qui répondait émettait un certificat (4 entrées Raft par démarrage d'un VPN Android). Une seule adresse est visée par essai, à tour de rôle ; le recul exponentiel (5 s, doublé) assure les essais suivants. Test : une seule demande par essai.

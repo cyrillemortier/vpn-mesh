@@ -488,9 +488,9 @@ pub(crate) fn admit_core(authority_dir: &Path, body: &JoinRequestBody, o: &Admit
     let key = body.node_id.to_string();
     // Contrats v10 : remplacement prouvé d'anciennes identités (révocation dans la même transaction).
     let (new_crl, freed_ip) = apply_replacements(authority_dir, &mesh, &identity, &body, &mut ipam, now)?;
-    let (new_crl, freed_ip) = match &o.replace_name {
+    let (new_crl, freed_ip, inherited_roles) = match &o.replace_name {
         Some(name) => k8s::replace_by_name(authority_dir, &mesh, &identity, &body, &mut ipam, name, now, new_crl, freed_ip)?,
-        None => (new_crl, freed_ip),
+        None => (new_crl, freed_ip, Vec::new()),
     };
     let used: Vec<Ipv4Addr> = ipam
         .assigned
@@ -525,7 +525,12 @@ pub(crate) fn admit_core(authority_dir: &Path, body: &JoinRequestBody, o: &Admit
     let serial = ipam.next_serial;
     ipam.next_serial += 1;
     ipam.assigned.insert(key, ip);
-    let roles = if o.roles.is_empty() { vec!["member".to_string()] } else { o.roles.clone() };
+    let mut roles = if o.roles.is_empty() { vec!["member".to_string()] } else { o.roles.clone() };
+    for r in inherited_roles {
+        if !roles.contains(&r) {
+            roles.push(r);
+        }
+    }
     let ttl = o.ttl_secs.filter(|t| *t > 0);
     let cert = MemberCert {
         version: 1,

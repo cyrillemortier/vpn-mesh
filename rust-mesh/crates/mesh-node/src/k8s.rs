@@ -133,6 +133,9 @@ pub fn admit_pod(
 /// la clé d'autorité reste valable, seule l'ancienne identité de pod est révoquée, donc retirée du quorum par le leader).
 /// L'IP reprise est celle de la dernière identité de ce nom, si elle est libre.
 #[allow(clippy::too_many_arguments)]
+/// Rôles qu'une nouvelle identité de pod reprend de la précédente (`authority` vient de l'admission elle-même).
+const INHERITED_ROLES: [&str; 2] = [mesh_core::ROLE_EXIT, mesh_core::ROLE_INVITE];
+
 pub(crate) fn replace_by_name(
     dir: &Path,
     mesh: &MeshParams,
@@ -143,13 +146,21 @@ pub(crate) fn replace_by_name(
     now: u64,
     crl: Option<SignedRevocationList>,
     freed: Option<Ipv4Addr>,
-) -> Result<(Option<SignedRevocationList>, Option<Ipv4Addr>)> {
+) -> Result<(Option<SignedRevocationList>, Option<Ipv4Addr>, Vec<String>)> {
     let me = body.node_id.to_string();
     let olds: Vec<(String, Ipv4Addr, u64)> =
         ipam.nodes.iter().filter(|(k, r)| r.name == name && **k != me).map(|(k, r)| (k.clone(), r.mesh_ip, r.serial)).collect();
     if olds.is_empty() {
-        return Ok((crl, freed));
+        return Ok((crl, freed, Vec::new()));
     }
+    // Rôles accordés à la main (`exit`, `invite`) : hérités de la dernière identité de ce nom, sinon une mise à jour
+    // du StatefulSet (nouvelle identité à chaque pod, état en mémoire) les perdait (nœud de sortie disparu en 0.5.x).
+    let inherited: Vec<String> = olds
+        .iter()
+        .max_by_key(|(_, _, serial)| *serial)
+        .and_then(|(k, _, _)| ipam.nodes.get(k))
+        .map(|r| r.roles.iter().filter(|x| INHERITED_ROLES.contains(&x.as_str())).cloned().collect())
+        .unwrap_or_default();
     let (cur, _) = load_revocations(dir, mesh);
     let mut entries = cur.entries.clone();
     let mut changed = false;
@@ -168,13 +179,13 @@ pub(crate) fn replace_by_name(
     let preferred = olds.iter().max_by_key(|(_, _, serial)| *serial).map(|(_, ip, _)| *ip);
     let freed = freed.or(preferred);
     if !changed {
-        return Ok((crl, freed));
+        return Ok((crl, freed, inherited));
     }
     let list = RevocationList { mesh_id: mesh.mesh_id, version: cur.version + 1, entries, issued_at: now };
     let signed = mesh_crypto::sign_revocations(identity, &list)?;
     write_toml(&dir.join(REVOCATIONS_FILE), &signed)?;
-    tracing::info!(pod = name, new = %body.node_id.short(), "identités précédentes du pod révoquées");
-    Ok((Some(signed), freed))
+    tracing::info!(pod = name, new = %body.node_id.short(), ?inherited, "identités précédentes du pod révoquées");
+    Ok((Some(signed), freed, inherited))
 }
 
 #[cfg(test)]
@@ -316,6 +327,25 @@ mod tests {
             assert!(!liste.is_revoked(&c2.node_id), "l'autre pod n'est pas touché");
             assert!(!liste.is_revoked(&cn.node_id));
         }
+    }
+
+    /// Rôle accordé à la main (`exit`) : repris par la nouvelle identité du pod relancé (mise à jour du StatefulSet).
+    #[test]
+    fn pod_relance_garde_ses_roles_accordes() {
+        let a = authority();
+        let f = Fake(Mutex::new(0));
+        let (_d1, r1) = pod_request("rust-mesh-1");
+        let (c1, _, _) = admit_pod(&a, &policy(), &f, "pod:rust-mesh-1", &r1).unwrap();
+        crate::set_role(&a, &c1.node_id.to_string(), mesh_core::ROLE_EXIT, true).unwrap();
+        let (_d2, r2) = pod_request("rust-mesh-1");
+        let (c2, _, _) = admit_pod(&a, &policy(), &f, "pod:rust-mesh-1", &r2).unwrap();
+        assert_ne!(c2.node_id, c1.node_id);
+        assert!(c2.roles.iter().any(|r| r == mesh_core::ROLE_EXIT), "exit repris : {:?}", c2.roles);
+        assert!(c2.roles.iter().any(|r| r == "authority"));
+        // l'autre pod ne reçoit rien
+        let (_d3, r3) = pod_request("rust-mesh-2");
+        let (c3, _, _) = admit_pod(&a, &policy(), &f, "pod:rust-mesh-2", &r3).unwrap();
+        assert!(!c3.roles.iter().any(|r| r == mesh_core::ROLE_EXIT));
     }
 
     #[test]
