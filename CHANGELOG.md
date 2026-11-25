@@ -10,6 +10,8 @@ Versions [semver](https://semver.org/lang/fr/) : un tag `vX.Y.Z` publie la relea
 
 ## Non publié
 
+- **Correctif : « Inviter un appareil » échouait sur Android (« autorité injoignable »)** quand le premier pod d'autorité trouvé avait un lien mort (ordre quelconque de la table des pairs, fréquent juste après une mise à jour des pods) : le statut désigne maintenant une réplique d'autorité connectée, puis la plus petite IP.
+
 - **Appairage Bluetooth LE sur Android** (L7, contrats v19) : sur l'écran « Inviter un appareil », « Partager par Bluetooth » annonce le lien d'invitation ; sur le nouvel appareil, « Rejoindre par Bluetooth » le trouve et ouvre la fenêtre « Rejoindre le mesh » préremplie. Un code de vérification à 4 chiffres s'affiche des deux côtés. Annonce sans nom d'appareil, arrêtée à la première lecture ou au bout de 2 min.
 
 ## 0.6.3 — 2026-11-25

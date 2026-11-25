@@ -1630,7 +1630,13 @@ impl State {
             authority_ip: if self.identity.public() == self.mesh.authority_key {
                 Some(self.own.mesh_ip)
             } else {
-                self.peers.values().find(|p| self.is_authority_cert(&p.cert)).map(|p| p.cert.mesh_ip)
+                // Réplique d'autorité joignable d'abord (l'ordre de la table est quelconque : un pair au lien mort
+                // faisait échouer les invitations Android), puis la plus petite IP, pour un choix stable.
+                self.peers
+                    .values()
+                    .filter(|p| self.is_authority_cert(&p.cert))
+                    .min_by_key(|p| (!p.is_connected(now), p.cert.mesh_ip))
+                    .map(|p| p.cert.mesh_ip)
             },
             can_invite: self.own.can_invite(),
             internal_network: self.inside,
