@@ -151,6 +151,9 @@ enum Cmd {
     },
     /// Exécute le démon au premier plan (systemd, container)
     Daemon,
+    /// Sonde de disponibilité (readinessProbe) : code 0 seulement si le démon est actif et, pour une réplique d'autorité Raft,
+    /// leader ou votante ayant rattrapé le journal du leader ; sinon code 1 et la raison sur stderr
+    Ready,
     /// Affiche l'état du démon
     Status {
         #[arg(long)]
@@ -389,6 +392,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Show { node: None } => show(&dir),
         Cmd::Show { node: Some(t) } => show_node(&dir, &t),
         Cmd::Status { json } => status(&ep, json),
+        Cmd::Ready => ready(&ep),
         Cmd::Daemon => daemon(dir, ep),
     }
 }
@@ -649,6 +653,18 @@ fn human_age(secs: u64) -> String {
         format!("il y a {}m{}s", secs / 60, secs % 60)
     } else {
         format!("il y a {}h{}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+/// `mesh ready` : code 0 si prêt, 1 sinon (raison sur stderr).
+fn ready(endpoint: &str) -> Result<()> {
+    let ds = ipc(endpoint, Request::Status)?.status.context("réponse sans statut")?;
+    match ds.readiness() {
+        Ok(()) => Ok(()),
+        Err(why) => {
+            eprintln!("pas prêt : {why}");
+            std::process::exit(1);
+        }
     }
 }
 

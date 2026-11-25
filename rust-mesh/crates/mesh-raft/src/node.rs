@@ -90,6 +90,31 @@ impl RaftSettings {
     }
 }
 
+/// Position de la réplique dans le quorum (Contrats v15), d'après les métriques Raft : de quoi décider si elle est « prête ».
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Position {
+    pub voter: bool,
+    pub leader: bool,
+    pub leader_known: bool,
+    pub last_applied: Option<u64>,
+    /// Dernier index du journal reçu du leader : une réplique rattrapée a tout appliqué.
+    pub last_log: Option<u64>,
+    pub voters: usize,
+}
+
+/// Métriques Raft -> [`Position`] (pure : testable avec des métriques simulées).
+pub fn position_from(m: &openraft::RaftMetrics<u64, BasicNode>) -> Position {
+    let voters: Vec<u64> = m.membership_config.membership().voter_ids().collect();
+    Position {
+        voter: voters.contains(&m.id),
+        leader: m.state == ServerState::Leader,
+        leader_known: m.current_leader.is_some(),
+        last_applied: m.last_applied.map(|l| l.index),
+        last_log: m.last_log_index,
+        voters: voters.len(),
+    }
+}
+
 pub struct RaftAuthority {
     raft: Raft<TC>,
     auth: Arc<Auth>,
@@ -173,6 +198,11 @@ impl RaftAuthority {
     /// Votants du membership courant.
     pub fn voters(&self) -> Vec<u64> {
         self.raft.metrics().borrow().membership_config.membership().voter_ids().collect()
+    }
+
+    /// Position courante dans le quorum (`mesh ready`).
+    pub fn position(&self) -> Position {
+        position_from(&self.raft.metrics().borrow())
     }
 
     pub fn last_applied_index(&self) -> Option<u64> {
@@ -379,5 +409,48 @@ impl AuthorityBackend for Backend {
         } else {
             h.block_on(me.write(cmd))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openraft::{LeaderId, LogId, RaftMetrics, StoredMembership};
+
+    fn lid(i: u64) -> LogId<u64> {
+        LogId { leader_id: LeaderId { term: 1, node_id: 1 }, index: i }
+    }
+
+    fn metrics(id: u64, voters: &[u64]) -> RaftMetrics<u64, BasicNode> {
+        let mut m = RaftMetrics::new_initial(id);
+        let nodes = voters.iter().map(|v| (*v, BasicNode { addr: format!("10.0.0.{v}:7400") })).collect::<BTreeMap<_, _>>();
+        let mem = openraft::Membership::new(vec![voters.iter().copied().collect()], nodes);
+        m.membership_config = Arc::new(StoredMembership::new(Some(lid(1)), mem));
+        m
+    }
+
+    #[test]
+    fn metriques_simulees_vers_position() {
+        // Réplique relancée vide : ni votante, ni leader connu, rien d'appliqué.
+        let p = position_from(&RaftMetrics::new_initial(7));
+        assert_eq!(p, Position::default());
+        // Admise comme votante, mais pas encore d'état ni de leader.
+        let m = metrics(7, &[1, 2, 7]);
+        let p = position_from(&m);
+        assert!(p.voter && !p.leader && !p.leader_known && p.last_applied.is_none() && p.voters == 3);
+        // En rattrapage : leader connu, journal reçu en avance sur l'appliqué.
+        let mut m = metrics(7, &[1, 2, 7]);
+        m.current_leader = Some(1);
+        m.last_log_index = Some(40);
+        m.last_applied = Some(lid(12));
+        let p = position_from(&m);
+        assert!(p.leader_known && p.last_applied == Some(12) && p.last_log == Some(40));
+        // Leader.
+        let mut m = metrics(1, &[1, 2, 7]);
+        m.state = ServerState::Leader;
+        m.current_leader = Some(1);
+        assert!(position_from(&m).leader);
+        // Membership qui ne contient pas la réplique : non votante.
+        assert!(!position_from(&metrics(9, &[1, 2, 7])).voter);
     }
 }

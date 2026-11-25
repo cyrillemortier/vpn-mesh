@@ -1,5 +1,5 @@
-# rust-mesh 0.5.1 : mesh « homelab », quorum Raft de 3 pods identiques, état en mémoire, admission par jeton Kubernetes.
-# Exemple versionné (Contrats v14) : à copier dans le dépôt GitOps (homelab-k8s/k8s/rust-mesh/rust-mesh.yaml).
+# rust-mesh 0.5.3 : mesh « homelab », quorum Raft de 3 pods identiques, état en mémoire, admission par jeton Kubernetes.
+# Exemple versionné (Contrats v14, v15) : à copier dans le dépôt GitOps (homelab-k8s/k8s/rust-mesh/rust-mesh.yaml).
 #
 # Aucun volume persistant, AUCUN Secret, aucune invitation stockée : l'état de l'autorité (IPAM, révocations, clé, journal
 # Raft) vit en RAM (emptyDir Memory) ; la durabilité est celle du quorum (2 pods sur 3).
@@ -16,6 +16,11 @@
 #        K="ssh mc@192.168.60.22 sudo k3s kubectl"
 #        $K -n rust-mesh exec rust-mesh-0 -- mesh grant rust-mesh-0 exit
 #
+# Ancre du mesh (Contrats v15) : dès qu'un mesh est fondé, le leader écrit le ConfigMap `rust-mesh-ancre` (données PUBLIQUES : mesh_id,
+# uuid, nom, clé publique d'autorité, date). Le pod 0 ne fonde QUE si ce ConfigMap n'existe pas ; s'il existe et qu'aucune réplique ne
+# porte le mesh (quorum perdu), il reste « quorum perdu : récupération nécessaire » (`mesh status`, journaux, pod non prêt) au lieu de
+# fonder un nouveau mesh en silence. Récupération volontaire (TOUS les appareils devront se réenrôler) :
+#   $K -n rust-mesh delete configmap rust-mesh-ancre   (le pod 0 le détecte et fonde seul en quelques secondes)
 # Les appareils (téléphones, PC) continuent de s'enrôler par code à usage unique généré à la demande (portail) : ce code ne vit
 # que sur l'appareil invité. Plus tard, le seul secret protégé viendra de Keycloak.
 apiVersion: v1
@@ -136,6 +141,18 @@ spec:
         - port: 8082
           protocol: TCP
 ---
+# Au plus un pod indisponible lors des évictions volontaires (drain de nœud, mise à jour du cluster) : le quorum (2 sur 3) tient.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: rust-mesh
+  namespace: rust-mesh
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: rust-mesh
+---
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -144,7 +161,15 @@ metadata:
 spec:
   serviceName: rust-mesh-raft
   replicas: 3
-  podManagementPolicy: Parallel
+  # Contrats v15 : UN pod à la fois, au démarrage comme à la mise à jour. En Parallel, deux pods redémarrés à quelques secondes
+  # d'intervalle (incident du 2026-11-25) font perdre 2 votants sur 3, donc le quorum et tout l'état en mémoire.
+  podManagementPolicy: OrderedReady
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  # Le pod suivant n'est remplacé que 20 s après que le précédent est PRÊT (`mesh ready` : votant ayant rattrapé le leader).
+  minReadySeconds: 20
   selector:
     matchLabels:
       app: rust-mesh
@@ -271,10 +296,15 @@ spec:
               readOnly: true
             - name: tun
               mountPath: /dev/net/tun
+          # `mesh ready` : code 0 seulement si le pod est leader, ou votant du quorum ayant rattrapé le journal du leader.
+          # Un pod en « quorum perdu : récupération nécessaire » n'est jamais prêt (et bloque la suite du déploiement).
           readinessProbe:
             exec:
-              command: [mesh, status]
-            periodSeconds: 30
+              command: [mesh, ready]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 3
           resources:
             requests:
               cpu: 20m

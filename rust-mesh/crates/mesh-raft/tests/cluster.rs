@@ -422,3 +422,64 @@ async fn un_votant_revoque_est_retire_du_quorum() {
         }
     }
 }
+
+/// Une réplique est « prête » (même règle que `mesh ready`) : leader, ou votante ayant appliqué tout le journal du leader.
+fn ready(r: &RaftAuthority) -> bool {
+    let p = r.position();
+    p.leader || (p.voter && p.leader_known && p.last_applied.is_some() && p.last_applied >= p.last_log)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mise_a_jour_progressive_une_replique_a_la_fois_garde_le_meme_mesh() {
+    // Contrats v15 : avec OrderedReady + readinessProbe, une seule réplique est vide à la fois ; le quorum (2 sur 3) survit
+    // donc à chaque redémarrage et le mesh (identifiant, clé, état, contexte) reste le même.
+    let (mut reps, peers) = cluster_in(1, mesh_raft::Storage::Memory).await;
+    let mesh_id = mesh_node::load(&reps[0].dir).unwrap().mesh.mesh_id;
+    // Plus d'entrées que le seuil d'instantané (6) : journal purgé, les répliques relancées rattrapent par instantané.
+    let leader = reps.iter().position(|r| r.raft.as_ref().unwrap().is_leader()).unwrap();
+    let mut names = vec!["pre0".to_string()];
+    for i in 0..9 {
+        let (d, n) = (reps[leader].dir.clone(), format!("avant{i}"));
+        let n2 = n.clone();
+        tokio::task::spawn_blocking(move || portal_enroll(&d, &n2)).await.unwrap().unwrap();
+        names.push(n);
+    }
+    wait("contexte à 3 votants", 30, || mesh_node::load_context(&reps[leader].dir).is_some_and(|(c, _)| c.voters.len() == 3)).await;
+    let v0 = mesh_node::load_context(&reps[leader].dir).unwrap().0.version;
+
+    // Ordre du StatefulSet en mise à jour : du dernier pod au premier (le fondateur, ici le leader probable, en dernier).
+    for step in (0..3).rev() {
+        reps[step].raft.take().unwrap().shutdown().await;
+        // Le quorum tient avec les deux autres : un leader existe et les écritures continuent.
+        let alive: Vec<usize> = (0..3).filter(|i| *i != step).collect();
+        wait("leader parmi les deux répliques restantes", 30, || alive.iter().any(|i| reps[*i].raft.as_ref().unwrap().is_leader())).await;
+        let d = reps[alive[0]].dir.clone();
+        let n = format!("pendant{step}");
+        let n2 = n.clone();
+        tokio::task::spawn_blocking(move || portal_enroll(&d, &n2)).await.unwrap().unwrap();
+        names.push(n);
+        // La réplique repart VIDE (état local effacé) : elle n'est pas prête avant d'avoir rattrapé le leader.
+        for f in ["authority/ipam.toml", "authority/revocations.toml"] {
+            let _ = std::fs::remove_file(reps[step].dir.join(f));
+        }
+        let again = RaftAuthority::start(settings_in(mesh_raft::Storage::Memory, &reps[step].dir, reps[step].port, None, 3, false, peers.clone())).await.unwrap();
+        assert!(!ready(&again), "réplique vide déclarée prête");
+        reps[step].raft = Some(again.clone());
+        // Le pod suivant ne redémarre qu'une fois celui-ci revenu dans le quorum et à jour (readiness).
+        wait("réplique relancée prête (votante, à jour)", 60, || ready(&again) && again.voters().len() == 3 && names.iter().all(|n| ipam_has(&reps[step].dir, n))).await;
+    }
+
+    // Même mesh : identifiant et clé inchangés, tous les enrôlements présents sur chaque réplique, contexte avancé (jamais refondé).
+    for r in &reps {
+        assert_eq!(mesh_node::load(&r.dir).unwrap().mesh.mesh_id, mesh_id);
+        wait("état complet", 30, || names.iter().all(|n| ipam_has(&r.dir, n))).await;
+        wait("contexte à 3 votants", 30, || mesh_node::load_context(&r.dir).is_some_and(|(c, _)| c.voters.len() == 3 && c.mesh.mesh_id == mesh_id)).await;
+        let (c, _) = mesh_node::load_context(&r.dir).unwrap();
+        assert!(c.version >= v0, "contexte revenu en arrière : {} < {v0}", c.version);
+    }
+    for r in reps.iter_mut() {
+        if let Some(x) = r.raft.take() {
+            x.shutdown().await;
+        }
+    }
+}

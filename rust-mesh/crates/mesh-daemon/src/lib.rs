@@ -304,7 +304,8 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
             (St::Running, Some(e)) => Some(e.status.borrow().clone()),
             _ => None,
         };
-        DaemonStatus { state: state.into(), pending_auth, error: err, is_authority, mesh, raft: None }
+        let raft = self.raft.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| raft_info(r));
+        DaemonStatus { state: state.into(), pending_auth, error: err, is_authority, mesh, raft }
     }
 
     /// Prépare TUN/UDP/routes puis lance le moteur. L'appelant tient `cmd`.
@@ -1244,6 +1245,18 @@ pub async fn run(opts: DaemonOptions, mut shutdown: watch::Receiver<bool>) -> Re
     d.stop().await;
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ipc).await;
     res
+}
+
+/// Position de la réplique dans le quorum, pour le statut (`mesh ready`).
+#[cfg(not(target_os = "macos"))]
+fn raft_info(r: &RaftHandle) -> mesh_ipc::RaftInfo {
+    let p = r.position();
+    mesh_ipc::RaftInfo { voter: p.voter, leader: p.leader, leader_known: p.leader_known, last_applied: p.last_applied, last_log: p.last_log, voters: p.voters }
+}
+
+#[cfg(target_os = "macos")]
+fn raft_info(_: &RaftHandle) -> mesh_ipc::RaftInfo {
+    mesh_ipc::RaftInfo::default()
 }
 
 /// Lecture de l'ancre publique du mesh (ConfigMap) ; `Unknown` si l'API Kubernetes est inaccessible : dans le doute, ne rien fonder.
