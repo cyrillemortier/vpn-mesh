@@ -157,3 +157,14 @@ Décision du propriétaire : aucune invitation ni mot de passe stocké (ni Vault
 - **Bogue évité** : le relais d'enrôlement du manifeste occupe déjà le port 8082, d'où 8083 pour l'admission.
 - Tests : voir Contrats v14 §6 (mesh-node 4, mesh-web 1, mesh-daemon 5, mesh-raft 1 : 3 votants admis par jeton puis pod 0 relancé qui remplace son votant). `cargo clippy --workspace --all-targets -- -D warnings` propre ; `cargo test --workspace` OK ; `cargo tree -p mesh-agent --target x86_64-apple-darwin` : ni `openraft` ni `core-foundation`.
 - **Reste** : essai réel dans k3s (RBAC, DNS headless, NetworkPolicy), TLS interne si besoin, branchement de FROST (0.6).
+
+
+## 0.5.3 : ancre du mesh, quorum perdu, disponibilité (2026-11-25, Contrats v15)
+
+Incident réel de la mise à jour 0.5.1 → 0.5.2 : `Parallel` a fait perdre 2 votants sur 3, `rust-mesh-0` a paniqué dans `BTreeMap::range` puis fondé un nouveau mesh (appareils laissés sur le mesh mort).
+
+- **Panique** : `mesh_raft::store::entries_in` normalise les bornes (début > fin ou bornes égales exclues : vide). `loosen-follower-log-revert` activé : découvert par le test de mise à jour progressive (`debug_assert` d'openraft quand un suiveur relancé repart à journal vide).
+- **Ancre** : `mesh_daemon::k8s_anchor` (`Anchor`, `AnchorStore`, `ensure`, `lookup`), implémentée par `KubeClient` (ConfigMap `rust-mesh-ancre`) ; `anchor_loop` (le leader l'écrit), `founder_decision` à trois issues (`Found` / `Join` / `Recover`), `recovery_loop` (réessai toutes les 5 s : rejoint si une réplique réapparaît, fonde si l'ancre est supprimée), `join_loop` vérifie `mesh_id` et clé d'autorité. État `recovery` dans `DaemonStatus` et `mesh status`.
+- **Disponibilité** : `mesh_raft::position_from` (métriques -> `Position`), `mesh_ipc::RaftInfo::not_ready_reason`, `DaemonStatus.readiness()`, `mesh ready`.
+- **Manifeste** : `OrderedReady`, `RollingUpdate`, `minReadySeconds`, PDB `minAvailable: 2`, RBAC `configmaps`.
+- **Reste** : essai réel dans k3s ; parts de secours FROST (`mesh recover`) pour restaurer le mesh sans réenrôler ; l'index de commit du leader n'étant pas exposé aux suiveurs par openraft 0.9, la disponibilité d'un suiveur se base sur son journal reçu.

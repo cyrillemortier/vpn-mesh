@@ -20,6 +20,7 @@
 | [v12](#contrats-v12-nœud-de-sortie-internet-exit-node-040) | nœud de sortie Internet (« exit node », 0.4.0) | 0.4.0 |
 | [v13](#contrats-v13-quorum-en-mémoire-contexte-du-mesh-promotion-des-votants-frost-050) | quorum en mémoire, contexte du mesh partagé, promotion des votants, FROST et parts de secours | 0.5.0 |
 | [v14](#contrats-v14-admission-kubernetes-des-pods-par-jeton-de-compte-de-service-051) | admission Kubernetes des pods par jeton de compte de service (sans secret stocké) | 0.5.1 |
+| [v15](#contrats-v15-ancre-publique-du-mesh-quorum-perdu-disponibilité-et-mise-à-jour-progressive-053) | ancre publique du mesh (ConfigMap), quorum perdu sans nouveau mesh, `mesh ready`, mise à jour progressive | 0.5.3 |
 
 
 Ce document fige les API publiques entre crates pour permettre un développement
@@ -1066,6 +1067,50 @@ RBAC : `ServiceAccount rust-mesh` ; `ClusterRole` `tokenreviews.authentication.k
 ## 6. Limites
 
 - Le transport entre pods est du HTTP clair dans le cluster. Le jeton (10 min, audience dédiée) pourrait être rejoué par un attaquant qui contrôle le DNS ou le réseau du cluster : la NetworkPolicy du manifeste et `MESH_K8S_AUTHORITY_KEY` (qui empêche d'entrer dans un faux mesh) limitent l'exposition ; un TLS interne est à étudier si le modèle de menace l'exige. Un jeton rejoué ne permet qu'à un pod de la liste d'être admis avec ses propres clés fournies par l'attaquant, jusqu'à expiration du jeton.
-- Une perte totale (aucun pod porteur d'un mesh) fonde un nouveau mesh : tous les appareils sont à réenrôler (inchangé, voir v13).
+- ~~Une perte totale (aucun pod porteur d'un mesh) fonde un nouveau mesh~~ : depuis 0.5.3 (v15) le fondateur ne fonde plus s'il existe une ancre publique ; il attend (« quorum perdu : récupération nécessaire »). Une récupération volontaire réenrôle tous les appareils.
 - Les pods étrangers au StatefulSet (autre nom) ne peuvent jamais être admis par ce chemin : ils passent par un code d'enrôlement ou `mesh grant`.
 - Tests : `mesh-node` (`jeton_valide_admis…`, `refus_sans_aucune_ecriture`, `pod_relance_remplace_son_ancienne_identite`, `le_fondateur_relance_remplace_l_identite_du_fondateur`), `mesh-web` (`admission_http_acceptee_puis_refus_sans_ecriture`), `mesh-daemon` (`le_fondateur_rejoint_s_il_existe_un_quorum_et_fonde_sinon`, `pod_sans_etat_rejoint_par_jeton_et_le_fondateur_relance_rejoint`, `reponse_tokenreview_analysee`), `mesh-raft` (`admission_k8s_trois_votants_sans_etape_humaine_puis_pod_relance`, 3 votants puis pod 0 relancé).
+
+
+---
+
+# Contrats v15 : ancre publique du mesh, quorum perdu, disponibilité et mise à jour progressive (0.5.3)
+
+> Ajouts seulement. Hors Kubernetes (pas de `MESH_K8S_ADMISSION`), rien ne change. `DaemonStatus` gagne `raft` (`serde(default)`) et un état `recovery` : un client 0.5.2 les ignore ou affiche « erreur ».
+
+**Incident du 2026-11-25 (mise à jour 0.5.1 → 0.5.2 dans k3s)** : avec `podManagementPolicy: Parallel`, `rust-mesh-2` puis `rust-mesh-1` ont été relancés à 3 s d'intervalle, donc 2 votants sur 3 perdus d'un coup : quorum et état en mémoire anéantis. Puis `rust-mesh-0` a paniqué (`btree/search.rs:121`, `BTreeMap::range` avec un début supérieur à la fin, lors de l'ajout d'une réplique), et, relancé, il a **fondé un nouveau mesh** (nouvel UUID) : tous les appareils sont restés sur l'ancien mesh mort, sans aucun signal. Trois correctifs.
+
+## 1. Panique du lecteur de journal (`mesh_raft::store`)
+
+`try_get_log_entries(range)` appelait `BTreeMap::range(range)` tel quel. Openraft produit des bornes dégénérées (début > fin, ou bornes égales et exclues) quand un apprenant nouvellement ajouté réclame des entrées en deçà du dernier index purgé : `range` panique alors (`alloc/src/collections/btree/search.rs:121`). `entries_in` normalise les bornes en `[début, fin]` inclusifs et rend un intervalle vide si `début > fin` ; l'apprenant reçoit l'instantané. Option `loosen-follower-log-revert` d'openraft activée : le journal est en RAM, un suiveur relancé repart vide (journal « reculé » par rapport à ce que le leader croit), ce que l'option autorise (sinon `debug_assert` en test, et en release l'index de concordance du leader reste périmé).
+
+## 2. Ancre publique du mesh (ConfigMap `rust-mesh-ancre`)
+
+Dès qu'un mesh existe, le **leader Raft** écrit (création seule, jamais d'écrasement) le ConfigMap `rust-mesh-ancre` de l'espace de noms : `mesh_id` (hex), `uuid`, `name`, `authority_key` (clé publique, hex), `founded_at`. **Données publiques uniquement, aucun secret** (règle du propriétaire inchangée). Le ConfigMap survit à la perte du quorum, contrairement à l'état en RAM. RBAC : `Role` `configmaps` `get`/`create`/`update`.
+
+- **Le fondateur (`MESH_INIT_NODE`) ne fonde que si l'ancre n'existe pas** (`founder_decision`) :
+  - une réplique porte un mesh : il **rejoint** par jeton (inchangé) ;
+  - ancre absente, toutes les répliques « sans mesh » ou injoignables à l'issue de `MESH_K8S_FOUNDER_WAIT` : il fonde (première installation) ;
+  - **ancre présente (ou illisible : API Kubernetes injoignable) et aucune réplique ne porte de mesh : il ne fonde PAS.** Le démon passe en état `recovery`, message `quorum perdu : récupération nécessaire (ancre rust-mesh-ancre : mesh <uuid>, fondé à <date>)` : visible dans `mesh status`, dans les journaux (niveau erreur) et par la sonde (pod non prêt). Il réessaie toutes les 5 s : si une réplique du mesh réapparaît, il la **rejoint** ; si l'ancre est supprimée, il fonde.
+- **Un pod admis par jeton vérifie l'ancre** avant d'adopter le bundle : `mesh_id` ET clé d'autorité doivent correspondre, sinon refus définitif (`le mesh rejoint (…) ne correspond pas à l'ancre`) et rien n'est écrit sur disque. Ancre absente : accepté (première installation, le leader ne l'a pas encore écrite). Ancre illisible : adhésion différée (réessai).
+- Une ancre qui ne correspond pas au mesh du leader est signalée dans les journaux (erreur) et jamais écrasée.
+
+## 3. Récupération après perte du quorum
+
+| Voie | Quand | Effet |
+| --- | --- | --- |
+| **Attendre** | un pod ou le nœud revient | le fondateur rejoint dès qu'une réplique du **même** mesh répond ; rien n'est perdu |
+| **Récupération volontaire (0.5.3)** | le quorum est définitivement perdu | `kubectl -n rust-mesh delete configmap rust-mesh-ancre` : le pod 0 le détecte (≤ 5 s) et fonde un nouveau mesh (nouvel UUID) ; **tous les appareils doivent se réenrôler** |
+| **Parts de secours FROST (à venir, 0.6)** | idem, sans perdre le mesh | `mesh recover --with-shares` : la clé d'autorité est reconstituée à partir de parts hors cluster, le mesh (mêmes `mesh_id` et clé) renaît ; l'ancre reste valable |
+
+## 4. Disponibilité (`mesh ready`) et mise à jour progressive
+
+- `mesh ready` (sonde `readinessProbe`) : code 0 seulement si le démon est `running` et, pour une réplique Raft, si elle est **leader** ou **votante avec un leader connu ayant appliqué tout le journal reçu** (`last_applied >= last_log_index`). Sinon code 1 et la raison sur stderr : `pas encore votant du quorum Raft`, `aucun leader connu`, `état de l'autorité pas encore reçu du leader`, `rattrapage du leader en cours (appliqué X sur Y)`, `démon « recovery » : quorum perdu…`. Les données viennent de `DaemonStatus.raft` (`mesh_ipc::RaftInfo`, calculé depuis les métriques Raft par `mesh_raft::position_from`).
+- Manifeste : `podManagementPolicy: OrderedReady` (un pod à la fois), `updateStrategy: RollingUpdate` (`maxUnavailable: 1`), `minReadySeconds: 20`, `PodDisruptionBudget` `minAvailable: 2` (`app=rust-mesh`), `readinessProbe` `mesh ready` (toutes les 5 s). Un pod n'est remplacé que 20 s après que le précédent est revenu dans le quorum et à jour ; le quorum 2 sur 3 tient donc à chaque étape. Conséquence : tant que le pod 0 est en `recovery`, les pods 1 et 2 ne sont pas lancés par OrderedReady (normal : il n'y a rien à rejoindre).
+
+## 5. Limites
+
+- La disponibilité d'un suiveur est jugée sur son propre journal reçu (openraft 0.9 n'expose pas l'index de commit du leader aux suiveurs) : un suiveur très en retard qui n'a pas encore reçu les dernières entrées peut se déclarer prêt ; `minReadySeconds` couvre cette fenêtre.
+- Une perte volontaire de l'ancre (suppression du ConfigMap) est irréversible pour les appareils déjà enrôlés. Toute personne ayant `delete configmaps` dans l'espace de noms peut la déclencher : à restreindre.
+- Les pods 1 et 2, relancés seuls alors que le fondateur est en `recovery`, attendent aussi (aucune réplique ne porte de mesh).
+- Tests : `mesh-raft` (`store::tests::intervalles_degeneres_sans_panique`, `lecteur_du_magasin_apres_purge_sans_panique`, `node::tests::metriques_simulees_vers_position`, `mise_a_jour_progressive_une_replique_a_la_fois_garde_le_meme_mesh` : 3 répliques relancées une à une, même `mesh_id`, état et contexte conservés), `mesh-daemon` (`le_fondateur_ne_fonde_jamais_quand_l_ancre_existe_sans_replique`, `sans_ancre_le_fondateur_fonde_puis_le_leader_ecrit_l_ancre`, `un_pod_refuse_un_mesh_qui_ne_correspond_pas_a_l_ancre`, `k8s_anchor::tests`), `mesh-ipc` (`pret_seulement_une_fois_rattrape`, `la_disponibilite_suit_l_etat_du_demon_et_du_quorum`).

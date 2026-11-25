@@ -10,6 +10,16 @@ Versions [semver](https://semver.org/lang/fr/) : un tag `vX.Y.Z` publie la relea
 
 ## Non publié
 
+## 0.5.3 — 2026-11-25
+
+Incident réel (mise à jour 0.5.1 → 0.5.2 dans k3s, 02:25) : `podManagementPolicy: Parallel` a relancé `rust-mesh-2` et `rust-mesh-1` à 3 s d'intervalle (2 votants sur 3 perdus, quorum et état en mémoire anéantis) ; `rust-mesh-0` a paniqué (`btree/search.rs:121`) puis, relancé, a **fondé un nouveau mesh** : PC et tablette sont restés sur le mesh mort.
+
+- **Correctif : panique du journal Raft** : `BTreeMap::range` recevait un intervalle inversé ou vide quand un apprenant réclamait des entrées purgées (ajout d'une réplique après un instantané). Les bornes sont normalisées, l'intervalle vide est une réponse valide. `loosen-follower-log-revert` activé (suiveur relancé à journal vide, normal en mémoire).
+- **Ancre publique du mesh** (ConfigMap `rust-mesh-ancre`, données publiques seulement, Contrats v15) : écrite par le leader dès qu'un mesh existe. Le fondateur ne fonde **que si l'ancre n'existe pas** ; sinon, sans réplique du mesh, il reste en état `quorum perdu : récupération nécessaire` (`mesh status`, journaux, pod non prêt) et rejoint si une réplique réapparaît. Un pod admis par jeton refuse un mesh qui ne correspond pas à l'ancre (`mesh_id` et clé d'autorité). Récupération volontaire : supprimer le ConfigMap (tous les appareils se réenrôlent) ; plus tard, parts de secours FROST (`mesh recover`).
+- **`mesh ready`** : code 0 seulement si le pod est leader, ou votant ayant rattrapé le journal du leader (readinessProbe).
+- **Manifeste** : `OrderedReady`, `RollingUpdate` (`maxUnavailable: 1`), `minReadySeconds: 20`, `PodDisruptionBudget` `minAvailable: 2`, RBAC `configmaps`, sonde `mesh ready`.
+- Tests : intervalles dégénérés du journal, position Raft depuis métriques simulées, fondateur avec ancre sans réplique (ne fonde pas) et sans ancre (fonde puis écrit l'ancre), refus d'un mesh différent de l'ancre, disponibilité, mise à jour progressive des 3 répliques une à une (même `mesh_id`, état et contexte conservés). `cargo clippy --workspace --all-targets -- -D warnings` propre ; `cargo test --workspace` OK ; compilation macOS sans `openraft` ni `CoreFoundation`.
+
 ## 0.5.2 — 2026-11-25
 
 - **Correctif : le relais d'enrôlement est identique sur chaque réplique d'autorité.** Le fondateur répondait 403 à `/api/info` (il relayait vers sa propre IP mesh, source non reconnue) et les pods admis par jeton n'avaient pas `/relay` (hub WSS créé seulement si un mesh existait au démarrage). Une réplique d'autorité sert maintenant elle-même `/j/`, `/api/enroll`, `/api/info`, `/.well-known/assetlinks.json` et `/relay` ; hub et portail sont résolus à chaque requête ; un membre simple continue de relayer à l'autorité.

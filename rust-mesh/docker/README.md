@@ -95,9 +95,15 @@ Manifeste complet et versionné : [`k8s/rust-mesh.yaml`](k8s/rust-mesh.yaml) (St
 3. Une commande répliquée unique admet le pod avec le rôle `authority`, révoque toute autre identité du même nom (le pod relancé remplace l'ancien : même nom, même IP mesh) et renvoie le bundle d'admission. Le leader retire l'ancien votant révoqué du quorum et ajoute le nouveau.
 4. Le fondateur relancé cherche d'abord un quorum (sonde `GET /api/k8s/state` des autres pods pendant `MESH_K8S_FOUNDER_WAIT` s) : si un pod porte un mesh, il **rejoint par jeton** au lieu de fonder ; il ne fonde que si tous répondent « sans mesh » ou si personne ne répond (première installation).
 
+### Ancre du mesh, quorum perdu et mise à jour progressive (0.5.3, Contrats v15)
+
+- **Ancre** : dès qu'un mesh est fondé, le leader écrit le ConfigMap `rust-mesh-ancre` (données **publiques** : `mesh_id`, `uuid`, `name`, `authority_key`, `founded_at` ; aucun secret). Le pod 0 (`MESH_INIT_NODE`) ne fonde **que si ce ConfigMap n'existe pas**. S'il existe et qu'aucune réplique ne porte le mesh (quorum perdu), le pod reste en `quorum perdu : récupération nécessaire` (`mesh status`, `kubectl logs`, pod non prêt) et rejoint si une réplique réapparaît. Un pod admis par jeton refuse un mesh qui ne correspond pas à l'ancre.
+- **Récupération volontaire** (le quorum est définitivement perdu ; **tous les appareils devront se réenrôler**) : `kubectl -n rust-mesh delete configmap rust-mesh-ancre` ; le pod 0 le détecte en 5 s et fonde un nouveau mesh. Plus tard : parts de secours FROST (`mesh recover`) pour renaître sans réenrôler.
+- **Mise à jour progressive** : `podManagementPolicy: OrderedReady`, `RollingUpdate` (`maxUnavailable: 1`), `minReadySeconds: 20`, `PodDisruptionBudget` `minAvailable: 2`. La sonde `mesh ready` (exit 0 seulement pour le leader ou un votant ayant rattrapé le leader) empêche de relancer le pod suivant avant que le précédent soit revenu dans le quorum. Ne jamais repasser en `Parallel` : deux pods relancés ensemble détruisent le quorum en mémoire.
+
 ### RBAC
 
-Voir le manifeste : `ServiceAccount rust-mesh` ; `Role` `pods` `get`/`patch` dans l'espace de noms (label du leader) ; `ClusterRole` `tokenreviews.authentication.k8s.io` `create` (ressource sans espace de noms) lié au compte de service ; volume `projected` `serviceAccountToken` (`audience: rust-mesh`, `expirationSeconds: 600`) monté en lecture seule sur `/var/run/secrets/rust-mesh`.
+Voir le manifeste : `ServiceAccount rust-mesh` ; `Role` `pods` `get`/`patch` dans l'espace de noms (label du leader) et `configmaps` `get`/`create`/`update` (ancre du mesh) ; `ClusterRole` `tokenreviews.authentication.k8s.io` `create` (ressource sans espace de noms) lié au compte de service ; volume `projected` `serviceAccountToken` (`audience: rust-mesh`, `expirationSeconds: 600`) monté en lecture seule sur `/var/run/secrets/rust-mesh`.
 
 Perte d'un pod : il repart vide et se réadmet seul (nouvelle identité, l'ancienne est révoquée puis retirée du quorum). Perte de **tous** les pods : l'état est perdu (voir Contrats v13, « Limites »). Pour offrir la sortie Internet : `mesh grant rust-mesh-0 exit` (pris en compte sans redémarrage).
 
