@@ -38,6 +38,8 @@ impl From<mesh_core::CoreError> for CryptoError {
     }
 }
 
+pub mod threshold;
+
 pub type Result<T> = std::result::Result<T, CryptoError>;
 
 fn with_ctx(ctx: &[u8], msg: &[u8]) -> Vec<u8> {
