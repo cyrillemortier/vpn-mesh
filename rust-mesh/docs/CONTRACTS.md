@@ -24,7 +24,7 @@
 | [v16](#contrats-v16-rôles-par-défaut-du-réseau-et-renouvellement-android-055056) | rôles par défaut du réseau (`MESH_DEFAULT_ROLES`), renouvellement du certificat Android à chaque démarrage | 0.5.5, 0.5.6 |
 | [v17](#contrats-v17-console-dadministration-réservée-au-réseau-local-060) | console d'administration réservée au réseau local (`MESH_CONSOLE_ADDR`) | 0.6.0 |
 | [v18](#contrats-v18-réessai-denrôlement-idempotent-063) | réessai d'enrôlement idempotent (réponse perdue) | 0.6.3 |
-| [v19](#contrats-v19-appairage-bluetooth-le-android-064) | appairage Bluetooth LE (Android) | 0.6.4 |
+| [v19](#contrats-v19-appairage-bluetooth-le-android-070) | appairage Bluetooth LE (Android) | 0.7.0 |
 | [v20](#contrats-v20-dns-du-mesh-070) | DNS du mesh (`<nom>.<suffixe>`, résolveur dans le moteur, `MESH_DNS`, `mesh dns`) | 0.7.0 |
 | [v21](#contrats-v21-ipv6-dans-le-mesh-070) | IPv6 dans le mesh (adresse ULA déduite du `mesh_id` et de l'IPv4, AAAA, `ipv6` dans `node.toml`) | 0.7.0 |
 
@@ -1150,7 +1150,7 @@ Dès qu'un mesh existe, le **leader Raft** écrit (création seule, jamais d'éc
 - **API Rust** (mesh-web) : `CodeStore::may_redeem`, `redeem_for(code, node, now)`, `refund_for(id, node)` ; `redeem` / `refund` gardés (sans appareil). mesh-node : `join_request_node_id(token) -> Result<String>`.
 - **Mise à jour progressive** : pendant qu'une réplique ancienne applique encore le journal Raft, un réessai y décrémente le code ; sans effet sur l'admission (décidée par le meneur), seul le compteur d'usages de cette réplique diffère jusqu'à sa mise à jour.
 
-# Contrats v19 : appairage Bluetooth LE (Android, 0.6.4)
+# Contrats v19 : appairage Bluetooth LE (Android, 0.7.0)
 
 - **But** : remettre le lien d'enrôlement d'un appareil à l'autre sans QR ni message : l'un invite, l'autre scanne, et la fenêtre « Rejoindre le mesh » s'ouvre.
 - **Service GATT** `7f3a1c52-4b8e-4d61-9a2f-6d0e5b1c8a01`, caractéristique `…8a02` en lecture : le lien d'enrôlement complet (`https://…/j/<code>#ak=…[&lan=…|&pub=…][&sp=…]`, UTF-8, ≤ 1024 octets, lecture longue par décalage).

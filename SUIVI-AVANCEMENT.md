@@ -16,7 +16,7 @@ Légende : ✅ fait et testé en vrai · 🟢 fait, testé seulement en automati
 
 ## 1. Où on en est
 
-**Dernière version publiée : 0.6.3** (25/11/2026) : **console d'administration accessible seulement depuis le réseau local** (`https://87a940a0-f19b-d05b-4474-83ced5ba1b42.priv.mortier.live/`, alias `https://mesh.priv.mortier.live/`) : inviter un appareil par QR, voir la carte et les nœuds en ligne, accorder `invite` / `exit`, révoquer ; nom public par mesh `<uuid>.mortier.live` en service ; rôles par défaut du réseau (`MESH_DEFAULT_ROLES=member,invite`) ; un pod relancé garde ses rôles `exit` / `invite` ; Android relance le VPN après redémarrage ou mise à jour. Avant : quorum Raft de 3 votants en mémoire dans k3s, admission des pods par jeton Kubernetes, ancre publique du mesh, mise à jour un pod à la fois. Mesh `homelab` courant : UUID `87a940a0…`.
+**Dernière version publiée : 0.7.0** (25/11/2026) : **console d'administration accessible seulement depuis le réseau local** (`https://87a940a0-f19b-d05b-4474-83ced5ba1b42.priv.mortier.live/`, alias `https://mesh.priv.mortier.live/`) : inviter un appareil par QR, voir la carte et les nœuds en ligne, accorder `invite` / `exit`, révoquer ; nom public par mesh `<uuid>.mortier.live` en service ; rôles par défaut du réseau (`MESH_DEFAULT_ROLES=member,invite`) ; un pod relancé garde ses rôles `exit` / `invite` ; Android relance le VPN après redémarrage ou mise à jour. Avant : quorum Raft de 3 votants en mémoire dans k3s, admission des pods par jeton Kubernetes, ancre publique du mesh, mise à jour un pod à la fois. Mesh `homelab` courant : UUID `87a940a0…`.
 
 | Où | Version | État |
 | --- | --- | --- |
@@ -94,7 +94,7 @@ xychart-beta
 | L4 | Royaume Keycloak dédié : protège l'ajout d'un membre (S1 : liaison jeton/demande, S2 : UI Android du device flow) | — |
 | L5 | PKI interne step-ca (CA Devices, CA SSH) qui ancre la clé de l'autorité ; HTTPS des navigateurs reste public. Note : [pki-interne.md](rust-mesh/docs/pki-interne.md) | — |
 | L6 | Mesh créé depuis l'application mobile (un votant, réglages du mesh dans l'app) | — |
-| L7 | Enrôlement par Bluetooth LE (Android) : l'invitant annonce le lien, le nouvel appareil scanne et rejoint, code de vérification à 4 chiffres (contrats v19) | 🟡 code (0.6.4), essai entre deux appareils à faire |
+| L7 | Enrôlement par Bluetooth LE (Android) : l'invitant annonce le lien, le nouvel appareil scanne et rejoint, code de vérification à 4 chiffres (contrats v19) | 🟡 code (0.7.0), essai entre deux appareils à faire |
 | L8 | DNS mesh (`<nom>.<suffixe>`, résolveur dans le moteur, activable par mesh et par appareil, contrats v20) | 🟡 code (0.7.0), essai sur appareils à faire |
 | L9 | IPv6 dans le mesh (adresse ULA déduite du `mesh_id`, routage, AAAA, interface sur chaque OS, contrats v21) | 🟡 code (0.7.0), essai sur appareils à faire |
 | L9 (suite) | IPv6 vers Internet par le nœud de sortie (NAT66), nœud de sortie Windows/macOS | — |
@@ -166,5 +166,6 @@ xychart-beta
 | 0.6.1 | 25/11 | une demande de renouvellement par essai ; Android relance le VPN après redémarrage ou mise à jour |
 | 0.6.2 | 25/11 | un pod relancé garde ses rôles `exit` et `invite` |
 | 0.6.3 | 25/11 | réessai d'enrôlement idempotent (N6), lien d'invitation qui ouvre l'app Android par `intent://`, console élargie |
+| 0.7.0 | 25/11 | DNS du mesh (`<nom>.homelab.mesh`), IPv6 dans le mesh, appairage Bluetooth LE (Android), invitation demandée à une autorité connectée, licence GPL v3 |
 | 0.7 | à venir | FROST branché à l'autorité, parts de secours, rotation de la clé du mesh |
 | 0.8+ | à venir | capacités (fichiers, SSH, écran), fédération |
