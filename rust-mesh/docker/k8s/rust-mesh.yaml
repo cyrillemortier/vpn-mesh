@@ -131,6 +131,17 @@ spec:
       ports:
         - port: 8083
           protocol: TCP
+    # Console (8084) : Traefik seulement ; elle n'est publiée que sur le nom interne.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: traefik
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - port: 8084
+          protocol: TCP
     - ports: # tous les autres ports (WireGuard, portail, relais) comme avant
         - port: 51820
           protocol: UDP
@@ -193,7 +204,7 @@ spec:
                   app: rust-mesh
       containers:
         - name: rust-mesh
-          image: harbor.nuc.mortier.live/homelab/rust-mesh:0.5.6
+          image: harbor.nuc.mortier.live/homelab/rust-mesh:0.6.0
           imagePullPolicy: IfNotPresent
           env:
             - name: MESH_NODE_NAME
@@ -208,6 +219,14 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            # Console d'administration réservée au réseau local (Contrats v17) : liée à l'IP du POD, jamais à 0.0.0.0
+            # (l'IP mesh la rendrait joignable des pairs) ; publiée par Traefik sur le seul nom interne.
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: MESH_CONSOLE_ADDR
+              value: "$(POD_IP):8084"
             # Fondation : réservée au pod 0, et seulement si aucune réplique ne porte déjà un mesh (sinon il rejoint par jeton).
             - name: MESH_INIT_NODE
               value: rust-mesh-0
@@ -289,6 +308,9 @@ spec:
               protocol: TCP
             - name: admission
               containerPort: 8083
+              protocol: TCP
+            - name: console
+              containerPort: 8084
               protocol: TCP
           securityContext:
             capabilities:

@@ -1,11 +1,13 @@
 //! Serveur HTTP intégré au démon rust-mesh (Contrats v5) :
 //! - page de statut par nœud (`status`), servie sur l'IP mesh, réservée aux clients du mesh ;
 //! - portail d'enrôlement de l'autorité (`portal`), derrière oauth2-proxy ;
+//! - console d'administration réservée au réseau local (`console`, Contrats v17) ;
 //! - API d'invitation par le mesh (`mesh_api`, Contrats v7) et relais d'enrôlement (`relay`).
 
 #![allow(clippy::result_large_err)] // Err = Response axum (taille imposée par la bibliothèque)
 
 pub mod codes;
+pub mod console;
 pub mod identity;
 pub mod k8s_join;
 pub mod mesh_api;
@@ -18,6 +20,7 @@ pub mod status;
 #[cfg(test)]
 mod testutil;
 
+pub use console::{console_router, serve_console};
 pub use k8s_join::{K8sJoinState, k8s_join_router, serve_k8s_join};
 pub use mesh_api::mesh_api_router;
 pub use portal::{PortalConfig, PortalState, portal_router, public_router, run_portal, run_portal_with, serve_portal};

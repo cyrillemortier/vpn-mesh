@@ -66,9 +66,9 @@ pub struct PortalState {
     pub(crate) cfg: PortalConfig,
     pub(crate) mesh_name: String,
     mesh_id: String,
-    mesh_uuid: String,
+    pub(crate) mesh_uuid: String,
     pub(crate) fingerprint: String,
-    public_url: String,
+    pub(crate) public_url: String,
     pub(crate) store: Arc<CodeStore>,
     ip_rl: RateLimiter,
     code_rl: RateLimiter,
@@ -111,6 +111,13 @@ impl PortalState {
     /// Branche la diffusion des révocations (le démon l'envoie au moteur).
     pub fn set_crl_sink(&self, sink: CrlSink) {
         *self.crl_sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(sink);
+    }
+
+    /// Diffuse une liste de révocation déjà persistée (révocation depuis la console).
+    pub(crate) fn push_crl(&self, crl: mesh_core::SignedRevocationList) {
+        if let Some(sink) = self.crl_sink.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            sink(crl);
+        }
     }
 
     pub(crate) fn link(&self, code: &str) -> String {

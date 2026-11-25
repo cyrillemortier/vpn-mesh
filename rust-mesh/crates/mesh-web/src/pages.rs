@@ -123,3 +123,70 @@ pub fn landing() -> String {
 <script>document.getElementById('open').href=location.href;document.getElementById('cmd').textContent='mesh join '+location.href;</script>"##,
     )
 }
+
+/// Console d'administration réservée au réseau local (Contrats v17) : carte, nœuds, sorties, invitations.
+pub fn console_page() -> String {
+    page(
+        "Console du mesh",
+        r##"<h1 id="t">Console du mesh</h1><p class="mut" id="sub">chargement…</p>
+<div class="card"><h2>Inviter un appareil</h2>
+<div class="row"><label>Validité<br><select id="ttl"><option value="900">15 min</option><option value="3600" selected>1 h</option><option value="86400">1 jour</option><option value="604800">7 jours</option></select></label>
+<label>Utilisations<br><input id="uses" type="number" min="1" max="20" value="1" style="width:6em"></label>
+<label>Note<br><input id="note" maxlength="80" placeholder="ex. téléphone de Léa"></label>
+<label><input id="inv" type="checkbox"> peut inviter à son tour</label><button id="mk">Créer l'invitation</button></div>
+<div id="out" style="display:none;margin-top:12px"><div class="row" style="align-items:start"><div class="qr" id="qr"></div><div style="flex:1;min-width:240px"><p>Scannez ce QR avec l'application rust-mesh, ou ouvrez le lien sur l'appareil :</p><p class="mono" id="link"></p><button class="sec" id="cp">Copier le lien</button> <span class="mut" id="exp"></span></div></div></div>
+<p class="mut" id="imsg" style="margin:6px 0 0"></p></div>
+<div class="card"><h2>Carte</h2><svg id="map" viewBox="0 0 600 340" width="100%" role="img" aria-label="Carte du mesh"></svg><div id="rel" style="margin-top:8px"></div><p class="mut" style="margin:4px 0 0">Vue de la réplique d'autorité qui répond. Vert : LAN, bleu : Internet direct, orange : relais. Cliquez un nœud pour voir ses liens.</p></div>
+<div class="card"><h2>Nœuds</h2><label class="mut"><input id="showrev" type="checkbox"> afficher les identités révoquées</label>
+<table><thead><tr><th>Nom</th><th>IP mesh</th><th>Rôles</th><th>État</th><th>Chemin</th><th>RTT</th><th>Endpoint</th><th>Actions</th></tr></thead><tbody id="nodes"></tbody></table><p class="mut" id="nmsg" style="margin:6px 0 0"></p></div>
+<div class="card"><h2>Sorties Internet</h2><table><thead><tr><th>Nom</th><th>IP mesh</th><th>État</th><th>Chemin</th><th>RTT</th><th>DNS</th></tr></thead><tbody id="exits"></tbody></table><p class="mut" style="margin:6px 0 0">Un appareil choisit sa sortie dans son application (Android) ou avec <code>mesh exit use &lt;nom&gt;</code>. Le rôle <code>exit</code> s'accorde ici ; le nœud doit aussi l'offrir (<code>MESH_EXIT_NODE=on</code>).</p></div>
+<div class="card"><h2>Invitations en cours</h2><table><thead><tr><th>Note</th><th>Créée par</th><th>Expire</th><th>Restant</th><th></th></tr></thead><tbody id="codes"></tbody></table></div>
+<p class="mut">Console réservée au réseau local · <a href="/api/console/overview">JSON</a></p>
+<script>
+const $=id=>document.getElementById(id),H={'Content-Type':'application/json','X-Requested-With':'mesh-console'};
+const fb=n=>{if(n==null)return'—';const u=['o','Ko','Mo','Go','To'];let i=0;while(n>=1024&&i<4){n/=1024;i++}return n.toFixed(i?1:0)+' '+u[i]};
+const pth=p=>p=='lan'?'LAN':p=='internet'?'Internet':p=='relay'?'Relais':'—';
+function td(tr,t,c){const d=document.createElement('td');d.textContent=t;if(c)d.className=c;tr.appendChild(d);return d}
+function btn(t,cls,f){const b=document.createElement('button');b.textContent=t;b.className=cls||'sec';b.style.marginRight='4px';b.onclick=f;return b}
+function svg(n,a,p){const e=document.createElementNS('http://www.w3.org/2000/svg',n);for(const k in a)e.setAttribute(k,a[k]);if(p)p.appendChild(e);return e}
+async function call(m,u,b){const r=await fetch(u,{method:m,headers:H,body:b?JSON.stringify(b):undefined});const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||('erreur '+r.status));return j}
+let last=null,sel=null;
+function draw(o){const m=$('map');m.replaceChildren();const s=o.status;if(!s){const t=svg('text',{x:300,y:170,'text-anchor':'middle'},m);t.textContent='statut de la réplique indisponible';return}
+const ns=o.nodes.filter(n=>!n.revoked).map(n=>({id:n.node_id,name:n.name,ip:n.mesh_ip,self:n.is_self,on:n.online}));
+for(const e of s.topology||[])for(const k of [e.a,e.b])if(!ns.some(n=>n.id==k))ns.push({id:k,name:k.slice(0,8),ip:null,self:false,on:false});
+if(!sel||!ns.some(n=>n.id==sel))sel=s.node_id;const cx=300,cy=165,n=ns.length;
+ns.forEach((q,i)=>{const a=2*Math.PI*i/Math.max(n,1)-Math.PI/2;q.x=cx+190*Math.cos(a);q.y=cy+120*Math.sin(a)});
+const by=new Map(ns.map(q=>[q.id,q])),es=s.topology||[];const col=e=>e.path=='lan'?'#16a34a':e.path=='internet'?'#2563eb':e.path=='relay'?'#d97706':'#98a2b3';
+for(const e of es.slice().sort((x,y)=>(x.a==sel||x.b==sel)-(y.a==sel||y.b==sel))){const A=by.get(e.a),B=by.get(e.b);if(!A||!B)continue;const hl=e.a==sel||e.b==sel;
+svg('line',{x1:A.x,y1:A.y,x2:B.x,y2:B.y,stroke:col(e),'stroke-width':hl?3:1.2,'stroke-opacity':hl?1:.45},m)}
+for(const q of ns){const g=svg('g',{style:'cursor:pointer'},m);g.addEventListener('click',()=>{sel=q.id;draw(last)});
+svg('circle',{cx:q.x,cy:q.y,r:q.self?13:10,fill:q.self?'#2563eb':q.on?'#16a34a':'#98a2b3',stroke:q.id==sel?'#f59e0b':'none','stroke-width':3},g);
+const t=svg('text',{x:q.x,y:q.y+(q.y<cy?-18:26),'text-anchor':'middle'},g);t.textContent=q.name+(q.on||q.self?'':' (hors ligne)')}
+const d=$('rel'),q=by.get(sel);d.replaceChildren();if(!q)return;const h=document.createElement('strong');h.textContent=q.name+(q.ip?' ('+q.ip+')':'')+' — relié à :';d.appendChild(h);
+const ul=document.createElement('ul');for(const e of es.filter(e=>e.a==sel||e.b==sel)){const r=by.get(e.a==sel?e.b:e.a),li=document.createElement('li');li.textContent=(r?r.name:'?')+' · '+pth(e.path)+(e.rtt_ms!=null?' · '+e.rtt_ms+' ms':'');ul.appendChild(li)}
+if(!ul.children.length){const li=document.createElement('li');li.className='mut';li.textContent='aucun lien connu';ul.appendChild(li)}d.appendChild(ul)}
+function render(o){last=o;const s=o.status,mh=o.mesh;$('t').textContent='Mesh '+mh.name;
+const live=o.nodes.filter(n=>!n.revoked),on=live.filter(n=>n.online).length;
+$('sub').textContent='UUID '+mh.uuid+' · '+live.length+' nœud(s), '+on+' en ligne · public '+(mh.public_url||'—')+' · interne '+(mh.private_url||'—')+(s?' · réplique '+s.node_name:'');
+const tb=$('nodes');tb.replaceChildren();for(const n of o.nodes){if(n.revoked&&!$('showrev').checked)continue;const tr=document.createElement('tr');if(n.revoked||!n.online)tr.style.opacity=n.revoked?'.45':'.7';
+td(tr,n.name+(n.is_self?' (cette réplique)':''));td(tr,n.mesh_ip,'mono');td(tr,(n.roles||[]).join(', ')||'—');
+td(tr,n.revoked?'révoqué':n.online?'en ligne':'hors ligne',n.revoked?'bad':n.online?'ok':'warn');td(tr,pth(n.path));td(tr,n.rtt_ms!=null?n.rtt_ms+' ms':'—');td(tr,n.endpoint||'—','mono');
+const a=td(tr,'');const auth=(n.roles||[]).includes('authority');if(!n.revoked){for(const r of ['invite','exit']){const has=(n.roles||[]).includes(r);
+a.appendChild(btn((has?'− ':'+ ')+r,'sec',async()=>{try{await call('POST','/api/console/nodes/'+n.node_id+'/role',{role:r,grant:!has});$('nmsg').textContent='Rôle '+r+(has?' retiré à ':' accordé à ')+n.name+' : pris en compte à son prochain renouvellement (reconnexion du VPN sur Android).';tick()}catch(e){$('nmsg').textContent=e.message}}))}
+if(!auth)a.appendChild(btn('Révoquer','sec',async()=>{const why=prompt('Révoquer '+n.name+' ? Il sera coupé du mesh. Motif :','perdu');if(why===null)return;try{await call('POST','/api/console/nodes/'+n.node_id+'/revoke',{reason:why});$('nmsg').textContent=n.name+' révoqué.';tick()}catch(e){$('nmsg').textContent=e.message}}))}
+tb.appendChild(tr)}
+const ex=$('exits');ex.replaceChildren();const xs=(s&&s.exit_nodes)||[];if(!xs.length){const tr=document.createElement('tr');td(tr,'aucune sortie annoncée','mut');ex.appendChild(tr)}
+for(const x of xs){const tr=document.createElement('tr');if(!x.online)tr.style.opacity='.5';td(tr,x.name);td(tr,x.mesh_ip||'—','mono');td(tr,x.online?'en ligne':'hors ligne',x.online?'ok':'warn');td(tr,x.path=='relay'?'Relais':x.path?'Direct':'—');td(tr,x.rtt_ms!=null?x.rtt_ms+' ms':'—');td(tr,x.dns||'—','mono');ex.appendChild(tr)}
+const cb=$('codes');cb.replaceChildren();if(!o.codes.length){const tr=document.createElement('tr');td(tr,'aucune invitation en cours','mut');cb.appendChild(tr)}
+for(const c of o.codes){const tr=document.createElement('tr');td(tr,(c.note||'—')+(c.can_invite?' (peut inviter)':''));td(tr,c.owner_name||'—');td(tr,new Date(c.expires_at*1000).toLocaleString());td(tr,c.uses_left+' / '+c.max_uses);
+td(tr,'').appendChild(btn('Annuler','sec',async()=>{try{await call('DELETE','/api/console/codes/'+c.id);tick()}catch(e){$('imsg').textContent=e.message}}));cb.appendChild(tr)}
+draw(o)}
+async function tick(){try{render(await(await fetch('/api/console/overview',{cache:'no-store'})).json())}catch(e){$('sub').textContent='console indisponible : '+e.message}}
+$('showrev').onchange=()=>last&&render(last);
+$('mk').onclick=async()=>{$('imsg').textContent='';try{const c=await call('POST','/api/console/codes',{ttl_secs:+$('ttl').value,max_uses:+$('uses').value,note:$('note').value,can_invite:$('inv').checked});
+$('qr').innerHTML=c.qr_svg||'';$('link').textContent=c.url;$('exp').textContent='expire le '+new Date(c.expires_at*1000).toLocaleString();$('out').style.display='';tick()}catch(e){$('imsg').textContent=e.message}};
+$('cp').onclick=()=>navigator.clipboard&&navigator.clipboard.writeText($('link').textContent).then(()=>{$('cp').textContent='Copié'});
+tick();setInterval(tick,5000);
+</script>"##,
+    )
+}

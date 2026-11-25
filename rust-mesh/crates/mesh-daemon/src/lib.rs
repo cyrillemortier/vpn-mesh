@@ -62,6 +62,9 @@ pub struct EnvConfig {
     pub portal: Option<mesh_web::PortalConfig>,
     /// Relais d'enrôlement (`MESH_RELAY_ADDR`, ex. `0.0.0.0:8081`) : routes publiques relayées à l'autorité par le mesh.
     pub relay_addr: Option<String>,
+    /// Console d'administration réservée au réseau local (`MESH_CONSOLE_ADDR`, ex. `$(POD_IP):8084`, Contrats v17) :
+    /// réplique d'autorité seulement ; à lier à l'IP du pod, jamais à `0.0.0.0` (l'IP mesh la rendrait joignable des pairs).
+    pub console_addr: Option<String>,
     /// `MESH_RELAY_WS=on` : relais WSS (route publique `/relay` du serveur `MESH_RELAY_ADDR`, Contrats v8).
     pub relay_ws: bool,
     /// `MESH_K8S_LEADER_LEASE` : nom du Lease Kubernetes d'élection du pod leader.
@@ -111,6 +114,7 @@ impl EnvConfig {
             web_port: env_str("MESH_WEB_PORT").and_then(|s| s.parse().ok()),
             portal: None,
             relay_addr: env_str("MESH_RELAY_ADDR"),
+            console_addr: env_str("MESH_CONSOLE_ADDR"),
             k8s_leader_lease: env_str("MESH_K8S_LEADER_LEASE"),
             raft: {
                 let peers: Vec<String> = env_str("MESH_RAFT_PEERS").map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()).unwrap_or_default();
@@ -1178,6 +1182,28 @@ pub async fn run(opts: DaemonOptions, mut shutdown: watch::Receiver<bool>) -> Re
         }
     }
 
+    // Console réservée au réseau local (Contrats v17) : servie dès que cette réplique a le mesh (état résolu à chaque requête).
+    let (console_stop_tx, console_stop_rx) = watch::channel(false);
+    if let Some(addr) = env.console_addr.clone() {
+        if addr.starts_with("0.0.0.0") || addr.starts_with("[::]") {
+            warn!(%addr, "MESH_CONSOLE_ADDR : adresse générique refusée (la console serait joignable par l'IP mesh) ; utiliser l'IP du pod");
+        } else {
+            let dc = d.clone();
+            let local: mesh_web::relay::LocalPortal = Arc::new(move || dc.shared_portal(None));
+            match tokio::net::TcpListener::bind(&addr).await {
+                Ok(l) => {
+                    info!(%addr, "console d'administration (réseau local)");
+                    tokio::spawn(async move {
+                        if let Err(e) = mesh_web::serve_console(l, local, console_stop_rx).await {
+                            error!(error = %e, "console d'administration");
+                        }
+                    });
+                }
+                Err(e) => warn!(error = %e, %addr, "MESH_CONSOLE_ADDR : console non démarrée"),
+            }
+        }
+    }
+
     // Élection du pod leader (Lease Kubernetes) : tâche bloquante, arrêtée avec le démon.
     let (leader_stop_tx, leader_stop_rx) = watch::channel(false);
     if let Some(lease) = env.k8s_leader_lease.clone() {
@@ -1240,6 +1266,7 @@ pub async fn run(opts: DaemonOptions, mut shutdown: watch::Receiver<bool>) -> Re
     let _ = ipc_stop_tx.send(true);
     let _ = portal_stop_tx.send(true);
     let _ = relay_stop_tx.send(true);
+    let _ = console_stop_tx.send(true);
     let _ = leader_stop_tx.send(true);
     let _ = k8s_stop_tx.send(true);
     d.stop().await;

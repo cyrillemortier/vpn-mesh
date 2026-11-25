@@ -22,6 +22,7 @@
 | [v14](#contrats-v14-admission-kubernetes-des-pods-par-jeton-de-compte-de-service-051) | admission Kubernetes des pods par jeton de compte de service (sans secret stocké) | 0.5.1 |
 | [v15](#contrats-v15-ancre-publique-du-mesh-quorum-perdu-disponibilité-et-mise-à-jour-progressive-053) | ancre publique du mesh (ConfigMap), quorum perdu sans nouveau mesh, `mesh ready`, mise à jour progressive | 0.5.3 |
 | [v16](#contrats-v16-rôles-par-défaut-du-réseau-et-renouvellement-android-055056) | rôles par défaut du réseau (`MESH_DEFAULT_ROLES`), renouvellement du certificat Android à chaque démarrage | 0.5.5, 0.5.6 |
+| [v17](#contrats-v17-console-dadministration-réservée-au-réseau-local-060) | console d'administration réservée au réseau local (`MESH_CONSOLE_ADDR`) | 0.6.0 |
 
 
 Ce document fige les API publiques entre crates pour permettre un développement
@@ -1123,4 +1124,16 @@ Dès qu'un mesh existe, le **leader Raft** écrit (création seule, jamais d'éc
 - Les appareils déjà enrôlés ne changent pas : `mesh grant <nœud> invite`, pris en compte au renouvellement.
 - **Android** (0.5.5) : le moteur demande un renouvellement du certificat (`EngineCmd::RenewNow`) à chaque démarrage du VPN ; le certificat renouvelé est enregistré (`persist`). Un rôle accordé après l'enrôlement arrive donc à la reconnexion suivante.
 - Plus tard : étiquettes (tags) par appareil dans les réglages du réseau, rôles par étiquette.
+
+# Contrats v17 : console d'administration réservée au réseau local (0.6.0)
+
+- **Où** : chaque réplique d'autorité sert la console sur `MESH_CONSOLE_ADDR` (k8s : `$(POD_IP):8084`). Une adresse générique (`0.0.0.0`, `[::]`) est refusée au démarrage : la console serait joignable par l'IP mesh, donc par n'importe quel pair, y compris en 4G. L'état de l'autorité est résolu à chaque requête (une réplique admise après le démarrage la sert aussi ; avant, 503).
+- **Publication** : Traefik, nom interne seulement (`https://mesh.priv.mortier.live/`, routes `/` et `/api/console/`), jamais par le tunnel Cloudflare. NetworkPolicy : port 8084 ouvert à Traefik seulement.
+- **Accès** : pas de compte ; l'accès au réseau local fait foi (comme les autres consoles `*.priv` du homelab). Refus (403) si la requête porte `Cf-Connecting-Ip` (venue du tunnel) ou si la source est dans le CIDR du mesh. Écritures : en-tête `X-Requested-With: mesh-console` (anti-CSRF).
+- **API** :
+  - `GET /` : page (carte du mesh, nœuds, sorties Internet, invitations) ; rafraîchie toutes les 5 s.
+  - `GET /api/console/overview` : `{mesh:{name,uuid,fingerprint,public_url,private_url}, status:<StatusDto de la réplique ou null>, nodes:[{node_id,name,mesh_ip,serial,expires_at,revoked,owner,roles,is_self,online,path,rtt_ms,last_handshake_secs,endpoint,rx_bytes,tx_bytes}], codes:[…]}`. `online` : handshake de moins de 180 s vu par la réplique.
+  - `POST /api/console/codes` `{ttl_secs (60 à 604800), max_uses, note (≤ 80), can_invite}` → code + `url` + `qr_svg` ; propriétaire `console`. `DELETE /api/console/codes/{id}`.
+  - `POST /api/console/nodes/{nœud}/role` `{role: "invite"|"exit", grant}` (répliqué par Raft, pris en compte au renouvellement du certificat du nœud). `authority` reste en ligne de commande.
+  - `POST /api/console/nodes/{nœud}/revoke` `{reason}` : révocation répliquée puis diffusée au moteur (liste poussée aux pairs). Une réplique d'autorité ne se révoque pas depuis la console.
 

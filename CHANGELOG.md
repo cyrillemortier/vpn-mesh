@@ -10,6 +10,11 @@ Versions [semver](https://semver.org/lang/fr/) : un tag `vX.Y.Z` publie la relea
 
 ## Non publié
 
+## 0.6.0 — 2026-11-25
+
+- **Console d'administration réservée au réseau local** (Contrats v17) : `https://mesh.priv.mortier.live/` (nom interne seulement, jamais par le tunnel). Carte du mesh (topologie diffusée, chemins LAN / Internet / relais), liste des nœuds (en ligne, rôles, chemin, RTT), sorties Internet, invitations (QR et lien, durée, nombre d'utilisations, droit d'inviter), rôles `invite` et `exit` à accorder ou retirer, révocation d'un appareil. Servie par chaque réplique d'autorité sur l'IP du pod (`MESH_CONSOLE_ADDR`, port 8084, jamais l'IP mesh) ; refus des requêtes venues du tunnel (`Cf-Connecting-Ip`) ou d'une source du mesh ; en-tête anti-CSRF sur les écritures. Sonde Gatus.
+- Tests : vue d'ensemble, invitation avec QR, rôles (refus d'`authority`), révocation (refus d'une réplique d'autorité), refus du tunnel, d'une écriture sans en-tête et d'une source du mesh.
+
 ## 0.5.6 — 2026-11-25
 
 - **Rôles par défaut du réseau** (Contrats v16) : `MESH_DEFAULT_ROLES` sur les répliques d'autorité (manifeste GitOps, donc propre à chaque mesh). Seuls `member` et `invite` sont permis ; `exit` et `authority` restent accordés un par un. Mesh `homelab` : `member,invite`, tout appareil enrôlé par code peut inviter à son tour (règle du propriétaire). Étiquettes par appareil : plus tard.
