@@ -76,11 +76,19 @@ pub enum EngineCmd {
 pub trait Persist: Send + Sync + 'static {
     fn save_revocations(&self, crl: &mesh_core::SignedRevocationList) -> Result<(), String>;
     fn save_cert(&self, cert: &mesh_core::SignedCert) -> Result<(), String>;
-    /// URL de relais apprise de l'autorité (Contrats v9) ; à écrire dans `node.toml` si aucune n'y figure.
+    /// Contexte du mesh persisté (Contrats v13), relu au démarrage et, sur l'autorité, à chaque tick. Défaut : aucun.
+    fn load_context(&self) -> Option<mesh_core::SignedContext> {
+        None
+    }
+    /// Contexte du mesh plus récent, déjà vérifié par le moteur (Contrats v13). Défaut : rien.
+    fn save_context(&self, _ctx: &mesh_core::SignedContext) -> Result<(), String> {
+        Ok(())
+    }
     /// Certificat de l'autorité appris (Hello) alors que le bundle n'en portait pas (Contrats v9).
     fn save_authority_cert(&self, _cert: &mesh_core::SignedCert) -> Result<(), String> {
         Ok(())
     }
+    /// URL de relais apprise de l'autorité (Contrats v9) ; à écrire dans `node.toml` si aucune n'y figure.
     fn save_relay_url(&self, _url: &str) -> Result<(), String> {
         Ok(())
     }

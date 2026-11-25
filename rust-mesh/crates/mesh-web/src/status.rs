@@ -54,6 +54,8 @@ pub struct StatusDto {
     pub listen_port: u16,
     pub updated_at: u64,
     pub crl_version: u64,
+    /// Version du contexte du mesh connu de cet appareil (Contrats v13).
+    pub ctx_version: u64,
     pub cert_serial: u64,
     pub cert_expires_at: Option<u64>,
     pub observed_endpoints: Vec<String>,
@@ -80,6 +82,7 @@ pub fn to_dto(s: &Status) -> StatusDto {
         listen_port: s.listen_port,
         updated_at: s.updated_at,
         crl_version: s.crl_version,
+        ctx_version: s.ctx_version,
         cert_serial: s.cert_serial,
         cert_expires_at: s.cert_expires_at,
         observed_endpoints: s.observed_endpoints.iter().map(|e| e.to_string()).collect(),

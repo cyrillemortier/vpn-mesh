@@ -99,6 +99,11 @@ pub struct State {
     crl: RevocationList,
     crl_signed: Option<SignedRevocationList>,
     crl_sent: HashMap<NodeId, Instant>,
+    /// Contexte du mesh (Contrats v13) : version appliquée, forme signée à relayer, réassemblage en cours, envois récents.
+    ctx_version: u64,
+    ctx_signed: Option<mesh_core::SignedContext>,
+    ctx_asm: mesh_proto::ContextAssembler,
+    ctx_sent: HashMap<NodeId, Instant>,
     persist: Option<Arc<dyn crate::Persist>>,
     self_revoked: Option<String>,
     renew_next: Instant,
@@ -257,6 +262,10 @@ impl State {
             crl,
             crl_signed,
             crl_sent: HashMap::new(),
+            ctx_version: 0,
+            ctx_signed: None,
+            ctx_asm: Default::default(),
+            ctx_sent: HashMap::new(),
             persist: cfg.persist,
             self_revoked,
             renew_next: Instant::now(),
@@ -290,6 +299,12 @@ impl State {
         }
         if let Some(sc) = authority_cert {
             st.seed_authority(&sc);
+        }
+        if let Some(c) = st.persist.as_ref().and_then(|p| p.load_context())
+            && let Ok(ctx) = mesh_crypto::verify_context(&st.mesh, &c)
+        {
+            st.ctx_version = ctx.version;
+            st.ctx_signed = Some(c);
         }
         Ok(st)
     }
@@ -754,6 +769,14 @@ impl State {
                 self.on_relay_frame(src, data, io);
                 return;
             }
+            Some(mesh_proto::Kind::ContextChunk) => {
+                if let Ok(c) = mesh_proto::open_context_chunk(data, mesh_core::now_millis())
+                    && let Some(signed) = self.ctx_asm.push(c)
+                {
+                    self.adopt_context(signed, Some(src), true, io);
+                }
+                return;
+            }
             _ => return,
         }
         let v = match mesh_proto::open(data, &self.mesh, mesh_core::now_millis()) {
@@ -787,6 +810,53 @@ impl State {
                 true
             }
             None => false,
+        }
+    }
+
+    /// Envoie notre contexte signé, fragmenté, à un pair plus ancien (au plus une fois par 20 s et par pair).
+    fn send_context<I: PacketIo>(&mut self, dst: SocketAddr, to: NodeId, io: &mut I) {
+        let Some(ctx) = self.ctx_signed.clone() else { return };
+        let now = Instant::now();
+        if self.ctx_sent.len() > 1024 {
+            self.ctx_sent.retain(|_, t| now.duration_since(*t).as_secs() < 20);
+        }
+        if self.ctx_sent.get(&to).is_some_and(|t| now.duration_since(*t).as_secs() < 20) {
+            return;
+        }
+        self.ctx_sent.insert(to, now);
+        for c in mesh_proto::split_context(&ctx, self.ctx_version) {
+            let ts = self.next_ts();
+            match mesh_proto::encode_context_chunk(&self.identity, self.node_id, ts, &c) {
+                Ok(pkt) => io.udp(dst, &pkt),
+                Err(e) => debug!(error = %e, "encode fragment de contexte"),
+            }
+        }
+    }
+
+    /// Adopte un contexte signé plus récent que le nôtre : signature d'autorité, mesh et monotonie vérifiés ;
+    /// persisté (`persist`), puis la liste de révocation embarquée est appliquée sans passer par le quorum.
+    fn adopt_context<I: PacketIo>(&mut self, signed: mesh_core::SignedContext, from: Option<SocketAddr>, persist: bool, io: &mut I) {
+        let ctx = match mesh_crypto::verify_context(&self.mesh, &signed) {
+            Ok(c) => c,
+            Err(e) => {
+                debug!(error = %e, "contexte du mesh rejeté");
+                return;
+            }
+        };
+        if ctx.version <= self.ctx_version {
+            return;
+        }
+        if persist
+            && let Some(p) = &self.persist
+            && let Err(e) = p.save_context(&signed)
+        {
+            warn!(error = %e, "écriture de context.toml");
+        }
+        info!(version = ctx.version, members = ctx.members.len(), "contexte du mesh mis à jour");
+        self.ctx_version = ctx.version;
+        self.ctx_signed = Some(signed);
+        if let Some(crl) = ctx.crl {
+            self.apply_crl(crl, from, io);
         }
     }
 
@@ -1033,6 +1103,10 @@ impl State {
         // c'est ainsi qu'il apprend sa révocation).
         if hello.crl_version < self.crl.version {
             self.send_crl(src, sender, io);
+        }
+        // Contexte du mesh plus ancien chez le pair (qui sait en recevoir : le champ est absent chez les 0.4.x).
+        if hello.ctx_version.is_some_and(|v| v < self.ctx_version) && !self.crl.is_revoked(&sender) {
+            self.send_context(src, sender, io);
         }
         if self.crl.is_revoked(&sender) {
             debug!(peer = %sender.short(), "Hello d'un pair révoqué rejeté");
@@ -1312,6 +1386,7 @@ impl State {
             local_endpoints: local,
             hints,
             crl_version: self.crl.version,
+            ctx_version: Some(self.ctx_version),
             links,
             relay_clients: self.my_relay_clients.iter().take(64).copied().collect(),
             relay_url: self.announce_relay_url.clone().or_else(|| self.relay_url.clone()),
@@ -1331,6 +1406,12 @@ impl State {
 
     pub fn on_hello_tick<I: PacketIo>(&mut self, io: &mut I) {
         let now = Instant::now();
+        // L'autorité (ou une réplique) reconstruit le contexte à chaque changement d'état : on relit le fichier.
+        if self.admission.is_some()
+            && let Some(c) = self.persist.as_ref().and_then(|p| p.load_context())
+        {
+            self.adopt_context(c, None, false, io);
+        }
         let mut targets: Vec<SocketAddr> = Vec::new();
         let push = |a: SocketAddr, t: &mut Vec<SocketAddr>| {
             if !t.contains(&a) {
@@ -1537,6 +1618,7 @@ impl State {
             peers,
             updated_at: mesh_core::now_secs(),
             crl_version: self.crl.version,
+            ctx_version: self.ctx_version,
             cert_serial: self.own.serial,
             cert_expires_at: self.own.expires_at,
             topology,
@@ -2341,6 +2423,60 @@ mod tests {
         b.st.on_udp(a.addr, &pkt, &mut out, &mut b.io);
         assert_eq!(b.st.self_revoked(), Some("test"));
         assert_eq!(b.st.crl_version(), 1);
+    }
+
+    fn context(auth: &DeviceIdentity, mesh: &MeshParams, version: u64, crl: Option<SignedRevocationList>, crl_version: u64, n_members: u8) -> mesh_core::SignedContext {
+        let members = (0..n_members)
+            .map(|i| mesh_core::ContextMember {
+                node_id: NodeId([0x40 + i; 16]),
+                name: format!("m{i}"),
+                mesh_ip: Ipv4Addr::new(10, 73, 1, i + 1),
+                identity_key: mesh_core::Key32([i; 32]),
+                roles: vec!["member".into()],
+                serial: 1,
+            })
+            .collect();
+        let ctx = mesh_core::MeshContext { mesh: mesh.clone(), version, issued_at: 1, members, crl_version, crl, voters: vec![], entry_points: Default::default() };
+        mesh_crypto::sign_context(auth, &ctx).unwrap()
+    }
+
+    #[test]
+    fn contexte_propage_de_pair_a_pair_rejette_le_forge_et_applique_les_revocations() {
+        let (mut a, mut b, auth, mesh) = mk_full(None);
+        connect(&mut a, &mut b);
+        let victim = NodeId([0x77; 16]);
+        // A (version 3, 80 membres : plusieurs fragments, avec une révocation embarquée) apprend un contexte de l'autorité.
+        let big = context(&auth, &mesh, 3, Some(crl(&auth, &mesh, 5, &[victim])), 5, 80);
+        a.st.adopt_context(big, None, false, &mut a.io);
+        assert_eq!(a.st.status().ctx_version, 3);
+        assert_eq!(b.st.status().ctx_version, 0);
+        a.io.udp.clear();
+        // Le Hello de B annonce la version 0 : A lui envoie le contexte en fragments ; B l'adopte et applique la liste.
+        let mut out = vec![0u8; 65536];
+        let hello = b.st.build_hello(false, None).unwrap();
+        a.st.on_udp(b.addr, &hello, &mut out, &mut a.io);
+        let chunks = a.io.udp.iter().filter(|(_, p)| mesh_proto::peek_kind(p) == Some(mesh_proto::Kind::ContextChunk)).count();
+        assert!(chunks > 3, "contexte attendu en plusieurs fragments, {chunks} reçu(s)");
+        pump(&mut a, &mut b);
+        assert_eq!(b.st.status().ctx_version, 3, "B n'a pas appris le contexte");
+        assert_eq!(b.st.crl_version(), 5, "la révocation du contexte n'a pas été appliquée sans le quorum");
+        // Ni le contexte plus ancien, ni le contexte forgé par un tiers ne sont adoptés.
+        b.st.adopt_context(context(&auth, &mesh, 2, None, 0, 1), None, false, &mut b.io);
+        assert_eq!(b.st.status().ctx_version, 3);
+        let thief = DeviceIdentity::generate().unwrap();
+        b.st.adopt_context(context(&thief, &mesh, 9, None, 0, 1), None, false, &mut b.io);
+        assert_eq!(b.st.status().ctx_version, 3, "contexte forgé accepté");
+        // Un Hello 0.4.x (sans ctx_version) ne reçoit jamais de fragment.
+        a.io.udp.clear();
+        let old = {
+            let mut h = mesh_proto::open(&hello, &a.st.mesh, mesh_core::now_millis()).unwrap().hello;
+            h.ctx_version = None;
+            let ts = b.st.next_ts();
+            mesh_proto::encode_hello(&b.st.identity, b.st.node_id, ts, h).unwrap()
+        };
+        a.st.ctx_sent.clear();
+        a.st.on_udp(b.addr, &old, &mut out, &mut a.io);
+        assert!(!a.io.udp.iter().any(|(_, p)| mesh_proto::peek_kind(p) == Some(mesh_proto::Kind::ContextChunk)));
     }
 
     #[test]

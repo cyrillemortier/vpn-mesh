@@ -44,6 +44,8 @@ pub mod sig_context {
     /// Authentification mutuelle du transport Raft entre répliques d'autorité (Contrats v11).
     pub const RAFT_AUTH: &[u8] = b"rust-mesh/raft-auth/v1\0";
     pub const REPLACE: &[u8] = b"rust-mesh/replace/v1\0";
+    /// Contexte de membres du mesh, signé par l'autorité (Contrats v13).
+    pub const MESH_CONTEXT: &[u8] = b"rust-mesh/mesh-context/v1\0";
 }
 
 // ---------------------------------------------------------------------------
@@ -83,7 +85,16 @@ pub fn to_cbor<T: Serialize>(value: &T) -> Result<Vec<u8>> {
 }
 
 pub fn from_cbor<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T> {
-    ciborium::from_reader(bytes).map_err(|e| CoreError::Decode(e.to_string()))
+    // ciborium refuse les chaînes d'octets plus longues que son tampon de travail (4 Kio par défaut) : un tampon
+    // par fil, dimensionné pour les contextes du mesh (listes de révocation et de membres volumineuses comprises).
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0u8; MAX_CONTEXT_BYTES + 4096]);
+    }
+    SCRATCH.with(|s| match s.try_borrow_mut() {
+        Ok(mut buf) => ciborium::de::from_reader_with_buffer(bytes, &mut buf[..]),
+        Err(_) => ciborium::from_reader(bytes),
+    })
+    .map_err(|e| CoreError::Decode(e.to_string()))
 }
 
 pub fn b64_encode(bytes: &[u8]) -> String {
@@ -551,6 +562,82 @@ pub struct SignedRevocationList {
 impl SignedRevocationList {
     /// Décode le corps SANS vérifier la signature.
     pub fn decode_unverified(&self) -> Result<RevocationList> {
+        from_cbor(&self.body.0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Contexte du mesh partagé par tous les appareils (Contrats v13)
+// ---------------------------------------------------------------------------
+
+/// Taille maximale du corps CBOR d'un contexte (au-delà : refusé à l'émission comme à la réception).
+pub const MAX_CONTEXT_BYTES: usize = 128 * 1024;
+
+/// Membre dans le contexte : de quoi vérifier un pair sans joindre le quorum.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContextMember {
+    pub node_id: NodeId,
+    pub name: String,
+    pub mesh_ip: Ipv4Addr,
+    pub identity_key: Key32,
+    pub roles: Vec<String>,
+    /// Série du dernier certificat émis.
+    pub serial: u64,
+}
+
+/// Points d'entrée publics du mesh.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EntryPoints {
+    /// URL publique du portail (`https://<uuid>.mortier.live`), si connue.
+    #[serde(default)]
+    pub public_url: Option<String>,
+    /// URL du relais WSS public, si connue.
+    #[serde(default)]
+    pub relay_url: Option<String>,
+}
+
+/// Contexte du mesh : paramètres, membres, version de la liste de révocation (liste embarquée), votants, points d'entrée.
+/// `version` est strictement croissante ; un appareil n'adopte qu'un contexte plus récent que le sien.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MeshContext {
+    pub mesh: MeshParams,
+    pub version: u64,
+    pub issued_at: u64,
+    pub members: Vec<ContextMember>,
+    pub crl_version: u64,
+    /// Liste de révocation signée correspondante (vérifiable seule : elle porte sa propre signature d'autorité).
+    #[serde(default)]
+    pub crl: Option<SignedRevocationList>,
+    /// Identifiants Raft (8 premiers octets du `node_id`, hexadécimal) des votants du quorum.
+    #[serde(default)]
+    pub voters: Vec<String>,
+    #[serde(default)]
+    pub entry_points: EntryPoints,
+}
+
+impl MeshContext {
+    pub fn member(&self, id: &NodeId) -> Option<&ContextMember> {
+        self.members.iter().find(|m| &m.node_id == id)
+    }
+    /// Contenu hors `version` et `issued_at` : sert à détecter un changement réel.
+    pub fn same_content(&self, o: &MeshContext) -> bool {
+        self.mesh == o.mesh
+            && self.members == o.members
+            && self.crl_version == o.crl_version
+            && self.voters == o.voters
+            && self.entry_points == o.entry_points
+    }
+}
+
+/// Contexte signé par l'autorité (contexte `MESH_CONTEXT`), sur les octets CBOR exacts.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SignedContext {
+    pub body: ByteBuf,
+    pub signature: Sig64,
+}
+
+impl SignedContext {
+    pub fn decode_unverified(&self) -> Result<MeshContext> {
         from_cbor(&self.body.0)
     }
 }

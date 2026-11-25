@@ -70,6 +70,7 @@ fn settings_in(storage: mesh_raft::Storage, dir: &Path, port: u16, key: Option<m
         election_min_ms: 400,
         election_max_ms: 800,
         snapshot_every: 6,
+        entry_points: mesh_core::EntryPoints { public_url: Some("https://m.example".into()), relay_url: None },
     }
 }
 
@@ -297,6 +298,13 @@ async fn quorum_en_memoire_perte_du_leader_et_replique_relancee_vide() {
         assert!(!r.dir.join("raft/raft.state").exists(), "magasin Raft écrit en mémoire-seule");
     }
     let rafts: Vec<_> = reps.iter().map(|r| r.raft.clone().unwrap()).collect();
+    // Le contexte signé, identique sur toutes les répliques, liste les 3 votants et les points d'entrée.
+    for r in &reps {
+        wait("contexte à 3 votants", 20, || mesh_node::load_context(&r.dir).is_some_and(|(c, _)| c.voters.len() == 3)).await;
+    }
+    let versions: Vec<u64> = reps.iter().map(|r| mesh_node::context_version(&r.dir)).collect();
+    assert!(versions.windows(2).all(|w| w[0] == w[1]), "contextes divergents : {versions:?}");
+    assert_eq!(mesh_node::load_context(&reps[1].dir).unwrap().0.entry_points.public_url.as_deref(), Some("https://m.example"));
     let leader = rafts.iter().position(|r| r.is_leader()).unwrap();
     // Le leader tombe : l'enrôlement continue sur les deux autres (quorum 2 sur 3).
     reps[leader].raft.take().unwrap().shutdown().await;
@@ -324,4 +332,41 @@ async fn quorum_en_memoire_perte_du_leader_et_replique_relancee_vide() {
             x.shutdown().await;
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn contexte_signe_suit_les_admissions_et_les_revocations() {
+    let a = tmp_replica().await;
+    assert_eq!(mesh_node::context_version(&a), 0);
+    let b = tmp();
+    enroll(&a, &b, "bob", &[]);
+    let (c1, s1) = mesh_node::load_context(&a).expect("contexte après la première admission");
+    assert!(c1.members.iter().any(|m| m.name == "bob"));
+    enroll(&a, &tmp(), "carol", &[]);
+    let (c2, s2) = mesh_node::load_context(&a).unwrap();
+    assert!(c2.version > c1.version && c2.members.len() == c1.members.len() + 1);
+    // Contenu inchangé : pas de nouvelle version.
+    let (c2b, _) = mesh_node::load_context(&a).unwrap();
+    assert_eq!(c2b.version, c2.version);
+    // Révocation : le membre disparaît du contexte et la liste signée est embarquée.
+    mesh_node::revoke(&a, "bob", "test").unwrap();
+    let (c3, s3) = mesh_node::load_context(&a).unwrap();
+    assert!(c3.version > c2.version && !c3.members.iter().any(|m| m.name == "bob"));
+    assert_eq!(c3.crl_version, 1);
+    assert!(c3.crl.is_some());
+    // Un appareil (carol-like : le mesh de bob) adopte les contextes plus récents seulement, sans joindre l'autorité.
+    let dev = tmp();
+    enroll(&a, &dev, "dev", &[]);
+    assert!(mesh_node::save_context(&dev, &s2).is_ok_and(|w| w), "contexte plus récent refusé");
+    assert!(!mesh_node::save_context(&dev, &s1).unwrap(), "contexte plus ancien accepté");
+    assert!(mesh_node::save_context(&dev, &s3).unwrap());
+    assert_eq!(mesh_node::context_version(&dev), c3.version);
+    // Les révocations du contexte sont appliquées localement.
+    let mesh = mesh_node::load(&dev).unwrap().mesh;
+    assert_eq!(mesh_node::load_revocations(&dev, &mesh).0.version, 1);
+    // Contexte d'un autre mesh (même forme, autre autorité) : refusé.
+    let other = tmp_replica().await;
+    enroll(&other, &tmp(), "x", &[]);
+    let (_, foreign) = mesh_node::load_context(&other).unwrap();
+    assert!(mesh_node::save_context(&dev, &foreign).is_err(), "contexte d'un autre mesh accepté");
 }

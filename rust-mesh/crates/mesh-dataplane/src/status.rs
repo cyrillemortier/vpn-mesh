@@ -23,6 +23,9 @@ pub struct Status {
     /// Version de la liste de révocation appliquée (0 = aucune).
     #[serde(default)]
     pub crl_version: u64,
+    /// Version du contexte du mesh connu de cet appareil (0 = aucun, Contrats v13).
+    #[serde(default)]
+    pub ctx_version: u64,
     /// Série et expiration du certificat de CE nœud (suit les renouvellements).
     #[serde(default)]
     pub cert_serial: u64,

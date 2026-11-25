@@ -75,6 +75,8 @@ pub struct RaftSettings {
     pub election_min_ms: u64,
     pub election_max_ms: u64,
     pub snapshot_every: u64,
+    /// Points d'entrée publics à inscrire dans le contexte du mesh (Contrats v13).
+    pub entry_points: mesh_core::EntryPoints,
 }
 
 impl RaftSettings {
@@ -131,7 +133,8 @@ impl RaftAuthority {
         let t_srv = tokio::spawn(this.clone().serve(listener));
         let t_lead = tokio::spawn(this.clone().watch_leader());
         let t_mem = tokio::spawn(this.clone().membership_loop(s.discover.clone()));
-        this.tasks.lock().unwrap_or_else(|e| e.into_inner()).extend([t_srv, t_lead, t_mem]);
+        let t_ctx = tokio::spawn(this.clone().context_loop(s.entry_points.clone()));
+        this.tasks.lock().unwrap_or_else(|e| e.into_inner()).extend([t_srv, t_lead, t_mem, t_ctx]);
 
         if fresh && s.bootstrap {
             let mut nodes = BTreeMap::new();
@@ -318,6 +321,26 @@ impl RaftAuthority {
                     warn!(error = %e, "changement de membership");
                 }
                 break; // une réplique à la fois ; les autres au tour suivant
+            }
+        }
+    }
+
+    /// Le leader inscrit les votants et les points d'entrée dans l'état répliqué (donc dans le contexte signé du mesh).
+    async fn context_loop(self: Arc<Self>, entry_points: mesh_core::EntryPoints) {
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            if !self.is_leader() {
+                continue;
+            }
+            let mut voters: Vec<String> = self.voters().into_iter().map(|v| format!("{v:016x}")).collect();
+            voters.sort();
+            let want = mesh_node::ContextInfo { voters: voters.clone(), entry_points: entry_points.clone() };
+            if mesh_node::context::load_context_info(&self.dir) == want {
+                continue;
+            }
+            let cmd = AuthCmd::SetContext { voters, entry_points: entry_points.clone(), now: mesh_core::now_secs() };
+            if let Err(e) = self.write(cmd).await {
+                warn!(error = %e, "contexte du mesh : écriture des votants impossible");
             }
         }
     }

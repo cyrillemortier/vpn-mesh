@@ -74,6 +74,8 @@ pub enum AuthCmd {
     Renew { cert: MemberCert, now: u64 },
     /// Accorde ou retire un rôle (`exit`, `invite`) dans l'IPAM (Contrats v12) ; effectif au renouvellement du nœud.
     SetRole { target: String, role: String, grant: bool, now: u64 },
+    /// Votants du quorum et points d'entrée publics, à inscrire dans le contexte du mesh (Contrats v13).
+    SetContext { voters: Vec<String>, entry_points: mesh_core::EntryPoints, now: u64 },
     /// Écrit des fichiers d'état (import de l'état d'une autorité unique, `authority/authority.key` compris).
     Files { files: BTreeMap<String, Vec<u8>> },
     /// Commande d'un module tiers (codes du portail) : routée vers l'[`ExtApplier`] enregistré.
@@ -174,13 +176,44 @@ pub fn submit(dir: &Path, cmd: AuthCmd) -> Result<AuthReply, String> {
 }
 
 /// Fichiers d'état de l'autorité, répliqués (instantané Raft, import).
-const STATE_FILES: [&str; 5] = [IPAM_FILE, REVOCATIONS_FILE, INVITES_FILE, OIDC_FILE, "authority/portal-codes.json"];
+const STATE_FILES: [&str; 7] = [
+    IPAM_FILE,
+    REVOCATIONS_FILE,
+    INVITES_FILE,
+    OIDC_FILE,
+    "authority/portal-codes.json",
+    super::context::CONTEXT_FILE,
+    super::context::CONTEXT_INFO_FILE,
+];
 
 /// Applique une commande à l'état local. Déterministe ; une erreur métier (nœud révoqué, invitation épuisée…) donne
 /// une réponse `error` sans modifier l'état.
 pub fn apply_cmd(dir: &Path, cmd: AuthCmd) -> AuthReply {
     let _g = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let now = match &cmd {
+        AuthCmd::Admit { now, .. } | AuthCmd::Revoke { now, .. } | AuthCmd::Renew { now, .. } | AuthCmd::SetRole { now, .. } | AuthCmd::SetContext { now, .. } => Some(*now),
+        AuthCmd::Files { .. } | AuthCmd::Ext { .. } => None,
+    };
+    let reply = apply_inner(dir, cmd);
+    // Le contexte du mesh suit chaque changement d'état (Contrats v13) ; une erreur ici n'invalide pas la commande.
+    if reply.error.is_none()
+        && let Some(now) = now
+        && let Err(e) = super::context::rebuild_context(dir, now)
+    {
+        tracing::warn!(error = %e, "contexte du mesh non reconstruit");
+    }
+    reply
+}
+
+fn apply_inner(dir: &Path, cmd: AuthCmd) -> AuthReply {
     match cmd {
+        AuthCmd::SetContext { voters, entry_points, now: _ } => {
+            let info = super::context::ContextInfo { voters, entry_points };
+            match super::write_toml(&dir.join(super::context::CONTEXT_INFO_FILE), &info) {
+                Ok(()) => AuthReply::default(),
+                Err(e) => AuthReply::err(e),
+            }
+        }
         AuthCmd::Admit { body, spec, invite, now } => {
             let o = spec.options();
             if let Some(inv) = &invite

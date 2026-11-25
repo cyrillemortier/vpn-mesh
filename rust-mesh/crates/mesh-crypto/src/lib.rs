@@ -267,6 +267,38 @@ pub fn verify_revocations(
     Ok(list)
 }
 
+// ---------------------------------------------------------------------------
+// Contexte du mesh (Contrats v13)
+// ---------------------------------------------------------------------------
+
+pub fn sign_context(authority: &DeviceIdentity, ctx: &mesh_core::MeshContext) -> Result<mesh_core::SignedContext> {
+    let body = to_cbor(ctx)?;
+    if body.len() > mesh_core::MAX_CONTEXT_BYTES {
+        return Err(CryptoError::Format(format!("contexte de plus de {} octets", mesh_core::MAX_CONTEXT_BYTES)));
+    }
+    let signature = authority.sign(sig_context::MESH_CONTEXT, &body);
+    Ok(mesh_core::SignedContext { body: ByteBuf(body), signature })
+}
+
+/// Vérifie signature (clé d'autorité du mesh), mesh_id, taille, et la liste de révocation embarquée.
+pub fn verify_context(mesh: &MeshParams, signed: &mesh_core::SignedContext) -> Result<mesh_core::MeshContext> {
+    if signed.body.0.len() > mesh_core::MAX_CONTEXT_BYTES {
+        return Err(CryptoError::Format("contexte trop grand".into()));
+    }
+    verify(&mesh.authority_key, sig_context::MESH_CONTEXT, &signed.body.0, &signed.signature)?;
+    let ctx: mesh_core::MeshContext = from_cbor(&signed.body.0)?;
+    if ctx.mesh.mesh_id != mesh.mesh_id || ctx.mesh.authority_key != mesh.authority_key {
+        return Err(CryptoError::WrongMesh);
+    }
+    if let Some(crl) = &ctx.crl {
+        let l = verify_revocations(&mesh.authority_key, &mesh.mesh_id, crl)?;
+        if l.version != ctx.crl_version {
+            return Err(CryptoError::Format("version de la liste de révocation incohérente".into()));
+        }
+    }
+    Ok(ctx)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,5 +472,33 @@ mod tests {
         let sig = auth.sign(sig_context::MEMBER_CERT, &inv.body.0);
         let replay = Invite { body: inv.body.clone(), signature: sig };
         assert!(verify_invite(&replay, 50).is_err());
+    }
+
+    #[test]
+    fn contexte_signature_mesh_et_liste_embarquee() {
+        let auth = DeviceIdentity::generate().unwrap();
+        let mesh = MeshParams {
+            version: 1,
+            mesh_id: MeshId([1; 16]),
+            name: "t".into(),
+            epoch: 0,
+            address_space: "10.73.0.0/16".parse().unwrap(),
+            authority_key: auth.public(),
+            created_at: 0,
+        };
+        let ctx = mesh_core::MeshContext { mesh: mesh.clone(), version: 1, issued_at: 0, members: vec![], crl_version: 0, crl: None, voters: vec![], entry_points: Default::default() };
+        let signed = sign_context(&auth, &ctx).unwrap();
+        assert_eq!(verify_context(&mesh, &signed).unwrap().version, 1);
+        let thief = DeviceIdentity::generate().unwrap();
+        assert!(verify_context(&mesh, &sign_context(&thief, &ctx).unwrap()).is_err());
+        let other = MeshParams { mesh_id: MeshId([2; 16]), ..mesh.clone() };
+        assert!(verify_context(&other, &signed).is_err());
+        // Un contexte signé ne se confond pas avec une liste de révocation (séparation de domaine).
+        let as_crl = SignedRevocationList { body: signed.body.clone(), signature: signed.signature };
+        assert!(verify_revocations(&auth.public(), &mesh.mesh_id, &as_crl).is_err());
+        // Liste embarquée dont la version ne correspond pas : refusé.
+        let crl = sign_revocations(&auth, &RevocationList { mesh_id: mesh.mesh_id, version: 4, entries: vec![], issued_at: 0 }).unwrap();
+        let bad = mesh_core::MeshContext { crl_version: 3, crl: Some(crl), ..ctx };
+        assert!(verify_context(&mesh, &sign_context(&auth, &bad).unwrap()).is_err());
     }
 }

@@ -657,6 +657,7 @@ fn status(endpoint: &str, json: bool) -> Result<()> {
         None => println!("IP   : -"),
     }
     println!("Port : {}", st.listen_port);
+    println!("Contexte du mesh : v{} (liste de révocation v{})", st.ctx_version, st.crl_version);
     if let Some(sel) = st.exit_nodes.iter().find(|n| n.selected) {
         println!("Sortie : {}{}", sel.name, if st.exit_route_on { "" } else { " (injoignable : trafic direct)" });
     } else if st.exit_selected.is_some() {

@@ -30,6 +30,8 @@ const AUTHORITY_KEY_FILE: &str = "authority/authority.key";
 const AUTHORITY_KEY_SEALED: &str = "authority/authority.key.sealed";
 
 pub mod authority;
+pub mod context;
+pub use context::{load_context_info, context_version, load_context, save_context, verify_member_in_context, ContextInfo};
 pub use authority::{AuthCmd, AuthReply, AuthorityBackend, ExtApplier};
 
 pub use mesh_oidc::{DevicePrompt, OidcConfig};
@@ -1685,6 +1687,12 @@ impl mesh_dataplane::Persist for NodeStore {
             return Ok(());
         }
         write_toml(&path, cert).map_err(|e| format!("{e:#}"))
+    }
+    fn load_context(&self) -> Option<mesh_core::SignedContext> {
+        context::load_context(&self.dir).map(|(_, s)| s)
+    }
+    fn save_context(&self, ctx: &mesh_core::SignedContext) -> std::result::Result<(), String> {
+        context::save_context(&self.dir, ctx).map(|_| ()).map_err(|e| format!("{e:#}"))
     }
     fn save_relay_url(&self, url: &str) -> std::result::Result<(), String> {
         set_relay_url_if_absent(&self.dir, url).map(|_| ()).map_err(|e| format!("{e:#}"))

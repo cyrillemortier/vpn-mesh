@@ -479,6 +479,10 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
             election_min_ms: 0,
             election_max_ms: 0,
             snapshot_every: 0,
+            entry_points: mesh_core::EntryPoints {
+                public_url: env_str("MESH_PUBLIC_URL").map(|s| s.trim_end_matches('/').to_string()),
+                relay_url: node.config.relay_url.clone().or_else(|| env_str("MESH_RELAY_URL")),
+            },
         }
         .with_default_timing();
         let r = mesh_raft::RaftAuthority::start(settings).await?;

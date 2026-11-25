@@ -526,7 +526,7 @@ class MainActivity : Activity() {
         if (peer != null) {
             sb.append("Endpoint : ${peer.endpoint ?: "-"} · ${peer.path.label}\n")
         } else if (id == me) {
-            sb.append("Ce nœud · ${snap.meshName}\n")
+            sb.append("Ce nœud · ${snap.meshName} · contexte v${snap.ctxVersion}\n")
         }
         val links = snap.edges.filter { it.touches(id) }
         if (links.isEmpty()) {

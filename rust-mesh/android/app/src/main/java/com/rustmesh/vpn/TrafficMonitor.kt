@@ -107,6 +107,8 @@ class TrafficSnapshot(
     val running: Boolean,
     val meshName: String,
     val nodeName: String,
+    /** Version du contexte du mesh connu de cet appareil (0 = aucun). */
+    val ctxVersion: Long,
     val meshIp: String,
     val selfId: String,
     val edges: List<LinkEdge>,
@@ -146,6 +148,7 @@ object TrafficMonitor {
     private var peers: List<PeerSample> = emptyList()
     private var meshName = ""
     private var nodeName = ""
+    private var ctxVersion = 0L
     private var meshIp = ""
     private var selfId = ""
     private var edges: List<LinkEdge> = emptyList()
@@ -231,6 +234,7 @@ object TrafficMonitor {
             running = started,
             meshName = meshName,
             nodeName = nodeName,
+            ctxVersion = ctxVersion,
             meshIp = meshIp,
             selfId = selfId,
             edges = edges,
@@ -274,6 +278,7 @@ object TrafficMonitor {
             if (!started) return
             meshName = st.optString("mesh_name")
             nodeName = st.optString("node_name")
+            ctxVersion = st.optLong("ctx_version", 0L)
             selfId = st.optString("node_id")
             edges = edgeList
             meshIp = if (st.isNull("mesh_ip")) "" else st.optString("mesh_ip")

@@ -84,6 +84,8 @@ pub enum Message {
     RenewResponse(RenewResult),
     /// Trame opaque relayée entre deux nœuds par un troisième (Contrats v8).
     RelayFrame(RelayFrame),
+    /// Fragment du contexte du mesh signé (Contrats v13).
+    ContextChunk(ContextChunk),
 }
 
 /// Demande de renouvellement : le certificat COURANT du nœud ; l'enveloppe est signée
@@ -126,6 +128,7 @@ pub enum Kind {
     RenewRequest,
     RenewResponse,
     RelayFrame,
+    ContextChunk,
 }
 
 /// Type du message d'un paquet de contrôle, SANS aucune vérification
@@ -143,6 +146,7 @@ pub fn peek_kind(packet: &[u8]) -> Option<Kind> {
         Message::RenewRequest(_) => Some(Kind::RenewRequest),
         Message::RenewResponse(_) => Some(Kind::RenewResponse),
         Message::RelayFrame(_) => Some(Kind::RelayFrame),
+        Message::ContextChunk(_) => Some(Kind::ContextChunk),
     }
 }
 
@@ -181,6 +185,78 @@ pub struct Hello {
     /// le rôle `exit` ; absente chez les nœuds <= 0.3.2 (qui ignorent aussi ce champ).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit: Option<ExitOffer>,
+    /// Version du contexte du mesh connu de l'émetteur (Contrats v13). `None` chez les nœuds 0.4.x, qui ne
+    /// reçoivent alors jamais de fragment de contexte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctx_version: Option<u64>,
+}
+
+/// Taille des fragments d'un contexte signé (garde chaque datagramme sous ~1200 octets).
+pub const CONTEXT_CHUNK_BYTES: usize = 900;
+
+/// Fragment d'un [`mesh_core::SignedContext`] encodé en CBOR (Contrats v13). L'authenticité vient de la signature
+/// d'autorité du contexte reconstitué, pas de l'enveloppe : n'importe quel pair peut relayer.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ContextChunk {
+    pub version: u64,
+    pub index: u16,
+    pub total: u16,
+    pub data: ByteBuf,
+}
+
+/// Découpe un contexte signé en fragments (vide si trop grand).
+pub fn split_context(signed: &mesh_core::SignedContext, version: u64) -> Vec<ContextChunk> {
+    let Ok(bytes) = to_cbor(signed) else { return Vec::new() };
+    if bytes.len() > mesh_core::MAX_CONTEXT_BYTES + 256 {
+        return Vec::new();
+    }
+    let parts: Vec<&[u8]> = bytes.chunks(CONTEXT_CHUNK_BYTES).collect();
+    let total = parts.len() as u16;
+    parts.into_iter().enumerate().map(|(i, d)| ContextChunk { version, index: i as u16, total, data: ByteBuf(d.to_vec()) }).collect()
+}
+
+/// Réassemblage des fragments d'un contexte, borné (une seule version en cours, taille maximale contrôlée).
+#[derive(Default)]
+pub struct ContextAssembler {
+    version: u64,
+    total: u16,
+    parts: std::collections::BTreeMap<u16, Vec<u8>>,
+}
+
+impl ContextAssembler {
+    /// Ajoute un fragment ; rend le contexte (non vérifié) quand tous les fragments sont arrivés.
+    pub fn push(&mut self, c: ContextChunk) -> Option<mesh_core::SignedContext> {
+        let max_chunks = (mesh_core::MAX_CONTEXT_BYTES + 256).div_ceil(CONTEXT_CHUNK_BYTES) as u16;
+        if c.total == 0 || c.total > max_chunks || c.index >= c.total || c.data.0.len() > CONTEXT_CHUNK_BYTES {
+            return None;
+        }
+        if c.version != self.version || c.total != self.total {
+            if c.version < self.version {
+                return None;
+            }
+            *self = Self { version: c.version, total: c.total, parts: Default::default() };
+        }
+        self.parts.insert(c.index, c.data.0);
+        if self.parts.len() < usize::from(self.total) {
+            return None;
+        }
+        let bytes: Vec<u8> = std::mem::take(&mut self.parts).into_values().flatten().collect();
+        self.total = 0;
+        from_cbor(&bytes).ok()
+    }
+}
+
+/// Encode un fragment de contexte (diffusion pair à pair).
+pub fn encode_context_chunk(identity: &DeviceIdentity, sender: NodeId, ts_ms: u64, c: &ContextChunk) -> Result<Vec<u8>> {
+    encode_with(identity, sig_context::CONTROL, sender, ts_ms, &Message::ContextChunk(c.clone()))
+}
+
+pub fn open_context_chunk(packet: &[u8], now_ms: u64) -> Result<ContextChunk> {
+    let (_env, msg) = open_envelope(packet, now_ms)?;
+    let Message::ContextChunk(c) = msg else {
+        return Err(ProtoError::Decode("ContextChunk attendu".into()));
+    };
+    Ok(c)
 }
 
 /// Offre de sortie Internet annoncée dans le Hello (Contrats v12).
@@ -569,6 +645,7 @@ mod tests {
             relay_clients: vec![],
             relay_url: None,
             exit: None,
+            ctx_version: None,
         })
     }
 
@@ -854,5 +931,39 @@ mod tests {
         let jr = encode_join_response(&auth, anode, 10_000, &JoinResult { bundle: None, error: None }).unwrap();
         assert!(open_renew_response(&jr, &auth.public(), 10_000).is_err());
         assert!(matches!(open_renew_response(&pkt, &auth.public(), 10_000 + MAX_CLOCK_SKEW_MS + 1), Err(ProtoError::Stale)));
+    }
+
+    #[test]
+    fn contexte_fragmente_puis_reassemble_et_hello_ancien_sans_champ() {
+        let (authority, mesh, _node, _cert, _id) = setup();
+        let members: Vec<mesh_core::ContextMember> = (0..60u8)
+            .map(|i| mesh_core::ContextMember {
+                node_id: NodeId([i; 16]),
+                name: format!("membre-{i}"),
+                mesh_ip: std::net::Ipv4Addr::new(10, 73, 0, i + 2),
+                identity_key: Key32([i; 32]),
+                roles: vec!["member".into()],
+                serial: 1,
+            })
+            .collect();
+        let ctx = mesh_core::MeshContext { mesh: mesh.clone(), version: 3, issued_at: 9, members, crl_version: 0, crl: None, voters: vec![], entry_points: Default::default() };
+        let signed = mesh_crypto::sign_context(&authority, &ctx).unwrap();
+        let chunks = split_context(&signed, 3);
+        assert!(chunks.len() > 3, "le contexte doit tenir sur plusieurs fragments");
+        let mut asm = ContextAssembler::default();
+        let mut got = None;
+        for c in chunks.iter().rev() {
+            // l'ordre d'arrivée n'importe pas
+            got = asm.push(c.clone()).or(got);
+        }
+        let back = got.expect("contexte reconstitué");
+        assert_eq!(mesh_crypto::verify_context(&mesh, &back).unwrap().members.len(), 60);
+        // fragment hors bornes
+        assert!(asm.push(ContextChunk { version: 9, index: 5, total: 2, data: ByteBuf(vec![]) }).is_none());
+        // un Hello 0.4.x (sans ctx_version) se décode avec `None`
+        let (_a, _m, _n, cert, _) = setup();
+        let h = hello(cert);
+        let Message::Hello(h) = h else { unreachable!() };
+        assert!(h.ctx_version.is_none());
     }
 }
