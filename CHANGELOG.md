@@ -10,6 +10,11 @@ Versions [semver](https://semver.org/lang/fr/) : un tag `vX.Y.Z` publie la relea
 
 ## Non publié
 
+## 0.6.1 — 2026-11-25
+
+- **Correctif : un renouvellement de certificat produisait 4 certificats.** La demande partait vers toutes les adresses connues de toutes les répliques d'autorité, et chaque réplique qui répondait émettait un certificat (4 entrées Raft par démarrage d'un VPN Android). Une seule adresse est visée par essai, à tour de rôle ; le recul exponentiel (5 s, doublé) assure les essais suivants. Test : une seule demande par essai.
+- **Android : le VPN se relance seul après un redémarrage de l'appareil ou une mise à jour de l'application** s'il était actif (préférence `want_up`, remise à faux par « Déconnecter » ou quand un autre VPN prend la main), et si l'autorisation VPN est déjà accordée. Testé sur la tablette : réinstallation, VPN relancé par `MY_PACKAGE_REPLACED`, pairs joignables.
+
 ## 0.6.0 — 2026-11-25
 
 - **Console d'administration réservée au réseau local** (Contrats v17) : `https://mesh.priv.mortier.live/` (nom interne seulement, jamais par le tunnel). Carte du mesh (topologie diffusée, chemins LAN / Internet / relais), liste des nœuds (en ligne, rôles, chemin, RTT), sorties Internet, invitations (QR et lien, durée, nombre d'utilisations, droit d'inviter), rôles `invite` et `exit` à accorder ou retirer, révocation d'un appareil. Servie par chaque réplique d'autorité sur l'IP du pod (`MESH_CONSOLE_ADDR`, port 8084, jamais l'IP mesh) ; refus des requêtes venues du tunnel (`Cf-Connecting-Ip`) ou d'une source du mesh ; en-tête anti-CSRF sur les écritures. Sonde Gatus.

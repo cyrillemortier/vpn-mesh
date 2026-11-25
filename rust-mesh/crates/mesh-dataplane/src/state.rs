@@ -108,6 +108,8 @@ pub struct State {
     self_revoked: Option<String>,
     renew_next: Instant,
     renew_backoff: u64,
+    /// Rang de l'adresse visée par la prochaine demande de renouvellement (une adresse par essai, à tour de rôle).
+    renew_rr: usize,
     /// Relais (Contrats v8) : adresse virtuelle -> nœud, nœud -> adresse virtuelle, connexion WSS établie.
     relay_addrs: HashMap<SocketAddr, NodeId>,
     relay_eps: HashMap<NodeId, SocketAddr>,
@@ -270,6 +272,7 @@ impl State {
             self_revoked,
             renew_next: Instant::now(),
             renew_backoff: RENEW_BACKOFF_MIN,
+            renew_rr: 0,
             relay_addrs: HashMap::new(),
             relay_eps: HashMap::new(),
             relay_up: false,
@@ -977,10 +980,12 @@ impl State {
         let ts = self.next_ts();
         match mesh_proto::encode_renew_request(&self.identity, self.node_id, ts, &self.own_cert) {
             Ok(pkt) => {
-                info!("certificat bientôt expiré : demande de renouvellement");
-                for t in targets {
-                    io.udp(t, &pkt);
-                }
+                // Une seule adresse par essai (à tour de rôle ; l'essai suivant suit le recul exponentiel) : chaque
+                // réplique d'autorité qui répond émet un certificat, et viser toutes les adresses en produisait 4 à la fois.
+                let t = targets[self.renew_rr % targets.len()];
+                self.renew_rr = self.renew_rr.wrapping_add(1);
+                info!(%t, "demande de renouvellement du certificat");
+                io.udp(t, &pkt);
             }
             Err(e) => debug!(error = %e, "encode renew"),
         }
@@ -2585,6 +2590,8 @@ mod tests {
             b.io.udp.iter().any(|(d, p)| *d == a.addr && mesh_proto::peek_kind(p) == Some(mesh_proto::Kind::RenewRequest)),
             "demande de renouvellement envoyée à l'autorité"
         );
+        // une seule demande par essai (chaque réplique qui répond émettrait un certificat)
+        assert_eq!(b.io.udp.iter().filter(|(_, p)| mesh_proto::peek_kind(p) == Some(mesh_proto::Kind::RenewRequest)).count(), 1);
         pump(&mut a, &mut b);
         assert_eq!(b.st.own_serial(), 2, "nouveau certificat en service");
         assert_eq!(b.st.status().cert_serial, 2);

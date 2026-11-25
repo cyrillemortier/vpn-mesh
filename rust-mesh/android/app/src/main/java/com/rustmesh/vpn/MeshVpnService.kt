@@ -35,6 +35,7 @@ class MeshVpnService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            Settings.setWantUp(this, false)
             stopMesh()
             stopSelf()
             return START_NOT_STICKY
@@ -50,6 +51,7 @@ class MeshVpnService : VpnService() {
             stopSelf()
             return START_NOT_STICKY
         }
+        Settings.setWantUp(this, true)
         return START_STICKY
     }
 
@@ -176,6 +178,8 @@ class MeshVpnService : VpnService() {
     }
 
     override fun onRevoke() {
+        // Un autre VPN a pris la main (ou l'utilisateur a coupé le VPN dans les réglages) : ne pas le relancer seul.
+        Settings.setWantUp(this, false)
         stopMesh()
         stopSelf()
     }
