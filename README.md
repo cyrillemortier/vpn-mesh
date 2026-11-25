@@ -57,3 +57,12 @@ base64 -w0 rust-mesh/.cache/android-build/home/.android/debug.keystore; echo    
 ```
 
 La valeur est rangée dans **Vaultwarden** (compte homelab@, élément « rust-mesh keystore APK (debug) », valeur sur une seule ligne dans les notes) avec le champ personnalisé `sync-targets` = `gitea:homelab-vpn:ANDROID_KEYSTORE_B64=notes` : le réconciliateur `vault-secrets-sync` (homelab-k8s) écrit le secret Gitea Actions à chaque passage. Ne pas saisir le secret à la main dans Gitea (il serait écrasé). Tout futur dépôt qui construit un APK ajoute sa propre ligne `gitea:<dépôt>:ANDROID_KEYSTORE_B64=notes`. Secrets optionnels, si le keystore n'est pas le debug standard : `ANDROID_KEYSTORE_PASSWORD` (défaut `android`), `ANDROID_KEY_ALIAS` (défaut `androiddebugkey`), `ANDROID_KEY_PASSWORD` (défaut : mot de passe du keystore). Le keystore est décodé dans un fichier temporaire hors dépôt puis copié dans un conteneur éphémère qui re-signe l'APK avec `apksigner` : il n'entre dans aucune couche d'image. Le journal CI affiche l'empreinte SHA-256 du signataire ; la release échoue si un keystore est fourni et que l'empreinte diffère de `ANDROID_CERT_SHA256` (déclarée dans `release.yml`). Sans le secret (forks), le comportement reste celui d'avant. Versions : [CHANGELOG.md](CHANGELOG.md).
+
+## Licence
+
+Copyright (C) 2026 Cyrille Mortier.
+
+Ce programme est un logiciel libre : vous pouvez le redistribuer et/ou le modifier selon les termes de la
+[GNU General Public License](LICENSE) publiée par la Free Software Foundation, version 3 de la licence, ou
+(à votre choix) toute version ultérieure (`GPL-3.0-or-later`). Il est distribué SANS AUCUNE GARANTIE.
+Les dépendances gardent leur propre licence (MIT, Apache-2.0, BSD-3-Clause : compatibles avec la GPL v3).
