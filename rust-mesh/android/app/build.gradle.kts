@@ -11,8 +11,8 @@ android {
         applicationId = "com.rustmesh.vpn"
         minSdk = 26
         targetSdk = 35
-        versionCode = 20
-        versionName = "0.7.0"
+        versionCode = 21
+        versionName = "0.7.1"
         // Les .so Rust sont dans src/main/jniLibs (cargo ndk -o ...)
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
     }
