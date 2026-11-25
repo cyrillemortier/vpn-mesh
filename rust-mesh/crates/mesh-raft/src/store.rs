@@ -134,8 +134,31 @@ impl Inner {
 
 impl RaftLogReader<TC> for Store {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + Send>(&mut self, range: RB) -> Result<Vec<Entry<TC>>, StorageError<Nid>> {
-        Ok(self.lock().p.log.range(range).map(|(_, e)| e.clone()).collect())
+        Ok(entries_in(&self.lock().p.log, range))
     }
+}
+
+/// Entrées du journal dans `range`, sans jamais paniquer : `BTreeMap::range` panique (btree/search.rs) quand le début
+/// dépasse la fin, ou quand les deux bornes sont égales et exclues. Openraft produit de telles bornes quand un apprenant
+/// qui vient d'être ajouté réclame des entrées en deçà du dernier index purgé (journal compacté par un instantané) :
+/// l'intervalle vide est alors la réponse correcte, l'apprenant recevra l'instantané.
+fn entries_in<RB: RangeBounds<u64>>(log: &BTreeMap<u64, Entry<TC>>, range: RB) -> Vec<Entry<TC>> {
+    use std::ops::Bound::{Excluded, Included, Unbounded};
+    let start = match range.start_bound() {
+        Included(s) => *s,
+        Excluded(s) => s.saturating_add(1),
+        Unbounded => 0,
+    };
+    let end_incl = match range.end_bound() {
+        Included(e) => *e,
+        Excluded(0) => return Vec::new(),
+        Excluded(e) => *e - 1,
+        Unbounded => u64::MAX,
+    };
+    if start > end_incl {
+        return Vec::new();
+    }
+    log.range(start..=end_incl).map(|(_, e)| e.clone()).collect()
 }
 
 impl RaftSnapshotBuilder<TC> for Store {
@@ -265,5 +288,46 @@ impl RaftStorage<TC> for Store {
     async fn get_current_snapshot(&mut self) -> Result<Option<Snapshot<TC>>, StorageError<Nid>> {
         let g = self.lock();
         Ok(g.p.snapshot.as_ref().map(|(m, d)| Snapshot { meta: m.clone(), snapshot: Box::new(Cursor::new(d.clone())) }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ops::Bound;
+
+    fn log_de(indices: &[u64]) -> BTreeMap<u64, Entry<TC>> {
+        indices.iter().map(|i| (*i, Entry { log_id: LogId { leader_id: openraft::LeaderId { term: 1, node_id: 1 }, index: *i }, payload: EntryPayload::Blank })).collect()
+    }
+
+    #[test]
+    fn intervalles_degeneres_sans_panique() {
+        // Journal compacté : les entrées 1..=10 sont purgées, il reste 11..=15.
+        let log = log_de(&[11, 12, 13, 14, 15]);
+        let idx = |r: Vec<Entry<TC>>| r.iter().map(|e| e.log_id.index).collect::<Vec<_>>();
+        assert_eq!(idx(entries_in(&log, 11..14)), vec![11, 12, 13]);
+        assert_eq!(idx(entries_in(&log, 12..=13)), vec![12, 13]);
+        assert_eq!(idx(entries_in(&log, ..)), vec![11, 12, 13, 14, 15]);
+        // Début au-delà de la fin (apprenant en deçà de la purge) : vide, pas de panique.
+        assert!(entries_in(&log, (Bound::Included(5), Bound::Excluded(3))).is_empty());
+        assert!(entries_in(&log, (Bound::Included(20), Bound::Excluded(10))).is_empty());
+        // Bornes égales et exclues (panique « range start and end are equal and excluded »).
+        assert!(entries_in(&log, (Bound::Excluded(12), Bound::Excluded(12))).is_empty());
+        assert!(entries_in(&log, (Bound::Included(0), Bound::Excluded(0))).is_empty());
+        assert!(entries_in(&log, (Bound::Excluded(14), Bound::Included(14))).is_empty());
+        assert!(entries_in(&log, (Bound::Included(u64::MAX), Bound::Unbounded)).is_empty());
+    }
+
+    #[tokio::test]
+    async fn lecteur_du_magasin_apres_purge_sans_panique() {
+        let dir = std::env::temp_dir().join("mesh-raft-store-test");
+        let mut st = Store::memory(&dir);
+        {
+            let mut g = st.lock();
+            g.p.log = log_de(&[11, 12, 13]);
+            g.p.last_purged = Some(LogId { leader_id: openraft::LeaderId { term: 1, node_id: 1 }, index: 10 });
+        }
+        assert!(st.try_get_log_entries((Bound::Included(8), Bound::Excluded(3))).await.unwrap().is_empty());
+        assert_eq!(st.try_get_log_entries(10..13).await.unwrap().len(), 2);
     }
 }
