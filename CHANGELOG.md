@@ -10,6 +10,8 @@ Versions [semver](https://semver.org/lang/fr/) : un tag `vX.Y.Z` publie la relea
 
 ## Non publié
 
+- Console : page élargie (1280 px) et boutons du tableau des nœuds plus compacts, le tableau ne déborde plus.
+
 ## 0.6.2 — 2026-11-25
 
 - **Correctif : un pod d'autorité relancé perdait ses rôles accordés** (`exit`, `invite`) : à chaque mise à jour du StatefulSet, le pod repart sans état avec une nouvelle identité ; l'admission par jeton lui donnait `member, authority` seulement, et `rust-mesh-0` cessait d'offrir la sortie Internet. La nouvelle identité reprend maintenant les rôles `exit` et `invite` de la dernière identité du même nom de pod. Test : pod relancé qui garde `exit`, l'autre pod non touché.

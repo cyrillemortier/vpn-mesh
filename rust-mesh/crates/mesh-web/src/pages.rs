@@ -128,7 +128,7 @@ pub fn landing() -> String {
 pub fn console_page() -> String {
     page(
         "Console du mesh",
-        r##"<h1 id="t">Console du mesh</h1><p class="mut" id="sub">chargement…</p>
+        r##"<style>main{max-width:1280px}td .sec{padding:3px 8px}</style><h1 id="t">Console du mesh</h1><p class="mut" id="sub">chargement…</p>
 <div class="card"><h2>Inviter un appareil</h2>
 <div class="row"><label>Validité<br><select id="ttl"><option value="900">15 min</option><option value="3600" selected>1 h</option><option value="86400">1 jour</option><option value="604800">7 jours</option></select></label>
 <label>Utilisations<br><input id="uses" type="number" min="1" max="20" value="1" style="width:6em"></label>
