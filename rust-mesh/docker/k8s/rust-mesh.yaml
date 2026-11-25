@@ -193,7 +193,7 @@ spec:
                   app: rust-mesh
       containers:
         - name: rust-mesh
-          image: harbor.nuc.mortier.live/homelab/rust-mesh:0.5.4
+          image: harbor.nuc.mortier.live/homelab/rust-mesh:0.5.6
           imagePullPolicy: IfNotPresent
           env:
             - name: MESH_NODE_NAME
@@ -264,6 +264,10 @@ spec:
             - name: MESH_RAFT_REPLICAS
               value: "3"
             # Nœud de sortie : offert dès que `mesh grant <pod> exit` a été fait (rechargement à chaud du certificat).
+            # Politique du réseau : rôles donnés par défaut à un appareil enrôlé par code (member, invite
+            # seulement ; exit et authority s'accordent un par un avec `mesh grant`). Contrats v16.
+            - name: MESH_DEFAULT_ROLES
+              value: "member,invite"
             - name: MESH_EXIT_NODE
               value: "on"
             - name: RUST_LOG

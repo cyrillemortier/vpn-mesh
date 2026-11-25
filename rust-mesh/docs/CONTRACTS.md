@@ -21,6 +21,7 @@
 | [v13](#contrats-v13-quorum-en-mémoire-contexte-du-mesh-promotion-des-votants-frost-050) | quorum en mémoire, contexte du mesh partagé, promotion des votants, FROST et parts de secours | 0.5.0 |
 | [v14](#contrats-v14-admission-kubernetes-des-pods-par-jeton-de-compte-de-service-051) | admission Kubernetes des pods par jeton de compte de service (sans secret stocké) | 0.5.1 |
 | [v15](#contrats-v15-ancre-publique-du-mesh-quorum-perdu-disponibilité-et-mise-à-jour-progressive-053) | ancre publique du mesh (ConfigMap), quorum perdu sans nouveau mesh, `mesh ready`, mise à jour progressive | 0.5.3 |
+| [v16](#contrats-v16-rôles-par-défaut-du-réseau-et-renouvellement-android-055056) | rôles par défaut du réseau (`MESH_DEFAULT_ROLES`), renouvellement du certificat Android à chaque démarrage | 0.5.5, 0.5.6 |
 
 
 Ce document fige les API publiques entre crates pour permettre un développement
@@ -1114,3 +1115,12 @@ Dès qu'un mesh existe, le **leader Raft** écrit (création seule, jamais d'éc
 - Une perte volontaire de l'ancre (suppression du ConfigMap) est irréversible pour les appareils déjà enrôlés. Toute personne ayant `delete configmaps` dans l'espace de noms peut la déclencher : à restreindre.
 - Les pods 1 et 2, relancés seuls alors que le fondateur est en `recovery`, attendent aussi (aucune réplique ne porte de mesh).
 - Tests : `mesh-raft` (`store::tests::intervalles_degeneres_sans_panique`, `lecteur_du_magasin_apres_purge_sans_panique`, `node::tests::metriques_simulees_vers_position`, `mise_a_jour_progressive_une_replique_a_la_fois_garde_le_meme_mesh` : 3 répliques relancées une à une, même `mesh_id`, état et contexte conservés), `mesh-daemon` (`le_fondateur_ne_fonde_jamais_quand_l_ancre_existe_sans_replique`, `sans_ancre_le_fondateur_fonde_puis_le_leader_ecrit_l_ancre`, `un_pod_refuse_un_mesh_qui_ne_correspond_pas_a_l_ancre`, `k8s_anchor::tests`), `mesh-ipc` (`pret_seulement_une_fois_rattrape`, `la_disponibilite_suit_l_etat_du_demon_et_du_quorum`).
+
+# Contrats v16 : rôles par défaut du réseau et renouvellement Android (0.5.5, 0.5.6)
+
+- **Politique du réseau** : `MESH_DEFAULT_ROLES` sur les répliques d'autorité (liste séparée par des virgules), tenue dans le manifeste GitOps du mesh, donc propre à chaque réseau. Seuls `member` et `invite` sont acceptés (autres valeurs ignorées avec un avertissement) : `exit` et `authority` s'accordent un par un (`mesh grant`). Mesh `homelab` : `member,invite` (tout appareil enrôlé peut inviter).
+- Rôles d'un appareil enrôlé par code (portail, `mesh invite --qr`, bouton « Inviter » d'Android) : `member`, plus `invite` si le code le donne (`--can-invite`, administrateurs) **ou** si la politique du réseau le donne. Le CLI `mesh admit` et l'admission des pods k8s ne sont pas concernés.
+- Les appareils déjà enrôlés ne changent pas : `mesh grant <nœud> invite`, pris en compte au renouvellement.
+- **Android** (0.5.5) : le moteur demande un renouvellement du certificat (`EngineCmd::RenewNow`) à chaque démarrage du VPN ; le certificat renouvelé est enregistré (`persist`). Un rôle accordé après l'enrôlement arrive donc à la reconnexion suivante.
+- Plus tard : étiquettes (tags) par appareil dans les réglages du réseau, rôles par étiquette.
+

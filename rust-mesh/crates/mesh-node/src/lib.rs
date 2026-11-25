@@ -907,10 +907,44 @@ pub fn admit_portal(
     if body.name.is_empty() || body.name.len() > 64 {
         bail!("nom de nœud invalide");
     }
-    let roles = if invite { vec!["member".to_string(), mesh_core::ROLE_INVITE.to_string()] } else { vec![] };
+    let roles = enroll_roles(invite, &default_enroll_roles());
     let (bundle, crl) = admit_body(authority_dir, &body, &AdmitOptions { owner: Some(owner), roles, ..Default::default() })?;
     let cert = mesh_crypto::verify_cert(&bundle.mesh.authority_key, &bundle.mesh.mesh_id, &bundle.cert, mesh_core::now_secs())?;
     Ok((cert, bundle, crl))
+}
+
+/// Variable d'environnement des répliques d'autorité : rôles donnés par défaut à un appareil
+/// enrôlé par code (politique propre au réseau, tenue dans le manifeste GitOps ; Contrats v16).
+pub const DEFAULT_ROLES_ENV: &str = "MESH_DEFAULT_ROLES";
+
+/// Rôles autorisés dans la politique par défaut : jamais `exit` ni `authority` (accordés un par un).
+const DEFAULT_ROLES_ALLOWED: [&str; 2] = ["member", mesh_core::ROLE_INVITE];
+
+/// Analyse `MESH_DEFAULT_ROLES` (`member,invite`…) : rôles inconnus ou non autorisés ignorés.
+pub fn parse_default_roles(v: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for r in v.split(',').map(str::trim).filter(|r| !r.is_empty()) {
+        if !DEFAULT_ROLES_ALLOWED.contains(&r) {
+            tracing::warn!(role = r, "{DEFAULT_ROLES_ENV} : rôle ignoré (seuls member et invite sont permis par défaut)");
+        } else if !out.iter().any(|x| x == r) {
+            out.push(r.to_string());
+        }
+    }
+    out
+}
+
+fn default_enroll_roles() -> Vec<String> {
+    std::env::var(DEFAULT_ROLES_ENV).map(|v| parse_default_roles(&v)).unwrap_or_default()
+}
+
+/// Rôles d'un appareil enrôlé par code : `member` toujours, `invite` si le code le donne
+/// (`--can-invite`) ou si la politique du réseau le donne par défaut.
+fn enroll_roles(code_grants_invite: bool, defaults: &[String]) -> Vec<String> {
+    let mut roles = vec!["member".to_string()];
+    if code_grants_invite || defaults.iter().any(|r| r == mesh_core::ROLE_INVITE) {
+        roles.push(mesh_core::ROLE_INVITE.to_string());
+    }
+    roles
 }
 
 // ---------------------------------------------------------------------------
@@ -2221,6 +2255,18 @@ mod tests {
         let link = parse_join_url(&format!("https://pub.test/j/ABC#ak={ak}")).unwrap();
         let (_, calls, _) = run_plan(&link, |_| None);
         assert_eq!(calls, vec![publ.to_string()]);
+    }
+
+    #[test]
+    fn roles_par_defaut_du_reseau() {
+        assert_eq!(parse_default_roles(" member , invite,invite"), vec!["member", "invite"]);
+        // exit et authority ne sont jamais donnés par défaut
+        assert_eq!(parse_default_roles("member,exit,authority,admin"), vec!["member"]);
+        assert!(parse_default_roles("").is_empty());
+        let inv = parse_default_roles("member,invite");
+        assert_eq!(enroll_roles(false, &[]), vec!["member"]);
+        assert_eq!(enroll_roles(false, &inv), vec!["member", "invite"]);
+        assert_eq!(enroll_roles(true, &[]), vec!["member", "invite"]);
     }
 
     #[test]

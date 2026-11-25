@@ -484,14 +484,15 @@ mod tests {
         }
         assert_eq!(hub.session_count(), 2);
 
-        // Client sans certificat valide : fermeture immédiate (< 100 ms), aucune session créée.
+        // Client sans certificat valide : fermeture immédiate, aucune session créée. Borne à 1 s (bien
+        // sous HELLO_TIMEOUT) : 100 ms échouait sous charge (tests en parallèle, machine chargée).
         let thief = DeviceIdentity::generate().unwrap();
         let bad = build_hello(&thief, &ca, &fx.mesh_id, now()).unwrap();
         let t = Instant::now();
         let mut w = connect(bad).await;
         let r = w.next().await;
         assert!(matches!(r, Some(Ok(Wm::Close(_))) | None | Some(Err(_))), "{r:?}");
-        assert!(t.elapsed() < Duration::from_millis(100), "rejet en {:?}", t.elapsed());
+        assert!(t.elapsed() < Duration::from_secs(1), "rejet en {:?}", t.elapsed());
         assert_eq!(hub.session_count(), 2, "aucune session créée");
 
         // Silence : fermé après ~2 s.

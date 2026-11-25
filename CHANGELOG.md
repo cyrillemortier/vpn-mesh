@@ -10,6 +10,11 @@ Versions [semver](https://semver.org/lang/fr/) : un tag `vX.Y.Z` publie la relea
 
 ## Non publié
 
+## 0.5.6 — 2026-11-25
+
+- **Rôles par défaut du réseau** (Contrats v16) : `MESH_DEFAULT_ROLES` sur les répliques d'autorité (manifeste GitOps, donc propre à chaque mesh). Seuls `member` et `invite` sont permis ; `exit` et `authority` restent accordés un par un. Mesh `homelab` : `member,invite`, tout appareil enrôlé par code peut inviter à son tour (règle du propriétaire). Étiquettes par appareil : plus tard.
+- Test du relais WSS : borne du rejet immédiat portée de 100 ms à 1 s (échouait sous charge ; reste bien sous `HELLO_TIMEOUT` de 2 s).
+
 ## 0.5.5 — 2026-11-25
 
 Client Android seulement (pas de changement côté k3s, qui reste en 0.5.4).
