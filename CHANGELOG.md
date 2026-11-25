@@ -10,6 +10,8 @@ Versions [semver](https://semver.org/lang/fr/) : un tag `vX.Y.Z` publie la relea
 
 ## Non publié
 
+- **URL de relais suivie depuis l'autorité** (contrats v24) : un appareil enrôlé par l'ancien nom `mesh.mortier.live` reprend l'URL de relais annoncée par l'autorité (`<uuid>.mortier.live`) et redémarre son client relais à chaud. Préalable au retrait des alias `mesh.*` demandé par le propriétaire. Manifeste de référence : `MESH_PUBLIC_URL` / `MESH_PRIVATE_URL` sur les noms `<uuid>`.
+
 - **Chemins directs : underlay IPv6 et diagnostic NAT** (contrats v22, 0.7.1) : le socket UDP du moteur est double pile (`[::]`, `IPV6_V6ONLY=0`, repli IPv4 seul ; Android : même socket, toujours protégé par `VpnService.protect`) ; les adresses IPv6 **globales** de l'underlay (ni lien local, ni ULA, ni adresses du mesh) sont publiées comme candidats dans le Hello et essayées en parallèle de l'IPv4 ; un Hello authentifié reçu en IPv6 fait passer le pair en IPv6 (IPv6 direct > IPv4 direct > relais, le LAN restant premier). Le NAT IPv4 est classé d'après l'adresse vue par chaque pair (`aucun`, `indépendant`, `dépendant`, `inconnu`), annoncé dans le Hello (`nat`, optionnel) et exposé dans le statut (`nat_type`, `public_endpoints`), `mesh status`, la page de statut et la console. Perçage : sondage du direct avec recul exponentiel borné (2 s à 60 s) tant qu'un pair reste sur le relais, prédiction de port bornée (64 ports) seulement quand nous sommes indépendants et le pair dépendant, changement de réseau détecté en 5 s (endpoints observés et NAT réinitialisés, sondages relancés). Compatible 0.7.0 : champs `serde(default)`.
 
 ## 0.7.0 — 2026-11-25

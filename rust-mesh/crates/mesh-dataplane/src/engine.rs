@@ -215,10 +215,9 @@ impl Engine {
                         let mut io = NetIo { udp: &udp, udp_v6, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref() };
                         state.on_timer(&mut out_buf, &mut io);
                         // Contrats v9 : URL de relais apprise de l'autorité -> démarrage à chaud du client WSS.
-                        if let Some(u) = state.take_learned_relay_url()
-                            && wss.is_none()
-                        {
-                            info!(url = %u, "client relais WSS démarré (URL apprise)");
+                        // Contrats v24 : nouvelle URL alors qu'un client tourne -> on le remplace (l'ancien est arrêté en sortant de portée).
+                        if let Some(u) = state.take_learned_relay_url() {
+                            info!(url = %u, remplace = wss.is_some(), "client relais WSS démarré (URL apprise)");
                             wss = Some(WssClient::start(wss_mk(u), wss_in_tx.clone()));
                         }
                         state.set_relay_up(relay_hub.is_some() || wss.as_ref().is_some_and(|w| *w.up.borrow()));

@@ -423,10 +423,12 @@ impl State {
         self.learned_relay_url.take()
     }
 
-    /// Contrats v9 : un nœud sans `relay_url` retient celle que l'AUTORITÉ annonce dans son Hello (jamais celle d'un autre pair).
+    /// Contrats v9 : un nœud retient l'URL de relais que l'AUTORITÉ annonce dans son Hello (jamais celle d'un autre pair).
+    /// Contrats v24 : elle remplace aussi une URL différente déjà enregistrée (écrite à l'enrôlement d'après l'hôte du
+    /// lien) : l'autorité fait foi pour son nom public, ce qui permet de retirer un ancien nom (alias `mesh.*`).
     fn learn_relay_url(&mut self, sender_is_authority: bool, url: Option<&str>) {
         let Some(u) = url else { return };
-        if self.relay_url.is_some() || !sender_is_authority || !valid_relay_url(u) {
+        if !sender_is_authority || !valid_relay_url(u) || self.relay_url.as_deref() == Some(u) {
             return;
         }
         if let Some(p) = &self.persist
@@ -434,7 +436,7 @@ impl State {
         {
             warn!(error = %e, "relay_url apprise de l'autorité : écriture impossible");
         }
-        info!(url = %u, "URL de relais apprise de l'autorité");
+        info!(url = %u, ancienne = ?self.relay_url, "URL de relais apprise de l'autorité");
         self.relay_url = Some(u.to_string());
         self.learned_relay_url = Some(u.to_string());
     }
@@ -2312,17 +2314,26 @@ mod tests {
         assert_eq!(b.st.take_learned_relay_url().as_deref(), Some(url));
         assert!(b.st.take_learned_relay_url().is_none());
         assert_eq!(*rec.0.lock().unwrap(), vec![url.to_string()]);
-        // déjà une URL : une autre annonce ne la remplace pas
-        b.st.learn_relay_url(true, Some("wss://autre.example/relay"));
+        // même URL annoncée de nouveau : rien à faire
+        b.st.learn_relay_url(true, Some(url));
+        assert!(b.st.take_learned_relay_url().is_none());
         assert_eq!(rec.0.lock().unwrap().len(), 1);
+        // l'autorité change de nom public : la nouvelle URL remplace l'ancienne (contrats v24)
+        b.st.learn_relay_url(true, Some("wss://autre.example/relay"));
+        assert_eq!(b.st.take_learned_relay_url().as_deref(), Some("wss://autre.example/relay"));
+        assert_eq!(rec.0.lock().unwrap().len(), 2);
     }
 
-    /// Un nœud qui a déjà une `relay_url` (config) ne la remplace pas.
+    /// Contrats v24 : une `relay_url` enregistrée (ancien nom, ex. alias retiré) est remplacée par celle de l'autorité.
     #[test]
-    fn url_de_relais_configuree_prime() {
+    fn url_de_relais_enregistree_remplacee_par_l_autorite() {
         let (_a, mut b, _auth, _mesh) = mk_full(None);
-        b.st.relay_url = Some("wss://config.example/relay".into());
+        b.st.relay_url = Some("wss://ancien.example/relay".into());
         b.st.learn_relay_url(true, Some("wss://mesh.example.org/relay"));
+        assert_eq!(b.st.take_learned_relay_url().as_deref(), Some("wss://mesh.example.org/relay"));
+        assert_eq!(b.st.relay_url.as_deref(), Some("wss://mesh.example.org/relay"));
+        // un pair ordinaire ne peut pas la changer
+        b.st.learn_relay_url(false, Some("wss://pirate.example/relay"));
         assert!(b.st.take_learned_relay_url().is_none());
     }
 
