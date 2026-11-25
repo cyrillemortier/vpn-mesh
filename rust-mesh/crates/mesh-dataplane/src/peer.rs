@@ -175,6 +175,10 @@ pub struct Peer {
     /// Type de NAT annoncé par le pair (Contrats v22) et planification des sondages directs (recul exponentiel).
     pub nat: crate::nat::NatKind,
     pub probe: crate::nat::ProbeSchedule,
+    /// DNS partagés annoncés par ce pair et retenus (rôle `dns`, serveurs joignables, Contrats v25).
+    pub dns_share: Vec<mesh_core::dns::DnsRoute>,
+    /// Dernière annonce brute reçue (pour ne journaliser les refus qu'à chaque changement).
+    pub dns_share_raw: Vec<mesh_core::dns::DnsRoute>,
 }
 
 /// Initiation de handshake WireGuard (type 1, 148 octets).
@@ -206,6 +210,8 @@ impl Peer {
             direct_init_at: std::cell::Cell::new(None),
             nat: crate::nat::NatKind::Inconnu,
             probe: crate::nat::ProbeSchedule::default(),
+            dns_share: Vec::new(),
+            dns_share_raw: Vec::new(),
         }
     }
 

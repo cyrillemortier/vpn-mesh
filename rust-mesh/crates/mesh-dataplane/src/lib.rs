@@ -1,6 +1,7 @@
 //! Moteur de données userspace : WireGuard (boringtun) + plan de contrôle Hello.
 
 pub mod dns;
+pub mod dnsshare;
 mod engine;
 pub mod exit;
 pub mod nat;
@@ -21,7 +22,7 @@ pub use engine::Engine;
 pub use exit::{ExitRouting, ExitSelection};
 pub use mesh_proto::ExitOffer;
 pub use relay::RelayOut;
-pub use status::{Edge, ExitNodeStatus, PeerStatus, Status, path_kind};
+pub use status::{Edge, ExitNodeStatus, PeerStatus, SharedDnsStatus, Status, path_kind};
 
 pub struct EngineConfig {
     pub mesh: mesh_core::MeshParams,
@@ -142,6 +143,9 @@ pub trait RouteSink: Send + Sync + 'static {
     fn set_routes(&self, routes: &[ipnet::Ipv4Net]);
     /// Route par défaut et DNS de la sortie choisie (Contrats v12). Par défaut : sans effet (Android : Kotlin).
     fn set_exit(&self, _routing: &ExitRouting) {}
+    /// Domaines des DNS partagés des pairs utilisés par ce moteur (Contrats v25), ensemble complet, trié ; appelé quand il change.
+    /// Par défaut : sans effet (Android : tout passe déjà par le résolveur du moteur).
+    fn set_dns_domains(&self, _domains: &[String]) {}
 }
 
 /// Appelé sur chaque socket TCP sortant du démon (relais WSS) AVANT la connexion : le socket doit contourner le

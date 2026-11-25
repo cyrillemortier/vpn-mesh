@@ -39,6 +39,10 @@ pub struct DnsConfig {
     pub relay: bool,
     /// Résolveurs du réseau sous-jacent fournis par l'application (Android), par ordre de préférence.
     pub upstream: Vec<IpAddr>,
+    /// DNS partagés annoncés par CE nœud (Contrats v25), tels que configurés : le moteur ne les émet que si le certificat a le rôle `dns`.
+    pub share: Vec<mesh_core::dns::DnsRoute>,
+    /// Utiliser les DNS partagés annoncés par les pairs (`node.toml` `dns_use_shared`, défaut vrai côté nœud).
+    pub use_shared: bool,
 }
 
 impl DnsConfig {

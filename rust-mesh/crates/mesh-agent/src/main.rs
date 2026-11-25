@@ -131,7 +131,7 @@ enum Cmd {
     Grant {
         /// node_id (complet ou préfixe d'au moins 4 caractères) ou nom du nœud
         target: String,
-        /// Rôle : `exit`, `invite` ou `authority`
+        /// Rôle : `exit`, `dns`, `invite` ou `authority`
         role: String,
         /// Retire le rôle au lieu de l'accorder
         #[arg(long)]
@@ -181,8 +181,39 @@ enum DnsCmd {
     },
     /// Coupe le DNS du mesh sur cet appareil (persisté, redémarre le moteur)
     Off,
-    /// Affiche l'état du DNS du mesh : activé, suffixe, adresse du résolveur
+    /// Affiche l'état du DNS du mesh : activé, suffixe, adresse du résolveur, DNS partagés reçus et annoncés
     Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// DNS partagés que CE nœud annonce aux autres (rôle `dns` requis : `mesh grant <nœud> dns`) ; persistant, effectif au
+    /// redémarrage du moteur (fait par la commande)
+    Share {
+        #[command(subcommand)]
+        cmd: ShareCmd,
+    },
+    /// Utiliser (on) ou ignorer (off) les DNS partagés annoncés par les autres nœuds (persistant, redémarre le moteur)
+    Shared {
+        /// `on` ou `off`
+        state: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ShareCmd {
+    /// Annonce que les noms finissant par <domaine> se résolvent auprès de ces serveurs (joignables par le mesh : IP mesh de ce
+    /// nœud ou IP d'une route qu'il annonce), ex. `mesh dns share add priv.mortier.live 192.168.60.200`
+    Add {
+        /// Domaine (`.` : DNS par défaut)
+        domain: String,
+        /// Serveurs DNS (adresses IPv4)
+        #[arg(required = true, num_args = 1..)]
+        servers: Vec<String>,
+    },
+    /// Retire l'annonce d'un domaine
+    Rm { domain: String },
+    /// Liste les DNS partagés configurés sur ce nœud et dit s'ils sont annoncés
+    List {
         #[arg(long)]
         json: bool,
     },
@@ -507,21 +538,92 @@ fn dns_cmd(ep: &str, cmd: DnsCmd) -> Result<()> {
         DnsCmd::Status { json } => {
             let st = ipc(ep, Request::Status)?.status.context("réponse sans statut")?.mesh.context("le mesh n'est pas démarré (`mesh up`)")?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "dns_enabled": st.dns_enabled, "dns_suffix": st.dns_suffix, "dns_ip": st.dns_ip }))?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "dns_enabled": st.dns_enabled, "dns_suffix": st.dns_suffix, "dns_ip": st.dns_ip,
+                        "dns_use_shared": st.dns_use_shared, "dns_shared": st.dns_shared, "dns_share_own": st.dns_share_own,
+                    }))?
+                );
             } else {
                 print!("{}", format_dns_status(&st));
             }
             Ok(())
         }
+        DnsCmd::Share { cmd } => match cmd {
+            ShareCmd::Add { domain, servers } => {
+                ipc(ep, Request::DnsShare { op: "add".into(), domain: Some(domain.clone()), servers })?;
+                eprintln!("DNS partagé « {domain} » enregistré, moteur redémarré. Il n'est annoncé que si ce nœud a le rôle `dns` (`mesh grant <nœud> dns`, puis `mesh renew`)");
+                eprintln!("et si chaque serveur est joignable par le mesh à travers ce nœud (`mesh dns share list` dit ce qui est annoncé).");
+                Ok(())
+            }
+            ShareCmd::Rm { domain } => {
+                ipc(ep, Request::DnsShare { op: "rm".into(), domain: Some(domain.clone()), servers: Vec::new() })?;
+                eprintln!("DNS partagé « {domain} » retiré.");
+                Ok(())
+            }
+            ShareCmd::List { json } => {
+                let st = ipc(ep, Request::Status)?.status.context("réponse sans statut")?.mesh.context("le mesh n'est pas démarré (`mesh up`)")?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "configured": st.dns_share_cfg, "announced": st.dns_share_own }))?);
+                } else {
+                    print!("{}", format_share_list(&st));
+                }
+                Ok(())
+            }
+        },
+        DnsCmd::Shared { state } => {
+            let on = match state.as_str() {
+                "on" => true,
+                "off" => false,
+                other => bail!("attendu `on` ou `off`, pas « {other} »"),
+            };
+            ipc(ep, Request::DnsShare { op: if on { "use-on" } else { "use-off" }.into(), domain: None, servers: Vec::new() })?;
+            eprintln!("DNS partagés du mesh {} sur cet appareil.", if on { "utilisés" } else { "ignorés" });
+            Ok(())
+        }
     }
+}
+
+fn servers_text(s: &[std::net::IpAddr]) -> String {
+    s.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
 }
 
 /// Texte de `mesh dns status`.
 fn format_dns_status(st: &mesh_dataplane::Status) -> String {
-    match (st.dns_enabled, st.dns_ip) {
+    let mut out = match (st.dns_enabled, st.dns_ip) {
         (true, Some(ip)) => format!("DNS du mesh : activé\nSuffixe      : {}\nRésolveur    : {ip}\nExemple      : ping {}.{}\n", st.dns_suffix, st.node_name.to_lowercase(), st.dns_suffix),
         _ => "DNS du mesh : désactivé (`mesh dns on` ; ou coupé pour tout le mesh par l'autorité : MESH_DNS=off)\n".to_string(),
+    };
+    out.push_str(&format!("DNS partagés des autres nœuds : {}\n", if st.dns_use_shared { "utilisés (`mesh dns shared off` pour les ignorer)" } else { "ignorés (`mesh dns shared on`)" }));
+    if st.dns_shared.is_empty() {
+        out.push_str("  Aucun DNS partagé reçu (un nœud avec le rôle `dns` en annonce : `mesh dns share add`).\n");
     }
+    for d in &st.dns_shared {
+        out.push_str(&format!("  {} -> {} ({}) : {}\n", d.domain, d.node, servers_text(&d.servers), if d.used { "utilisé" } else { "non utilisé" }));
+    }
+    if !st.dns_share_cfg.is_empty() {
+        out.push_str("DNS partagés annoncés par ce nœud :\n");
+        out.push_str(&format_share_list(st));
+    }
+    out
+}
+
+/// Texte de `mesh dns share list` : ce qui est configuré et si le moteur l'annonce.
+fn format_share_list(st: &mesh_dataplane::Status) -> String {
+    if st.dns_share_cfg.is_empty() {
+        return "Aucun DNS partagé configuré sur ce nœud (`mesh dns share add <domaine> <serveur>…`).\n".to_string();
+    }
+    let mut out = String::new();
+    for r in &st.dns_share_cfg {
+        let state = match st.dns_share_own.iter().find(|a| a.domain == r.domain) {
+            Some(a) if a.servers == r.servers => "annoncé".to_string(),
+            Some(a) => format!("annoncé en partie ({})", servers_text(&a.servers)),
+            None => "NON annoncé (rôle `dns` manquant ou serveur injoignable par ce nœud : voir les journaux)".to_string(),
+        };
+        out.push_str(&format!("  {} -> {} : {state}\n", r.domain, servers_text(&r.servers)));
+    }
+    out
 }
 
 fn exit_cmd(ep: &str, cmd: ExitCmd) -> Result<()> {
@@ -914,6 +1016,28 @@ mod tests {
         st.dns_ip = Some("10.73.255.254".parse().unwrap());
         let t = format_dns_status(&st);
         assert!(t.contains("10.73.255.254") && t.contains("ping latitude7330.homelab.mesh"));
+    }
+
+    #[test]
+    fn statut_dns_partages() {
+        let mut st = mesh_dataplane::Status { node_name: "Pod".into(), dns_use_shared: true, ..Default::default() };
+        assert!(format_dns_status(&st).contains("Aucun DNS partagé reçu"));
+        st.dns_shared = vec![
+            mesh_dataplane::SharedDnsStatus { domain: "priv.mortier.live".into(), node_id: "ab".into(), node: "rust-mesh-0".into(), servers: vec!["192.168.60.200".parse().unwrap()], used: true },
+            mesh_dataplane::SharedDnsStatus { domain: "priv.mortier.live".into(), node_id: "cd".into(), node: "rust-mesh-1".into(), servers: vec!["10.73.0.3".parse().unwrap()], used: false },
+        ];
+        let t = format_dns_status(&st);
+        assert!(t.contains("priv.mortier.live -> rust-mesh-0 (192.168.60.200) : utilisé"), "{t}");
+        assert!(t.contains("rust-mesh-1 (10.73.0.3) : non utilisé"), "{t}");
+        // annonce locale : configurée mais pas annoncée (rôle manquant)
+        let r = mesh_core::dns::parse_dns_route("lab.home=10.0.0.1").unwrap();
+        st.dns_share_cfg = vec![r.clone()];
+        let t = format_share_list(&st);
+        assert!(t.contains("NON annoncé"), "{t}");
+        st.dns_share_own = vec![r];
+        assert!(format_share_list(&st).contains("lab.home -> 10.0.0.1 : annoncé"));
+        st.dns_use_shared = false;
+        assert!(format_dns_status(&st).contains("ignorés"));
     }
 }
 

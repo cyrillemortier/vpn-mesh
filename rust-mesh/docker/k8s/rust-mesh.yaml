@@ -289,6 +289,12 @@ spec:
               value: "member,invite"
             - name: MESH_EXIT_NODE
               value: "on"
+            # DNS partagé du homelab (Contrats v25) : les appareils du mesh résolvent *.priv.mortier.live auprès d'AdGuard
+            # (192.168.60.200), à travers le tunnel. Comme la route 192.168.60.0/24 (MESH_INIT_ROUTES, pod 0 seulement) et la
+            # sortie, il n'est annoncé que par le pod qui a le rôle `dns` (`mesh grant rust-mesh-0 dns`, hérité au
+            # redémarrage) ET dont une route couvre le serveur : les autres pods l'ignorent (avertissement dans les journaux).
+            - name: MESH_DNS_SHARE
+              value: "priv.mortier.live=192.168.60.200"
             - name: RUST_LOG
               value: info
             - name: TZ

@@ -118,7 +118,7 @@ class MeshVpnService : VpnService() {
         exitRouteApplied = exitOn
         exitPending = 0
         // detachFd : Rust devient propriétaire du fd TUN.
-        if (!MeshBridge.nativeStart(dir, pfd.detachFd(), udpFd, exitOn, dnsOn, upstream)) {
+        if (!MeshBridge.nativeStart(dir, pfd.detachFd(), udpFd, exitOn, dnsOn, Settings.dnsSharedEnabled(this), upstream)) {
             lastError = "démarrage du moteur échoué"
             tun = null
             return false

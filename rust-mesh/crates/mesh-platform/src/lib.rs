@@ -214,12 +214,12 @@ pub struct SystemRoutes {
     if_index: u32,
     routes: Mutex<BTreeSet<Ipv4Net>>,
     exit: Mutex<ExitRouting>,
-    mesh_dns: Option<MeshDns>,
+    mesh_dns: Mutex<Option<MeshDns>>,
 }
 
 impl SystemRoutes {
     pub fn new(ifname: String, if_index: u32) -> Self {
-        Self { ifname, if_index, routes: Mutex::new(BTreeSet::new()), exit: Mutex::new(ExitRouting::default()), mesh_dns: None }
+        Self { ifname, if_index, routes: Mutex::new(BTreeSet::new()), exit: Mutex::new(ExitRouting::default()), mesh_dns: Mutex::new(None) }
     }
 
     /// Installe le DNS du mesh (Contrats v20) sur le système ; retiré au Drop. Sous Linux il se compose avec la DNS
@@ -228,7 +228,7 @@ impl SystemRoutes {
         if let Some(d) = &dns {
             dns::install(&self.ifname, d);
         }
-        self.mesh_dns = dns;
+        *self.mesh_dns.get_mut().unwrap_or_else(|e| e.into_inner()) = dns;
         self
     }
 }
@@ -236,6 +236,20 @@ impl SystemRoutes {
 impl RouteSink for SystemRoutes {
     fn set_exit(&self, routing: &ExitRouting) {
         self.apply_exit(routing);
+    }
+
+    /// DNS partagés des pairs (Contrats v25) : réapplique le DNS du mesh avec ces domaines en plus (Linux : `resolvectl`,
+    /// Windows : règles NRPT, macOS : fichiers `/etc/resolver`). Sans DNS du mesh installé : rien.
+    fn set_dns_domains(&self, domains: &[String]) {
+        let mut cur = self.mesh_dns.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(prev) = cur.clone() else { return };
+        if prev.shared == domains {
+            return;
+        }
+        let new = prev.with_shared(domains);
+        let exit_dns = self.exit.lock().unwrap_or_else(|e| e.into_inner()).dns;
+        dns::update(&self.ifname, exit_dns, &prev, &new);
+        *cur = Some(new);
     }
 
     fn set_routes(&self, routes: &[Ipv4Net]) {
@@ -261,7 +275,7 @@ impl SystemRoutes {
             return;
         }
         #[cfg(target_os = "linux")]
-        os::exit_apply(&self.ifname, &cur, routing, self.mesh_dns.as_ref());
+        os::exit_apply(&self.ifname, &cur, routing, self.mesh_dns.lock().unwrap_or_else(|e| e.into_inner()).as_ref());
         #[cfg(not(target_os = "linux"))]
         if routing.default_route {
             tracing::warn!("sortie Internet : non pris en charge sur cet OS");
@@ -273,7 +287,7 @@ impl SystemRoutes {
 impl Drop for SystemRoutes {
     fn drop(&mut self) {
         self.apply_exit(&ExitRouting::default());
-        if let Some(d) = &self.mesh_dns {
+        if let Some(d) = self.mesh_dns.get_mut().unwrap_or_else(|e| e.into_inner()).as_ref() {
             dns::remove(&self.ifname, d);
         }
         let cur = self.routes.get_mut().unwrap_or_else(|e| e.into_inner());

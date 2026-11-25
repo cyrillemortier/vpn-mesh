@@ -65,6 +65,84 @@ pub fn effective_suffix(mesh_name: &str, device: Option<&str>, policy: &DnsPolic
         .unwrap_or_else(|| default_suffix(mesh_name))
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// DNS partagés annoncés par les nœuds (Contrats v25)
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// Nombre maximal de domaines partagés par nœud, et de serveurs par domaine (l'annonce tient dans un Hello).
+pub const MAX_SHARE_DOMAINS: usize = 8;
+pub const MAX_SHARE_SERVERS: usize = 4;
+/// Domaine « par défaut » : tout ce que le mesh et les autres domaines partagés ne couvrent pas.
+pub const DEFAULT_DOMAIN: &str = ".";
+
+/// Une « route DNS » annoncée par un nœud : les noms finissant par `domain` se résolvent auprès de `servers`
+/// (joignables par le mesh : IP mesh du nœud ou IP d'une route qu'il annonce).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsRoute {
+    /// Domaine en minuscules, sans point en bordure ; `.` : DNS par défaut.
+    pub domain: String,
+    pub servers: Vec<std::net::IpAddr>,
+}
+
+/// Normalise un domaine partagé : minuscules, sans point en bordure, libellés `[a-z0-9_-]` de 1 à 63 caractères sans `-`
+/// en bordure, 253 caractères au plus. `.` (ou vide) : DNS par défaut. `None` si invalide.
+pub fn normalize_domain(s: &str) -> Option<String> {
+    let t = s.trim().trim_matches('.').to_ascii_lowercase();
+    if t.is_empty() {
+        return Some(DEFAULT_DOMAIN.to_string());
+    }
+    let ok = t.len() <= 253
+        && t.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+        });
+    ok.then_some(t)
+}
+
+/// Le nom (minuscules, sans point final) est-il sous le domaine (ou le domaine lui-même) ? `.` couvre tout.
+pub fn domain_covers(domain: &str, name: &str) -> bool {
+    domain == DEFAULT_DOMAIN || name == domain || name.strip_suffix(domain).is_some_and(|p| p.ends_with('.'))
+}
+
+/// Analyse `domaine=serveur[,serveur…]` (une route).
+pub fn parse_dns_route(s: &str) -> Result<DnsRoute, String> {
+    let (d, rest) = s.split_once('=').ok_or_else(|| format!("« {s} » : attendu domaine=serveur[,serveur…]"))?;
+    let domain = normalize_domain(d).ok_or_else(|| format!("domaine invalide : « {d} »"))?;
+    let mut servers = Vec::new();
+    for x in rest.split([',', ' ']).map(str::trim).filter(|x| !x.is_empty()) {
+        let ip: std::net::IpAddr = x.parse().map_err(|_| format!("serveur DNS invalide : « {x} »"))?;
+        if !servers.contains(&ip) {
+            servers.push(ip);
+        }
+    }
+    if servers.is_empty() {
+        return Err(format!("domaine « {d} » sans serveur"));
+    }
+    Ok(DnsRoute { domain, servers })
+}
+
+/// Analyse `MESH_DNS_SHARE` : `domaine=serveur[,serveur];domaine=serveur…` (routes vides ignorées ; même domaine répété : fusion).
+pub fn parse_dns_share(s: &str) -> Result<Vec<DnsRoute>, String> {
+    let mut out: Vec<DnsRoute> = Vec::new();
+    for part in s.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+        let r = parse_dns_route(part)?;
+        match out.iter_mut().find(|o| o.domain == r.domain) {
+            Some(o) => {
+                for ip in r.servers {
+                    if !o.servers.contains(&ip) {
+                        o.servers.push(ip);
+                    }
+                }
+            }
+            None => out.push(r),
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,5 +174,34 @@ mod tests {
         assert_eq!(effective_suffix("homelab", None, &DnsPolicy::default()), "homelab.mesh");
         assert_eq!(effective_suffix("homelab", None, &p), "corp.lan");
         assert_eq!(effective_suffix("homelab", Some("Dev.Mesh"), &p), "dev.mesh");
+    }
+
+    #[test]
+    fn domaines_partages() {
+        assert_eq!(normalize_domain(" Priv.Mortier.Live. ").as_deref(), Some("priv.mortier.live"));
+        assert_eq!(normalize_domain(".").as_deref(), Some("."));
+        assert_eq!(normalize_domain("").as_deref(), Some("."));
+        assert_eq!(normalize_domain("a..b"), None);
+        assert_eq!(normalize_domain("-a.b"), None);
+        assert_eq!(normalize_domain("a b.c"), None);
+        assert!(domain_covers("priv.mortier.live", "x.priv.mortier.live"));
+        assert!(domain_covers("priv.mortier.live", "priv.mortier.live"));
+        assert!(!domain_covers("priv.mortier.live", "xpriv.mortier.live"));
+        assert!(domain_covers(".", "n'importe.quoi"));
+    }
+
+    #[test]
+    fn analyse_de_mesh_dns_share() {
+        let v = parse_dns_share("priv.mortier.live=192.168.60.200 ; Lab.Home=10.0.0.1,10.0.0.2;priv.mortier.live=192.168.60.201;").unwrap();
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].domain, "priv.mortier.live");
+        assert_eq!(v[0].servers, ["192.168.60.200".parse::<std::net::IpAddr>().unwrap(), "192.168.60.201".parse().unwrap()]);
+        assert_eq!(v[1].domain, "lab.home");
+        assert_eq!(v[1].servers.len(), 2);
+        assert!(parse_dns_share("").unwrap().is_empty());
+        assert_eq!(parse_dns_share(".=1.1.1.1").unwrap()[0].domain, ".");
+        assert!(parse_dns_share("pasdegal").is_err());
+        assert!(parse_dns_share("a.b=pas-une-ip").is_err());
+        assert!(parse_dns_share("a.b=").is_err());
     }
 }

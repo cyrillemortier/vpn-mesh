@@ -129,7 +129,7 @@ pub fn admit_pod(
 }
 
 /// Rôles qu'une nouvelle identité de pod reprend de la précédente (`authority` vient de l'admission elle-même).
-const INHERITED_ROLES: [&str; 2] = [mesh_core::ROLE_EXIT, mesh_core::ROLE_INVITE];
+const INHERITED_ROLES: [&str; 3] = [mesh_core::ROLE_EXIT, mesh_core::ROLE_DNS, mesh_core::ROLE_INVITE];
 
 /// Remplacement par nom de pod vérifié (appelé par `admit_core` sous le verrou d'admission, après les preuves `replaces`).
 /// Toute autre identité du même nom est révoquée, y compris celle du fondateur (dont la clé d'identité EST la clé d'autorité :
@@ -337,10 +337,12 @@ mod tests {
         let (_d1, r1) = pod_request("rust-mesh-1");
         let (c1, _, _) = admit_pod(&a, &policy(), &f, "pod:rust-mesh-1", &r1).unwrap();
         crate::set_role(&a, &c1.node_id.to_string(), mesh_core::ROLE_EXIT, true).unwrap();
+        crate::set_role(&a, &c1.node_id.to_string(), mesh_core::ROLE_DNS, true).unwrap();
         let (_d2, r2) = pod_request("rust-mesh-1");
         let (c2, _, _) = admit_pod(&a, &policy(), &f, "pod:rust-mesh-1", &r2).unwrap();
         assert_ne!(c2.node_id, c1.node_id);
         assert!(c2.roles.iter().any(|r| r == mesh_core::ROLE_EXIT), "exit repris : {:?}", c2.roles);
+        assert!(c2.roles.iter().any(|r| r == mesh_core::ROLE_DNS), "dns repris : {:?}", c2.roles);
         assert!(c2.roles.iter().any(|r| r == "authority"));
         // l'autre pod ne reçoit rien
         let (_d3, r3) = pod_request("rust-mesh-2");

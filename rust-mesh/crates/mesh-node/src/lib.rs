@@ -95,6 +95,21 @@ pub struct NodeConfig {
     /// IPv6 dans le mesh (Contrats v21) : adresse ULA déduite du `mesh_id` et de l'IPv4, défaut oui. `false` : IPv4 seul.
     #[serde(default = "default_true")]
     pub ipv6: bool,
+    /// Utiliser les DNS partagés annoncés par les autres nœuds (défaut oui) : `mesh dns shared on|off`.
+    #[serde(default = "default_true")]
+    pub dns_use_shared: bool,
+    // Dernier champ : un tableau de tables TOML doit suivre toutes les valeurs simples.
+    /// DNS partagés annoncés aux autres nœuds (Contrats v25) : `dns_share = [{ domain = "priv.mortier.live", servers = ["192.168.60.200"] }]`.
+    /// `MESH_DNS_SHARE` l'emporte. Exige le rôle `dns` ; chaque serveur doit être joignable par le mesh à travers ce nœud.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dns_share: Vec<DnsShareEntry>,
+}
+
+/// Un DNS partagé dans `node.toml` (Contrats v25).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsShareEntry {
+    pub domain: String,
+    pub servers: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -270,6 +285,8 @@ fn ensure_node_config(dir: &Path, name: &str, port: u16) -> Result<NodeConfig> {
             exit_dns: None,
             dns: true,
             dns_suffix: None,
+            dns_share: Vec::new(),
+            dns_use_shared: true,
             ipv6: true,
         }
     };
@@ -1332,15 +1349,67 @@ pub fn set_dns(dir: &Path, on: bool, suffix: Option<Option<String>>) -> Result<(
     Ok(())
 }
 
-/// Accorde (`grant`) ou retire un rôle à un nœud (autorité uniquement). Rôles gérés : `exit` et `invite`.
+/// DNS partagés effectifs : la valeur de `MESH_DNS_SHARE` si elle est non vide, sinon les entrées de `node.toml`.
+fn share_from(env: Option<&str>, cfg: &[DnsShareEntry]) -> Vec<mesh_core::dns::DnsRoute> {
+    if let Some(v) = env.filter(|s| !s.trim().is_empty()) {
+        return match mesh_core::dns::parse_dns_share(v) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("MESH_DNS_SHARE invalide, ignoré : {e}");
+                Vec::new()
+            }
+        };
+    }
+    let mut out: Vec<mesh_core::dns::DnsRoute> = Vec::new();
+    for e in cfg {
+        match mesh_core::dns::parse_dns_route(&format!("{}={}", e.domain, e.servers.join(","))) {
+            Ok(r) if !out.iter().any(|o| o.domain == r.domain) => out.push(r),
+            Ok(_) => {}
+            Err(err) => tracing::warn!("node.toml dns_share « {} » ignoré : {err}", e.domain),
+        }
+    }
+    out
+}
+
+/// Ajoute (ou remplace) le DNS partagé d'un domaine dans `node.toml` (Contrats v25). Pris en compte au prochain démarrage du moteur.
+/// Domaine et serveurs sont validés (le rôle `dns` et la joignabilité des serveurs le sont par le moteur, avec un avertissement).
+pub fn add_dns_share(dir: &Path, domain: &str, servers: &[String]) -> Result<()> {
+    let r = mesh_core::dns::parse_dns_route(&format!("{domain}={}", servers.join(",")))
+        .map_err(|e| anyhow!("{e}"))?;
+    update_node_config(dir, |c| {
+        c.dns_share.retain(|e| mesh_core::dns::normalize_domain(&e.domain).as_deref() != Some(r.domain.as_str()));
+        c.dns_share.push(DnsShareEntry { domain: r.domain.clone(), servers: r.servers.iter().map(ToString::to_string).collect() });
+    })?;
+    Ok(())
+}
+
+/// Retire le DNS partagé d'un domaine de `node.toml` ; faux s'il n'y était pas.
+pub fn remove_dns_share(dir: &Path, domain: &str) -> Result<bool> {
+    let d = mesh_core::dns::normalize_domain(domain).ok_or_else(|| anyhow!("domaine invalide : « {domain} »"))?;
+    let mut found = false;
+    update_node_config(dir, |c| {
+        let n = c.dns_share.len();
+        c.dns_share.retain(|e| mesh_core::dns::normalize_domain(&e.domain).as_deref() != Some(d.as_str()));
+        found = c.dns_share.len() != n;
+    })?;
+    Ok(found)
+}
+
+/// Utiliser (ou non) les DNS partagés des autres nœuds sur cet appareil (`node.toml` `dns_use_shared`).
+pub fn set_dns_use_shared(dir: &Path, on: bool) -> Result<()> {
+    update_node_config(dir, |c| c.dns_use_shared = on)?;
+    Ok(())
+}
+
+/// Accorde (`grant`) ou retire un rôle à un nœud (autorité uniquement). Rôles gérés : `exit`, `dns`, `invite` et `authority`.
 ///
 /// L'enregistrement de l'IPAM est la source des certificats renouvelés : le nœud reçoit le nouveau rôle à son prochain
 /// renouvellement (immédiat avec `mesh renew` sur ce nœud, sinon aux deux tiers de la vie du certificat). L'écriture passe par
 /// `authority::submit` (`AuthCmd::SetRole`) : répliquée par Raft, appliquée localement sur une autorité unique. Pour le nœud
 /// local (autorité qui s'accorde un rôle), le certificat local est ré-émis tout de suite (redémarrage du démon pour l'appliquer).
 pub fn set_role(dir: &Path, target: &str, role: &str, grant: bool) -> Result<NodeRecord> {
-    if !matches!(role, "exit" | "invite" | "authority") {
-        bail!("rôle « {role} » non géré par `grant` (rôles : exit, invite, authority)");
+    if !matches!(role, "exit" | "dns" | "invite" | "authority") {
+        bail!("rôle « {role} » non géré par `grant` (rôles : exit, dns, invite, authority)");
     }
     let (mesh, identity) = authority_identity(dir)?;
     let cfg: NodeConfig = read_toml(&dir.join(NODE_FILE))?;
@@ -1399,8 +1468,8 @@ struct RoleInfo {
 
 /// Cœur déterministe de `AuthCmd::SetRole` : met à jour les rôles de l'enregistrement IPAM (source des renouvellements).
 fn set_role_core(dir: &Path, target: &str, role: &str, grant: bool) -> Result<Vec<u8>> {
-    if !matches!(role, "exit" | "invite" | "authority") {
-        bail!("rôle « {role} » non géré par `grant` (rôles : exit, invite, authority)");
+    if !matches!(role, "exit" | "dns" | "invite" | "authority") {
+        bail!("rôle « {role} » non géré par `grant` (rôles : exit, dns, invite, authority)");
     }
     let (mesh, _identity) = authority_identity(dir)?;
     let mut ipam = load_ipam(dir)?;
@@ -1685,7 +1754,15 @@ impl LoadedNode {
             suffix: mesh_core::dns::effective_suffix(&self.mesh.name, self.config.dns_suffix.as_deref(), &policy),
             relay: false,
             upstream: Vec::new(),
+            share: self.dns_share(),
+            use_shared: self.config.dns_use_shared,
         }
+    }
+
+    /// DNS partagés que ce nœud annonce (Contrats v25) : `MESH_DNS_SHARE` (`domaine=serveur[,serveur];…`) l'emporte sur `node.toml`.
+    /// Une valeur invalide est ignorée avec un avertissement. Ne tient PAS compte du rôle ni de la joignabilité (le moteur filtre).
+    pub fn dns_share(&self) -> Vec<mesh_core::dns::DnsRoute> {
+        share_from(std::env::var("MESH_DNS_SHARE").ok().as_deref(), &self.config.dns_share)
     }
 
     /// Sortie choisie sur ce client (persistée dans `node.toml`).
@@ -2831,6 +2908,10 @@ mod tests {
         let renewed = renew_cert(&a, &cert).unwrap();
         let body = renewed.decode_unverified().unwrap();
         assert!(body.can_exit() && body.serial > cert.serial);
+        set_role(&a, "tel", "dns", true).unwrap();
+        let after_dns = renew_cert(&a, &cert).unwrap().decode_unverified().unwrap();
+        assert!(after_dns.can_dns() && after_dns.can_exit(), "rôle `dns` accordé comme `exit`");
+        set_role(&a, "tel", "dns", false).unwrap();
         set_role(&a, "tel", "exit", false).unwrap();
         assert!(!renew_cert(&a, &cert).unwrap().decode_unverified().unwrap().can_exit());
         assert!(set_role(&a, "inconnu", "exit", true).is_err());
@@ -2871,6 +2952,59 @@ mod tests {
         let legacy: String = text.lines().filter(|l| !l.starts_with("dns")).map(|l| format!("{l}\n")).collect();
         std::fs::write(b.join(NODE_FILE), legacy).unwrap();
         assert!(load(&b).unwrap().dns_config().enabled);
+    }
+
+    /// Contrats v25 : `node.toml` (`dns_share`, `dns_use_shared`), variable `MESH_DNS_SHARE` et commandes d'édition.
+    #[test]
+    fn dns_partages_node_toml_et_variable() {
+        let (a, b) = (tmp(), tmp());
+        init(&a, "Mon Mesh");
+        let req = create_join_request(&b, "tel", 51820).unwrap();
+        let (_, tok) = admit(&a, &req, &AdmitOptions::default()).unwrap();
+        join(&b, &tok).unwrap();
+        // défauts : rien d'annoncé, utilisation des DNS partagés activée
+        let c = load(&b).unwrap().dns_config();
+        assert!(c.share.is_empty() && c.use_shared);
+        // ajout (domaine normalisé), remplacement, retrait
+        add_dns_share(&b, "Priv.Mortier.Live.", &["192.168.60.200".into()]).unwrap();
+        add_dns_share(&b, "lab.home", &["10.0.0.1".into(), "10.0.0.2".into()]).unwrap();
+        let c = load(&b).unwrap().dns_config();
+        assert_eq!(c.share.len(), 2);
+        assert_eq!(c.share[0].domain, "priv.mortier.live");
+        add_dns_share(&b, "priv.mortier.live", &["192.168.60.201".into()]).unwrap();
+        let share = load(&b).unwrap().dns_config().share;
+        assert_eq!(share.len(), 2);
+        assert_eq!(share.iter().find(|r| r.domain == "priv.mortier.live").unwrap().servers, ["192.168.60.201".parse::<std::net::IpAddr>().unwrap()]);
+        assert!(add_dns_share(&b, "pas valide", &["1.1.1.1".into()]).is_err());
+        assert!(add_dns_share(&b, "a.b", &["pas-une-ip".into()]).is_err());
+        assert!(add_dns_share(&b, "a.b", &[]).is_err());
+        assert!(remove_dns_share(&b, "LAB.home").unwrap());
+        assert!(!remove_dns_share(&b, "lab.home").unwrap());
+        assert_eq!(load(&b).unwrap().dns_config().share.len(), 1);
+        // le node.toml relu après écriture reste valide (tableau de tables en dernier)
+        let text = std::fs::read_to_string(b.join(NODE_FILE)).unwrap();
+        assert!(text.contains("[[dns_share]]") && text.contains("priv.mortier.live"), "{text}");
+        // utilisation des DNS partagés
+        set_dns_use_shared(&b, false).unwrap();
+        assert!(!load(&b).unwrap().dns_config().use_shared);
+        // un node.toml ancien (sans ces champs) : utilisation activée, rien d'annoncé
+        let legacy: String = text.lines().take_while(|l| !l.starts_with("[[")).filter(|l| !l.starts_with("dns_")).map(|l| format!("{l}\n")).collect();
+        std::fs::write(b.join(NODE_FILE), legacy).unwrap();
+        let c = load(&b).unwrap().dns_config();
+        assert!(c.use_shared && c.share.is_empty());
+    }
+
+    #[test]
+    fn mesh_dns_share_l_emporte_sur_node_toml() {
+        let cfg = vec![DnsShareEntry { domain: "toml.lan".into(), servers: vec!["10.0.0.9".into()] }, DnsShareEntry { domain: "mauvais domaine".into(), servers: vec!["10.0.0.9".into()] }];
+        let from_toml = share_from(None, &cfg);
+        assert_eq!(from_toml.len(), 1, "l'entrée invalide est ignorée");
+        assert_eq!(from_toml[0].domain, "toml.lan");
+        assert_eq!(share_from(Some("  "), &cfg), from_toml, "variable vide : node.toml");
+        let env = share_from(Some("priv.mortier.live=192.168.60.200;lab.home=10.0.0.1,10.0.0.2"), &cfg);
+        assert_eq!(env.len(), 2);
+        assert_eq!(env[0].domain, "priv.mortier.live");
+        assert!(share_from(Some("n'importe quoi"), &cfg).is_empty(), "variable invalide : ignorée, pas de repli silencieux");
     }
 
     #[test]

@@ -78,6 +78,10 @@ pub struct StatusDto {
     pub exit_route_on: bool,
     pub exit_kill_switch: bool,
     pub exit_allow_lan: bool,
+    /// DNS partagés (Contrats v25) : reçus des pairs (`used` : celui qui est interrogé), annoncés par ce nœud, utilisation activée.
+    pub dns_shared: Vec<mesh_dataplane::SharedDnsStatus>,
+    pub dns_share_own: Vec<mesh_core::dns::DnsRoute>,
+    pub dns_use_shared: bool,
 }
 
 pub use mesh_dataplane::path_kind;
@@ -106,6 +110,9 @@ pub fn to_dto(s: &Status) -> StatusDto {
         exit_route_on: s.exit_route_on,
         exit_kill_switch: s.exit_kill_switch,
         exit_allow_lan: s.exit_allow_lan,
+        dns_shared: s.dns_shared.clone(),
+        dns_share_own: s.dns_share_own.clone(),
+        dns_use_shared: s.dns_use_shared,
         peers: s
             .peers
             .iter()
@@ -241,6 +248,15 @@ mod tests {
         assert_eq!(v["exit_selected"], "ab");
         assert_eq!(v["exit_nodes"][0]["name"], "paris");
         assert_eq!(v["exit_nodes"][0]["online"], true);
+        // DNS partagés (Contrats v25)
+        let st = Status {
+            dns_shared: vec![mesh_dataplane::SharedDnsStatus { domain: "priv.mortier.live".into(), node: "rust-mesh-0".into(), servers: vec!["192.168.60.200".parse().unwrap()], used: true, ..Default::default() }],
+            ..Default::default()
+        };
+        let d = serde_json::to_value(to_dto(&st)).unwrap();
+        assert_eq!(d["dns_shared"][0]["domain"], "priv.mortier.live");
+        assert_eq!(d["dns_shared"][0]["servers"][0], "192.168.60.200");
+        assert_eq!(d["dns_shared"][0]["used"], true);
         assert_eq!(v["exit_route_on"], true);
         assert_eq!(serde_json::to_value(to_dto(&Status::default())).unwrap()["exit_nodes"], serde_json::json!([]));
     }

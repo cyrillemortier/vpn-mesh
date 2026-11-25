@@ -36,7 +36,7 @@ const MAX_TTL: u64 = 604_800;
 /// Propriétaire inscrit sur les codes créés par la console.
 const OWNER: &str = "console";
 /// Rôles modifiables depuis la console (`authority` reste en ligne de commande).
-const ROLES: [&str; 2] = ["invite", "exit"];
+const ROLES: [&str; 3] = ["invite", "exit", "dns"];
 
 #[derive(Clone)]
 struct ConsoleState {

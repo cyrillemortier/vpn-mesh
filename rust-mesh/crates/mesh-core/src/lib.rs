@@ -380,6 +380,15 @@ pub fn roles_allow_exit(roles: &[String]) -> bool {
     roles.iter().any(|r| r == ROLE_EXIT)
 }
 
+/// Rôle donnant le droit d'annoncer des DNS partagés aux autres nœuds (Contrats v25) : décerné par l'autorité.
+pub const ROLE_DNS: &str = "dns";
+
+/// Vrai si ces rôles autorisent à annoncer des DNS partagés. Comme `exit`, jamais implicite (`admin` / `authority` ne suffisent pas) :
+/// un serveur annoncé voit les noms demandés par tous les clients qui l'utilisent.
+pub fn roles_allow_dns(roles: &[String]) -> bool {
+    roles.iter().any(|r| r == ROLE_DNS)
+}
+
 impl MemberCert {
     pub fn is_expired(&self, now: u64) -> bool {
         self.expires_at.is_some_and(|exp| now >= exp)
@@ -393,6 +402,11 @@ impl MemberCert {
     /// Droit d'offrir une sortie Internet (rôle `exit`, explicite).
     pub fn can_exit(&self) -> bool {
         roles_allow_exit(&self.roles)
+    }
+
+    /// Droit d'annoncer des DNS partagés (rôle `dns`, explicite, Contrats v25).
+    pub fn can_dns(&self) -> bool {
+        roles_allow_dns(&self.roles)
     }
 }
 
@@ -693,6 +707,8 @@ mod tests {
         assert!(!roles_allow_invite(&[]));
         assert!(roles_allow_exit(&r(&["member", "exit"])));
         assert!(!roles_allow_exit(&r(&["admin", "authority", "invite"])), "exit n'est jamais implicite");
+        assert!(roles_allow_dns(&r(&["member", "dns"])));
+        assert!(!roles_allow_dns(&r(&["admin", "authority", "invite", "exit"])), "dns n'est jamais implicite");
     }
 
     #[test]

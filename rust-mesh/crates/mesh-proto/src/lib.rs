@@ -192,6 +192,10 @@ pub struct Hello {
     /// Type de NAT IPv4 de l'émetteur (Contrats v22) : `NAT_*`. Absent chez les nœuds <= 0.7.0 (type inconnu).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nat: Option<u8>,
+    /// DNS partagés annoncés (Contrats v25) : domaines et serveurs joignables par le mesh. Ignorés par les pairs si le
+    /// certificat de l'émetteur n'a pas le rôle `dns` ou si un serveur n'est pas joignable par lui ; absents chez les nœuds <= 0.7.0.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dns_share: Vec<mesh_core::dns::DnsRoute>,
 }
 
 /// Type de NAT (Contrats v22) : adresse publique locale, mapping indépendant de la destination (« cône »),
@@ -657,6 +661,7 @@ mod tests {
             exit: None,
             ctx_version: None,
             nat: None,
+            dns_share: Vec::new(),
         })
     }
 
@@ -759,6 +764,36 @@ mod tests {
         // l'offre survit à l'enveloppe signée
         let pkt = encode_hello(&node, id, 1_000_000, h.clone()).unwrap();
         assert_eq!(open(&pkt, &mesh, 1_000_500).unwrap().hello.exit, h.exit);
+    }
+
+    /// Contrats v25 : un Hello portant `dns_share` se décode chez un nœud 0.7.0 (champ ignoré) et un Hello ancien se décode
+    /// sans DNS partagé ; l'annonce survit à l'enveloppe signée.
+    #[test]
+    fn hello_dns_share_compatible() {
+        #[derive(Serialize, Deserialize)]
+        struct HelloV070 {
+            cert: SignedCert,
+            reply: bool,
+            observed_addr: Option<SocketAddr>,
+            local_endpoints: Vec<SocketAddr>,
+            hints: Vec<PeerHint>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            nat: Option<u8>,
+        }
+        let (_a, mesh, node, cert, id) = setup();
+        let Message::Hello(mut h) = hello(cert) else { unreachable!() };
+        h.dns_share = vec![mesh_core::dns::parse_dns_route("priv.mortier.live=192.168.60.200").unwrap()];
+        let bytes = to_cbor(&h).unwrap();
+        let old: HelloV070 = from_cbor(&bytes).expect("0.7.0 ignore dns_share");
+        assert_eq!(old.local_endpoints, h.local_endpoints);
+        let back: Hello = from_cbor(&to_cbor(&old).unwrap()).unwrap();
+        assert!(back.dns_share.is_empty(), "Hello ancien : aucun DNS partagé");
+        let pkt = encode_hello(&node, id, 1_000_000, h.clone()).unwrap();
+        assert_eq!(open(&pkt, &mesh, 1_000_500).unwrap().hello.dns_share, h.dns_share);
+        // sans DNS partagé le champ n'est même pas émis
+        h.dns_share.clear();
+        let with = to_cbor(&h).unwrap();
+        assert!(!String::from_utf8_lossy(&with).contains("dns_share"));
     }
 
     #[test]

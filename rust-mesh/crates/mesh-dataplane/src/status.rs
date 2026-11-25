@@ -78,6 +78,30 @@ pub struct Status {
     /// Adresse IPv6 du résolveur (`<préfixe>::53`, Contrats v21) ; absente si le DNS ou l'IPv6 est coupé.
     #[serde(default)]
     pub dns_ip6: Option<Ipv6Addr>,
+    /// DNS partagés annoncés par CE nœud, après validation (Contrats v25).
+    #[serde(default)]
+    pub dns_share_own: Vec<mesh_core::dns::DnsRoute>,
+    /// DNS partagés configurés sur CE nœud (`node.toml`, `MESH_DNS_SHARE`), avant validation : l'écart avec `dns_share_own`
+    /// signale un rôle `dns` manquant ou un serveur injoignable.
+    #[serde(default)]
+    pub dns_share_cfg: Vec<mesh_core::dns::DnsRoute>,
+    /// Utilisation des DNS partagés des pairs activée sur cet appareil.
+    #[serde(default)]
+    pub dns_use_shared: bool,
+    /// DNS partagés reçus des pairs (validés), avec celui qui est utilisé pour chaque domaine.
+    #[serde(default)]
+    pub dns_shared: Vec<SharedDnsStatus>,
+}
+
+/// Un DNS partagé reçu d'un pair (`mesh dns status`, `/api/status`, console, Android).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SharedDnsStatus {
+    pub domain: String,
+    pub node_id: String,
+    pub node: String,
+    pub servers: Vec<std::net::IpAddr>,
+    /// Ce nœud est celui que ce moteur interroge pour ce domaine (utilisation activée, pair préféré).
+    pub used: bool,
 }
 
 /// Un nœud de sortie dans la liste (`mesh exit list`, `/api/status`, page web, Android).

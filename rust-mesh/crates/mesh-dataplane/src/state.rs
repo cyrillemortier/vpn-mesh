@@ -150,6 +150,10 @@ pub struct State {
     ip6: Option<Ipv6Net>,
     /// Réponses DNS relayées (tâches asynchrones), à réécrire dans la TUN par le moteur.
     dns_back: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+    /// Domaines des DNS partagés déjà signalés à la plateforme (Contrats v25) ; `None` : rien signalé.
+    sink_dns_domains: Option<Vec<String>>,
+    /// Port des serveurs DNS partagés (53 ; modifiable par les tests pour viser un serveur local).
+    dns_share_port: u16,
     /// Membres du dernier contexte du mesh adopté (noms connus même sans pair établi).
     ctx_members: Vec<mesh_core::ContextMember>,
 }
@@ -320,10 +324,21 @@ impl State {
             dns: cfg.dns,
             ip6,
             dns_back: None,
+            sink_dns_domains: None,
+            dns_share_port: 53,
             ctx_members: Vec::new(),
         };
         if st.exit_offer.is_some() && !st.own.can_exit() {
             warn!("offre de sortie demandée mais le certificat n'a pas le rôle `exit` : rien n'est annoncé (`mesh grant <nœud> exit` sur l'autorité)");
+        }
+        if !st.dns.share.is_empty() {
+            let (ok, warns) = crate::dnsshare::validate(&st.own, &st.dns.share);
+            for w in warns {
+                warn!("{w}");
+            }
+            if !ok.is_empty() {
+                info!(domaines = ?ok.iter().map(|r| r.domain.as_str()).collect::<Vec<_>>(), "DNS partagés annoncés");
+            }
         }
         if let Some(sc) = authority_cert {
             st.seed_authority(&sc);
@@ -723,6 +738,44 @@ impl State {
         (v, true)
     }
 
+    /// Routes DNS annoncées par les pairs (hors soi-même), avec l'état de la liaison (Contrats v25).
+    fn dns_share_offers(&self, now: Instant) -> Vec<crate::dnsshare::Offer> {
+        let mut v = Vec::new();
+        for p in self.peers.values().filter(|p| !p.dns_share.is_empty()) {
+            let rtt_ms = p.shared.tunn().stats().4;
+            for r in &p.dns_share {
+                v.push(crate::dnsshare::Offer {
+                    node_id: p.node_id,
+                    name: p.cert.name.clone(),
+                    domain: r.domain.clone(),
+                    servers: r.servers.clone(),
+                    connected: p.is_connected(now),
+                    rtt_ms,
+                });
+            }
+        }
+        v
+    }
+
+    /// Signale à la plateforme l'ensemble des domaines partagés utilisés (Linux : `resolvectl`, Windows : NRPT, macOS :
+    /// `/etc/resolver`) quand il change. Rien si le DNS du mesh ou l'utilisation des DNS partagés est coupé.
+    fn refresh_dns_domains(&mut self) {
+        let mut domains: Vec<String> = if self.dns.use_shared && self.dns.active_ip().is_some() {
+            self.peers.values().flat_map(|p| p.dns_share.iter().map(|r| r.domain.clone())).collect()
+        } else {
+            Vec::new()
+        };
+        domains.sort();
+        domains.dedup();
+        if self.sink_dns_domains.is_none() && domains.is_empty() {
+            return; // rien n'a jamais été posé : pas d'appel inutile
+        }
+        if self.sink_dns_domains.as_ref() != Some(&domains) {
+            self.sink.set_dns_domains(&domains);
+            self.sink_dns_domains = Some(domains);
+        }
+    }
+
     /// Paquet UDP vers le résolveur du mesh : répond depuis la zone, ou relaie (hors suffixe, si autorisé : Android, ou
     /// sortie Internet avec DNS, dont la configuration système n'envoie alors tout qu'à ce résolveur).
     pub fn on_dns<I: PacketIo>(&mut self, pkt: &[u8], io: &mut I) {
@@ -742,7 +795,33 @@ impl State {
             _ => return,
         };
         let relay = self.dns.relay || self.exit_dns().is_some();
-        match crate::dns::answer(&self.dns_zone(), &payload, relay) {
+        let zone = self.dns_zone();
+        // Contrats v25 : un nom hors du mesh sous un domaine partagé par un pair va à ses serveurs, à travers le tunnel,
+        // AVANT le relais générique (DNS du réseau ou de la sortie).
+        if self.dns.use_shared
+            && let Some(q) = crate::dns::parse_query(&payload)
+            && q.flags & 0x7800 == 0
+            && !zone.covers(&q.name)
+        {
+            let servers = crate::dnsshare::servers_for(&self.dns_share_offers(Instant::now()), &q.name);
+            if !servers.is_empty()
+                && let Some(back) = self.dns_back.clone()
+            {
+                let port = self.dns_share_port;
+                let ups: Vec<SocketAddr> = servers.into_iter().map(|ip| SocketAddr::new(ip, port)).collect();
+                // Socket NON protégé : les serveurs sont dans une route du mesh (IP mesh ou route annoncée), la requête suit
+                // les routes du système vers le tunnel, puis le moteur la chiffre vers le pair qui annonce.
+                tokio::spawn(async move {
+                    if let Some(r) = crate::dns::forward(&ups, &payload, false).await {
+                        let _ = back.send(reply_packet(server, client, sport, &r));
+                    } else {
+                        tracing::debug!(nom = %q.name, "DNS partagé : aucun serveur n'a répondu");
+                    }
+                });
+                return;
+            }
+        }
+        match crate::dns::answer(&zone, &payload, relay) {
             crate::dns::Resolution::Reply(r) => io.tun(&reply_packet(server, client, sport, &r)),
             crate::dns::Resolution::Ignore => {}
             crate::dns::Resolution::Forward => {
@@ -1394,6 +1473,24 @@ impl State {
             }
         }
 
+        // Contrats v25 : DNS partagés, retenus si le certificat porte `dns` et si les serveurs sont joignables par ce pair.
+        if let Some(p) = self.peers.get_mut(&sender) {
+            let (share, warns) = crate::dnsshare::validate(&p.cert, &hello.dns_share);
+            if p.dns_share_raw != hello.dns_share {
+                for w in warns {
+                    warn!(peer = %sender.short(), name = %p.cert.name, "{w}");
+                }
+                p.dns_share_raw = hello.dns_share.clone();
+            }
+            if p.dns_share != share {
+                if !share.is_empty() {
+                    info!(peer = %sender.short(), name = %p.cert.name, domaines = ?share.iter().map(|r| r.domain.as_str()).collect::<Vec<_>>(), "DNS partagés reçus");
+                }
+                p.dns_share = share;
+                self.refresh_dns_domains();
+            }
+        }
+
         // Endpoints
         {
             let Some(peer) = self.peers.get_mut(&sender) else { return };
@@ -1595,6 +1692,7 @@ impl State {
             relay_url: self.announce_relay_url.clone().or_else(|| self.relay_url.clone()),
             exit: self.exit_offer.clone().filter(|_| self.own.can_exit()),
             nat: Some(self.nat_kind(now).as_u8()).filter(|n| *n != mesh_proto::NAT_UNKNOWN),
+            dns_share: crate::dnsshare::validate(&self.own, &self.dns.share).0,
         };
         let ts = self.next_ts();
         match mesh_proto::encode_hello(&self.identity, self.node_id, ts, msg) {
@@ -1718,6 +1816,7 @@ impl State {
         }
         self.maybe_renew(io);
         self.update_exit(now);
+        self.refresh_dns_domains();
         // Pairs sans aucun signe de vie depuis une heure (nœud remplacé, appareil disparu) : oubliés.
         let linked_ids: std::collections::HashSet<NodeId> = self
             .peers
@@ -1869,7 +1968,29 @@ impl State {
             dns_suffix: if self.dns.active_ip().is_some() { self.dns.suffix.clone() } else { String::new() },
             dns_ip: self.dns.active_ip(),
             dns_ip6: self.dns_targets().v6,
+            dns_share_own: crate::dnsshare::validate(&self.own, &self.dns.share).0,
+            dns_share_cfg: self.dns.share.clone(),
+            dns_use_shared: self.dns.use_shared,
+            dns_shared: self.dns_shared_status(now),
         }
+    }
+
+    /// DNS partagés reçus, pour le statut : un par (domaine, nœud), `used` pour celui que ce moteur interroge.
+    fn dns_shared_status(&self, now: Instant) -> Vec<crate::SharedDnsStatus> {
+        let offers = self.dns_share_offers(now);
+        let used = if self.dns.use_shared { crate::dnsshare::used(&offers) } else { Vec::new() };
+        let mut v: Vec<crate::SharedDnsStatus> = offers
+            .iter()
+            .map(|o| crate::SharedDnsStatus {
+                domain: o.domain.clone(),
+                node_id: o.node_id.to_string(),
+                node: o.name.clone(),
+                servers: o.servers.clone(),
+                used: used.iter().any(|(d, n)| *d == o.domain && *n == o.node_id),
+            })
+            .collect();
+        v.sort_by(|a, b| a.domain.cmp(&b.domain).then(a.node.cmp(&b.node)));
+        v
     }
 
     // -------------------------------------------------- nœud de sortie (v11)
@@ -2039,7 +2160,7 @@ mod tests {
                 wg_key: wg.public(),
                 mesh_ip: ip,
                 routes: vec![],
-                roles: if n == 2 { vec!["exit".to_string()] } else { vec![] },
+                roles: if n == 2 { vec!["exit".to_string(), "dns".to_string()] } else { vec![] },
                 serial: 1,
                 issued_at,
                 expires_at, owner: None, owner_sub: None,
@@ -3200,6 +3321,114 @@ mod tests {
         a.st.on_tun(&pkt, &mut out, &mut a.io);
         assert!(a.io.tun.is_empty());
         assert_eq!(a.st.status().dns_ip, None);
+    }
+
+
+    // ------------------------------------------------ DNS partagés annoncés par les nœuds (Contrats v25)
+
+    fn dns_query_packet(src: Ipv4Addr, dns_ip: Ipv4Addr, sport: u16, name: &str) -> Vec<u8> {
+        let mut q = vec![0xAB, 0xCD, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        for l in name.split('.') {
+            q.push(l.len() as u8);
+            q.extend_from_slice(l.as_bytes());
+        }
+        q.extend_from_slice(&[0, 0, 1, 0, 1]);
+        let mut pkt = crate::dns::build_reply_packet(src, dns_ip, 53, &q);
+        pkt[20..22].copy_from_slice(&sport.to_be_bytes());
+        pkt
+    }
+
+    fn enable_use_shared(n: &mut Node, mesh: &MeshParams) -> Ipv4Addr {
+        let dns_ip = mesh_core::dns::dns_ip(&mesh.address_space).unwrap();
+        n.st.dns = crate::DnsConfig { enabled: true, ip: Some(dns_ip), suffix: "t.mesh".into(), use_shared: true, ..Default::default() };
+        dns_ip
+    }
+
+    /// L'annonce d'un nœud sans rôle `dns` est ignorée ; celle d'un nœud avec le rôle est retenue, validée (serveur joignable),
+    /// exposée dans le statut et signalée à la plateforme.
+    #[test]
+    fn dns_partage_annonce_validee_et_statut() {
+        let (mut a, mut b, _auth, mesh) = mk_full(None);
+        enable_use_shared(&mut a, &mesh);
+        // A (autorité, sans rôle `dns`) annonce : B l'ignore
+        a.st.dns.share = vec![mesh_core::dns::parse_dns_route("priv.test=10.73.0.1").unwrap()];
+        assert!(a.st.status().dns_share_own.is_empty(), "sans rôle, rien d'annoncé");
+        let h = a.st.build_hello(false, None).unwrap();
+        a.io.udp.push((b.addr, h));
+        pump(&mut a, &mut b);
+        assert!(b.st.status().dns_shared.is_empty());
+        // B (rôle `dns`) annonce un serveur joignable (son IP mesh) et un autre non : seul le premier reste
+        b.st.dns.share = vec![mesh_core::dns::parse_dns_route("Priv.Test=10.73.0.2,8.8.8.8").unwrap()];
+        assert_eq!(b.st.status().dns_share_own.len(), 1);
+        let h = b.st.build_hello(false, None).unwrap();
+        b.io.udp.push((a.addr, h));
+        pump(&mut b, &mut a);
+        let s = a.st.status();
+        assert_eq!(s.dns_shared.len(), 1, "{:?}", s.dns_shared);
+        let d = &s.dns_shared[0];
+        assert_eq!((d.domain.as_str(), d.node.as_str(), d.used), ("priv.test", "n2", true));
+        assert_eq!(d.servers, ["10.73.0.2".parse::<IpAddr>().unwrap()]);
+        assert!(s.dns_use_shared);
+        assert_eq!(a.st.sink_dns_domains, Some(vec!["priv.test".to_string()]));
+        // utilisation coupée : le statut ne marque plus rien comme utilisé
+        a.st.dns.use_shared = false;
+        assert!(!a.st.status().dns_shared[0].used);
+    }
+
+    /// La requête d'un nom sous le domaine partagé est relayée au serveur annoncé et la réponse revient au client dans la TUN ;
+    /// un nom du mesh, un autre domaine ou l'utilisation coupée ne sont pas relayés.
+    #[test]
+    fn dns_partage_relaye_la_requete_et_rend_la_reponse() {
+        let (mut a, mut b, _auth, mesh) = mk_full(None);
+        let dns_ip = enable_use_shared(&mut a, &mesh);
+        b.st.dns.share = vec![mesh_core::dns::parse_dns_route("priv.test=10.73.0.2").unwrap()];
+        let h = b.st.build_hello(false, None).unwrap();
+        b.io.udp.push((a.addr, h));
+        pump(&mut b, &mut a);
+        // serveur DNS local de test : renvoie la requête avec QR=1 et un seul octet de plus
+        let srv = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        srv.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let port = srv.local_addr().unwrap().port();
+        let t = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            let (n, from) = srv.recv_from(&mut buf).unwrap();
+            let mut r = buf[..n].to_vec();
+            r[2] |= 0x80;
+            r.push(0x55);
+            srv.send_to(&r, from).unwrap();
+        });
+        // le serveur annoncé est redirigé vers le serveur de test (test seulement)
+        let id = *a.st.peers.keys().next().unwrap();
+        a.st.peers.get_mut(&id).unwrap().dns_share = vec![mesh_core::dns::DnsRoute { domain: "priv.test".into(), servers: vec!["127.0.0.1".parse().unwrap()] }];
+        a.st.dns_share_port = port;
+        let mut out = vec![0u8; 2048];
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            a.st.set_dns_back(tx);
+            let pkt = dns_query_packet(Ipv4Addr::new(10, 73, 0, 1), dns_ip, 40002, "console.priv.test");
+            a.st.on_tun(&pkt, &mut out, &mut a.io);
+            let r = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("réponse dans les 5 s").expect("canal ouvert");
+            assert_eq!(&r[12..16], &dns_ip.octets(), "la réponse vient de l'adresse magique");
+            assert_eq!(&r[16..20], &[10, 73, 0, 1]);
+            assert_eq!(&r[22..24], &40002u16.to_be_bytes(), "port du client");
+            assert_eq!(&r[28..30], &[0xAB, 0xCD], "identifiant recopié");
+            assert!(r[30] & 0x80 != 0 && *r.last().unwrap() == 0x55, "réponse du serveur annoncé");
+            assert!(a.io.tun.is_empty() && a.io.udp.is_empty(), "rien d'écrit directement");
+            // hors domaine partagé, sans relais : REFUSED immédiat dans la TUN, rien de relayé
+            let pkt = dns_query_packet(Ipv4Addr::new(10, 73, 0, 1), dns_ip, 40003, "exemple.org");
+            a.st.on_tun(&pkt, &mut out, &mut a.io);
+            assert_eq!(a.io.tun.len(), 1);
+            assert_eq!(a.io.tun[0][31] & 0x0F, 5, "REFUSED");
+            // utilisation coupée : le domaine partagé n'est plus relayé non plus
+            a.io.tun.clear();
+            a.st.dns.use_shared = false;
+            let pkt = dns_query_packet(Ipv4Addr::new(10, 73, 0, 1), dns_ip, 40004, "console.priv.test");
+            a.st.on_tun(&pkt, &mut out, &mut a.io);
+            assert_eq!(a.io.tun[0][31] & 0x0F, 5, "REFUSED");
+            assert!(rx.try_recv().is_err());
+        });
+        t.join().unwrap();
     }
 
     // ------------------------------------------------ chemins directs (Contrats v22)

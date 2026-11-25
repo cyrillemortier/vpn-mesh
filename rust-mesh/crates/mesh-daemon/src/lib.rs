@@ -205,6 +205,11 @@ relay_hub: std::sync::Mutex<Option<Arc<mesh_web::relay_ws::RelayHub>>>,
     codes: Arc<mesh_web::codes::CodeStore>,
     /// Arrêt de la tâche qui suit la direction Raft pour le label du pod.
     label_stop: std::sync::Mutex<Option<watch::Sender<bool>>>,
+    /// Vrai dès qu'une réplique Raft a démarré dans ce processus : à tout redémarrage du moteur qui suit (clé
+    /// d'autorité reçue par Raft, `mesh dns on|off`…), le magasin Raft en mémoire est vide mais la réplique NE DOIT PAS
+    /// fonder un nouveau cluster : elle rejoint le quorum existant (incident du 2026-11-25 : rust-mesh-0 avait créé
+    /// un second cluster à un votant et n'était plus votant).
+    joined_quorum: std::sync::atomic::AtomicBool,
     /// Demande de redémarrage du moteur (traitée par `run`).
     restart: tokio::sync::mpsc::UnboundedSender<()>,
 }
@@ -370,7 +375,7 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
         let udp = tokio::net::UdpSocket::from_std(std_udp)?;
         // DNS du mesh (Contrats v20) : DNS fractionné du système vers le résolveur du moteur ; échec non fatal.
         let dns_cfg = node.dns_config();
-        let mesh_dns = dns_cfg.active_ip().map(|ip| mesh_platform::MeshDns { ip, suffix: dns_cfg.suffix.clone() });
+        let mesh_dns = dns_cfg.active_ip().map(|ip| mesh_platform::MeshDns { ip, suffix: dns_cfg.suffix.clone(), shared: Vec::new() });
         let routes = Arc::new(mesh_platform::SystemRoutes::new(ifname.clone(), if_index).with_mesh_dns(mesh_dns));
         // Offre de sortie : opt-in local ET rôle `exit` du certificat (l'annonce est de toute façon gardée par le moteur).
         // Le NAT est posé dès que l'offre est activée en local (le rôle `exit` peut arriver à chaud, sans redémarrage).
@@ -530,7 +535,8 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
             key,
             replicas: rc.replicas,
             // Détenteur de la clé d'autorité (fondateur, ou état importé) et magasin vide : crée le cluster et importe l'état.
-            bootstrap: node.is_authority(),
+            // Jamais après avoir rejoint un quorum existant (voir `joined_quorum`).
+            bootstrap: node.is_authority() && !self.joined_quorum.load(std::sync::atomic::Ordering::SeqCst),
             is_revoked: Arc::new(move |id| mesh_node::load_revocations(&dir2, &mesh2).0.is_revoked(id)),
             discover: Arc::new(discover),
             heartbeat_ms: 0,
@@ -545,6 +551,7 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
         .with_default_timing();
         let r = mesh_raft::RaftAuthority::start(settings).await?;
         info!(replicas = rc.replicas, addr = %rc.listen, "autorité répliquée (Raft) démarrée");
+        self.joined_quorum.store(true, std::sync::atomic::Ordering::SeqCst);
         *self.raft.lock().unwrap_or_else(|e| e.into_inner()) = Some(r.clone());
 
         // Label du pod leader suivant la direction Raft (remplace le Lease Kubernetes pour le point d'entrée).
@@ -974,6 +981,26 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
                     }
                     Ok(Response::ok())
                 }
+                Request::DnsShare { op, domain, servers } => {
+                    let need = || domain.as_deref().ok_or_else(|| anyhow::anyhow!("domaine manquant"));
+                    match op.as_str() {
+                        "add" => mesh_node::add_dns_share(&self.dir, need()?, &servers)?,
+                        "rm" => {
+                            if !mesh_node::remove_dns_share(&self.dir, need()?)? {
+                                bail!("aucun DNS partagé pour ce domaine (`mesh dns share list`)");
+                            }
+                        }
+                        "use-on" => mesh_node::set_dns_use_shared(&self.dir, true)?,
+                        "use-off" => mesh_node::set_dns_use_shared(&self.dir, false)?,
+                        other => bail!("opération DNS partagé inconnue : « {other} »"),
+                    }
+                    // Annonce et utilisation sont lues au démarrage du moteur (comme `mesh dns on|off`).
+                    if self.is_running().await {
+                        self.stop().await;
+                        self.start().await?;
+                    }
+                    Ok(Response::ok())
+                }
                 Request::Grant { target, role, remove } => {
                     let rec = mesh_node::set_role(&self.dir, &target, &role, !remove)?;
                     info!(node = %rec.node_id.short(), %role, remove, "rôle modifié");
@@ -1073,6 +1100,7 @@ pub async fn run(opts: DaemonOptions, mut shutdown: watch::Receiver<bool>) -> Re
         raft: std::sync::Mutex::new(None),
         codes: Arc::new(mesh_web::codes::CodeStore::open_in(&dir)),
         label_stop: std::sync::Mutex::new(None),
+        joined_quorum: std::sync::atomic::AtomicBool::new(false),
         restart: restart_tx,
     });
     let dr = d.clone();

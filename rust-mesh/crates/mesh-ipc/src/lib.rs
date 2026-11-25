@@ -76,7 +76,16 @@ pub enum Request {
         #[serde(default)]
         suffix: Option<String>,
     },
-    /// Autorité : accorde (ou retire) un rôle (`exit`, `invite`) à un nœud ; effectif à son prochain renouvellement.
+    /// DNS partagés (Contrats v25) : `op` = `add` (domaine + serveurs), `rm` (domaine), `use-on` / `use-off` (utiliser les DNS
+    /// partagés des autres nœuds). Persistant ; le démon redémarre le moteur s'il tourne. La liste vient du statut.
+    DnsShare {
+        op: String,
+        #[serde(default)]
+        domain: Option<String>,
+        #[serde(default)]
+        servers: Vec<String>,
+    },
+    /// Autorité : accorde (ou retire) un rôle (`exit`, `dns`, `invite`) à un nœud ; effectif à son prochain renouvellement.
     Grant {
         target: String,
         role: String,

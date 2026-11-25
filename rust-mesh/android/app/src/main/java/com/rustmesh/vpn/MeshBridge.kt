@@ -48,11 +48,12 @@ object MeshBridge {
 
     /**
      * Prend possession des deux fds. `exitRoute` : le VPN a été construit avec la route 0.0.0.0/0 vers la sortie.
-     * `dnsOn` : le VPN a été construit avec le DNS du mesh ; `dnsUpstream` : DNS du réseau sous-jacent (séparés par des
+     * `dnsOn` : le VPN a été construit avec le DNS du mesh ; `dnsShared` : utiliser les DNS partagés annoncés par les pairs
+     * (Contrats v25) ; `dnsUpstream` : DNS du réseau sous-jacent (séparés par des
      * virgules), vers lesquels le moteur relaie les requêtes hors suffixe.
      */
     @JvmStatic external fun nativeStart(
-        stateDir: String, tunFd: Int, udpFd: Int, exitRoute: Boolean, dnsOn: Boolean, dnsUpstream: String
+        stateDir: String, tunFd: Int, udpFd: Int, exitRoute: Boolean, dnsOn: Boolean, dnsShared: Boolean, dnsUpstream: String
     ): Boolean
 
     /**

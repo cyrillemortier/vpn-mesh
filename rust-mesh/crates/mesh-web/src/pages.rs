@@ -28,6 +28,7 @@ pub fn status_page() -> String {
         r##"<h1 id="t">Statut du nœud</h1><p class="mut" id="sub">chargement…</p>
 <div class="card"><h2>Carte</h2><svg id="map" viewBox="0 0 600 340" width="100%" role="img" aria-label="Carte du mesh"></svg><div id="rel" style="margin-top:8px"></div><p class="mut" style="margin:4px 0 0">Cliquez un nœud pour voir ses liens. Trait fin : lien annoncé par un autre nœud.</p></div>
 <div class="card" id="exc" style="display:none"><h2>Sorties Internet</h2><table><thead><tr><th></th><th>Nom</th><th>IP mesh</th><th>État</th><th>Chemin</th><th>RTT</th><th>Handshake</th><th>DNS</th></tr></thead><tbody id="exits"></tbody></table><p class="mut" id="exs" style="margin:6px 0 0"></p></div>
+<div class="card" id="dsc" style="display:none"><h2>DNS partagés</h2><table><thead><tr><th>Domaine</th><th>Nœud</th><th>Serveurs</th><th>Utilisation</th></tr></thead><tbody id="dsh"></tbody></table><p class="mut" id="dss" style="margin:6px 0 0"></p></div>
 <div class="card"><h2>Pairs</h2><table><thead><tr><th>Nom</th><th>IP mesh</th><th>Endpoint</th><th>Chemin</th><th>RTT</th><th>Handshake</th><th>Reçu</th><th>Émis</th><th>Débit ↓</th><th>Débit ↑</th></tr></thead><tbody id="peers"></tbody></table></div>
 <p class="mut"><a href="/api/status">JSON</a></p>
 <script>
@@ -71,6 +72,9 @@ td(tr,fb(p.rx_bytes));td(tr,fb(p.tx_bytes));td(tr,fr(dr));td(tr,fr(du));tb.appen
 const ex=$('exits');ex.replaceChildren();const xs=s.exit_nodes||[];$('exc').style.display=xs.length||s.exit_offering||s.exit_selected?'':'none';
 for(const x of xs){const tr=document.createElement('tr');if(!x.online)tr.style.opacity='.5';td(tr,x.selected?'●':'','ok');td(tr,x.name);td(tr,x.mesh_ip||'—','mono');td(tr,x.online?'en ligne':'hors ligne',x.online?'ok':'warn');
 td(tr,x.path=='relay'?'Relais':x.path=='lan'||x.path=='internet'?'Direct':'—');td(tr,x.rtt_ms!=null?x.rtt_ms+' ms':'—');td(tr,x.last_handshake_secs!=null?'il y a '+x.last_handshake_secs+' s':'—');td(tr,x.dns||'—','mono');ex.appendChild(tr)}
+const ds=$('dsh');ds.replaceChildren();const dl=[...(s.dns_share_own||[]).map(r=>({domain:r.domain,node:s.node_name+' (ce nœud)',servers:r.servers,own:true})),...(s.dns_shared||[])];$('dsc').style.display=dl.length?'':'none';
+for(const d of dl){const tr=document.createElement('tr');td(tr,d.domain,'mono');td(tr,d.node);td(tr,(d.servers||[]).join(', '),'mono');td(tr,d.own?'annoncé':(s.dns_use_shared?(d.used?'utilisé':'non utilisé'):'ignoré'),d.own||d.used?'ok':'mut');ds.appendChild(tr)}
+$('dss').textContent=s.dns_use_shared?'Utilisation des DNS partagés activée (mesh dns shared off pour la couper).':'Utilisation des DNS partagés coupée (mesh dns shared on).';
 $('exs').textContent=(s.exit_offering?'Ce nœud offre une sortie Internet. ':'')+(s.exit_selected?'Sortie choisie : '+((xs.find(x=>x.selected)||{}).name||'inconnue')+(s.exit_route_on?'':' (injoignable : trafic direct)')+(s.exit_kill_switch?' · kill switch':'')+'. ':'')+'Choix : mesh exit use <nom> (CLI) ou l\u2019application Android.';
 draw(s)}catch(e){$('sub').textContent='statut indisponible'}}
 tick();setInterval(tick,2000);
@@ -148,6 +152,7 @@ pub fn console_page() -> String {
 <div class="card"><h2>Nœuds</h2><label class="mut"><input id="showrev" type="checkbox"> afficher les identités révoquées</label>
 <table><thead><tr><th>Nom</th><th>IP mesh</th><th>Rôles</th><th>État</th><th>Chemin</th><th>RTT</th><th>Endpoint</th><th>NAT</th><th>Actions</th></tr></thead><tbody id="nodes"></tbody></table><p class="mut" id="nmsg" style="margin:6px 0 0"></p></div>
 <div class="card"><h2>Sorties Internet</h2><table><thead><tr><th>Nom</th><th>IP mesh</th><th>État</th><th>Chemin</th><th>RTT</th><th>DNS</th></tr></thead><tbody id="exits"></tbody></table><p class="mut" style="margin:6px 0 0">Un appareil choisit sa sortie dans son application (Android) ou avec <code>mesh exit use &lt;nom&gt;</code>. Le rôle <code>exit</code> s'accorde ici ; le nœud doit aussi l'offrir (<code>MESH_EXIT_NODE=on</code>).</p></div>
+<div class="card"><h2>DNS partagés</h2><table><thead><tr><th>Domaine</th><th>Nœud</th><th>Serveurs</th></tr></thead><tbody id="dsh"></tbody></table><p class="mut" style="margin:6px 0 0">Un nœud avec le rôle <code>dns</code> annonce <code>MESH_DNS_SHARE</code> (<code>priv.mortier.live=192.168.60.200</code>) ; les appareils du mesh y résolvent ces noms à travers le tunnel. Vue de la réplique qui répond.</p></div>
 <div class="card"><h2>Invitations en cours</h2><table><thead><tr><th>Note</th><th>Créée par</th><th>Expire</th><th>Restant</th><th></th></tr></thead><tbody id="codes"></tbody></table></div>
 <p class="mut">Console réservée au réseau local · <a href="/api/console/overview">JSON</a></p>
 <script>
@@ -179,12 +184,14 @@ $('sub').textContent='UUID '+mh.uuid+' · '+live.length+' nœud(s), '+on+' en li
 const tb=$('nodes');tb.replaceChildren();for(const n of o.nodes){if(n.revoked&&!$('showrev').checked)continue;const tr=document.createElement('tr');if(n.revoked||!n.online)tr.style.opacity=n.revoked?'.45':'.7';
 td(tr,n.name+(n.is_self?' (cette réplique)':''));td(tr,n.mesh_ip,'mono');td(tr,(n.roles||[]).join(', ')||'—');
 td(tr,n.revoked?'révoqué':n.online?'en ligne':'hors ligne',n.revoked?'bad':n.online?'ok':'warn');td(tr,pth(n.path));td(tr,n.rtt_ms!=null?n.rtt_ms+' ms':'—');td(tr,n.endpoint||'—','mono');td(tr,({aucun:'aucun',independant:'indépendant',dependant:'dépendant'}[n.nat_type])||'—');
-const a=td(tr,'');const auth=(n.roles||[]).includes('authority');if(!n.revoked){for(const r of ['invite','exit']){const has=(n.roles||[]).includes(r);
+const a=td(tr,'');const auth=(n.roles||[]).includes('authority');if(!n.revoked){for(const r of ['invite','exit','dns']){const has=(n.roles||[]).includes(r);
 a.appendChild(btn((has?'− ':'+ ')+r,'sec',async()=>{try{await call('POST','/api/console/nodes/'+n.node_id+'/role',{role:r,grant:!has});$('nmsg').textContent='Rôle '+r+(has?' retiré à ':' accordé à ')+n.name+' : pris en compte à son prochain renouvellement (reconnexion du VPN sur Android).';tick()}catch(e){$('nmsg').textContent=e.message}}))}
 if(!auth)a.appendChild(btn('Révoquer','sec',async()=>{const why=prompt('Révoquer '+n.name+' ? Il sera coupé du mesh. Motif :','perdu');if(why===null)return;try{await call('POST','/api/console/nodes/'+n.node_id+'/revoke',{reason:why});$('nmsg').textContent=n.name+' révoqué.';tick()}catch(e){$('nmsg').textContent=e.message}}))}
 tb.appendChild(tr)}
 const ex=$('exits');ex.replaceChildren();const xs=(s&&s.exit_nodes)||[];if(!xs.length){const tr=document.createElement('tr');td(tr,'aucune sortie annoncée','mut');ex.appendChild(tr)}
 for(const x of xs){const tr=document.createElement('tr');if(!x.online)tr.style.opacity='.5';td(tr,x.name);td(tr,x.mesh_ip||'—','mono');td(tr,x.online?'en ligne':'hors ligne',x.online?'ok':'warn');td(tr,x.path=='relay'?'Relais':x.path?'Direct':'—');td(tr,x.rtt_ms!=null?x.rtt_ms+' ms':'—');td(tr,x.dns||'—','mono');ex.appendChild(tr)}
+const dsb=$('dsh');dsb.replaceChildren();const dl=[...((s&&s.dns_share_own)||[]).map(r=>({domain:r.domain,node:s.node_name,servers:r.servers})),...((s&&s.dns_shared)||[])];if(!dl.length){const tr=document.createElement('tr');td(tr,'aucun DNS partagé annoncé','mut');dsb.appendChild(tr)}
+for(const d of dl){const tr=document.createElement('tr');td(tr,d.domain,'mono');td(tr,d.node);td(tr,(d.servers||[]).join(', '),'mono');dsb.appendChild(tr)}
 const cb=$('codes');cb.replaceChildren();if(!o.codes.length){const tr=document.createElement('tr');td(tr,'aucune invitation en cours','mut');cb.appendChild(tr)}
 for(const c of o.codes){const tr=document.createElement('tr');td(tr,(c.note||'—')+(c.can_invite?' (peut inviter)':''));td(tr,c.owner_name||'—');td(tr,new Date(c.expires_at*1000).toLocaleString());td(tr,c.uses_left+' / '+c.max_uses);
 td(tr,'').appendChild(btn('Annuler','sec',async()=>{try{await call('DELETE','/api/console/codes/'+c.id);tick()}catch(e){$('imsg').textContent=e.message}}));cb.appendChild(tr)}

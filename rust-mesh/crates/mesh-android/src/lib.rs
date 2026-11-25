@@ -84,8 +84,11 @@ pub fn mesh_dns_json(c: &mesh_dataplane::DnsConfig) -> serde_json::Value {
 
 /// Active le DNS du mesh pour CE démarrage (`dns_on` : interrupteur de l'application) ; les requêtes hors suffixe sont
 /// relayées (le DNS du VPN reçoit tout sur Android) vers `upstream` (DNS du réseau sous-jacent, séparés par des virgules).
-pub fn apply_dns(dns: &mut mesh_dataplane::DnsConfig, dns_on: bool, upstream: &str) {
+/// `dns_shared` : interrupteur « Utiliser les DNS partagés du mesh » (Contrats v25) ; les domaines partagés par les pairs
+/// passent avant le relais générique, à travers le tunnel (le socket n'est pas protégé).
+pub fn apply_dns(dns: &mut mesh_dataplane::DnsConfig, dns_on: bool, dns_shared: bool, upstream: &str) {
     dns.enabled = dns.enabled && dns_on;
+    dns.use_shared = dns.use_shared && dns_shared;
     dns.relay = true;
     dns.upstream = upstream.split(',').filter_map(|s| s.trim().parse().ok()).collect();
 }
@@ -551,7 +554,7 @@ fn run_engine(
 }
 
 /// `exit_route` : le VPN vient d'être construit avec la route par défaut vers la sortie.
-fn op_start(dir: &Path, tun_fd: i32, udp_fd: i32, exit_route: bool, dns_on: bool, dns_upstream: &str) -> bool {
+fn op_start(dir: &Path, tun_fd: i32, udp_fd: i32, exit_route: bool, dns_on: bool, dns_shared: bool, dns_upstream: &str) -> bool {
     logcat::init();
     if tun_fd < 0 || udp_fd < 0 {
         return false;
@@ -567,7 +570,7 @@ fn op_start(dir: &Path, tun_fd: i32, udp_fd: i32, exit_route: bool, dns_on: bool
     };
     let mut cfg = node.engine_config(None);
     cfg.exit_route_assumed = exit_route;
-    apply_dns(&mut cfg.dns, dns_on, dns_upstream);
+    apply_dns(&mut cfg.dns, dns_on, dns_shared, dns_upstream);
     CONTROLLER.start(move |sd, st, ready| run_engine(cfg, tun, udp, sd, st, ready))
 }
 
@@ -839,12 +842,13 @@ mod jni_glue {
         udp_fd: i32,
         exit_route: bool,
         dns_on: bool,
+        dns_shared: bool,
         dns_upstream: JString<'l>,
     ) -> bool {
         env.with_env(|env| -> JResult<_> {
             let dir = dir_of(env, &state_dir)?;
             let upstream = arg(env, &dns_upstream)?;
-            Ok(op_start(&dir, tun_fd, udp_fd, exit_route, dns_on, &upstream))
+            Ok(op_start(&dir, tun_fd, udp_fd, exit_route, dns_on, dns_shared, &upstream))
         })
         .resolve::<ThrowRuntimeExAndDefault>()
     }
@@ -1005,18 +1009,23 @@ mod tests {
             enabled: true,
             ip: Some("10.73.255.254".parse().unwrap()),
             suffix: "homelab.mesh".into(),
+            use_shared: true,
             ..Default::default()
         };
         let v = mesh_dns_json(&c);
         assert_eq!((v["enabled"].as_bool(), v["ip"].as_str(), v["suffix"].as_str()), (Some(true), Some("10.73.255.254"), Some("homelab.mesh")));
         // le moteur Android relaie le hors-suffixe vers les DNS du réseau (valeurs invalides ignorées)
         let mut d = c.clone();
-        apply_dns(&mut d, true, "192.168.1.1, 8.8.8.8,,pas-une-ip");
-        assert!(d.enabled && d.relay);
+        apply_dns(&mut d, true, true, "192.168.1.1, 8.8.8.8,,pas-une-ip");
+        assert!(d.enabled && d.relay && d.use_shared);
         assert_eq!(d.upstream, vec!["192.168.1.1".parse::<std::net::IpAddr>().unwrap(), "8.8.8.8".parse().unwrap()]);
         // interrupteur de l'application coupé : rien n'est intercepté
-        apply_dns(&mut c, false, "");
+        apply_dns(&mut c, false, true, "");
         assert!(!c.enabled);
+        // interrupteur « DNS partagés » coupé : les domaines des pairs ne sont pas relayés
+        let mut e = d.clone();
+        apply_dns(&mut e, true, false, "");
+        assert!(e.enabled && !e.use_shared);
     }
 }
 

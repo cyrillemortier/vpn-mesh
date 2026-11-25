@@ -651,6 +651,15 @@ class MainActivity : Activity() {
             text = "Pris en compte au prochain démarrage du VPN. L'autorité peut aussi le couper pour tout le mesh."
             textSize = 12f
         })
+        val dnsSharedBox = CheckBox(this).apply {
+            text = "Utiliser les DNS partagés du mesh (ex. *.priv.mortier.live)"
+            isChecked = Settings.dnsSharedEnabled(this@MainActivity)
+        }
+        box.addView(dnsSharedBox)
+        box.addView(TextView(this).apply {
+            text = "Les noms des domaines annoncés par un nœud du mesh sont résolus par ses serveurs, à travers le tunnel. Pris en compte au prochain démarrage du VPN."
+            textSize = 12f
+        })
 
         // Nœud de sortie : tout le trafic de l'appareil passe par le nœud choisi (il voit ce trafic en clair).
         val dir = MeshVpnService.stateDir(this)
@@ -717,6 +726,7 @@ class MainActivity : Activity() {
                 Settings.setShowMap(this, mapBox.isChecked)
                 Settings.setIntervalSec(this, Settings.intervalsSec[spin.selectedItemPosition])
                 Settings.setDnsEnabled(this, dnsBox.isChecked)
+                Settings.setDnsSharedEnabled(this, dnsSharedBox.isChecked)
                 val checked = radios.indexOfChild(radios.findViewById(radios.checkedRadioButtonId))
                 val newId = ids.getOrElse(checked) { curId }
                 val changed = newId != curId || killBox.isChecked != cur.optBoolean("killSwitch", false) ||

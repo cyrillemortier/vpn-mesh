@@ -18,6 +18,7 @@ Image publiée par la CI Gitea (`.gitea/workflows/`) sur Harbor :
 | `MESH_AUTO_UP` | `true` : démarre le mesh au lancement (défaut : après un join/init réussi, ou état précédent) |
 | `MESH_INIT_MESH_NAME`, `MESH_INIT_CIDR` | crée un nouveau mesh (ce nœud devient l'autorité) |
 | `MESH_INIT_ROUTES` | avec `MESH_INIT_*` : sous-réseaux routés par le nœud fondateur, séparés par des virgules (ex. `192.168.60.0/24`) |
+| `MESH_DNS_SHARE` | DNS partagés annoncés aux autres nœuds (Contrats v25) : `domaine=serveur[,serveur];domaine=serveur…` (ex. `priv.mortier.live=192.168.60.200`) ; l'emporte sur `dns_share` de `node.toml`. Exige le rôle `dns` et des serveurs joignables par le mesh à travers ce nœud |
 | `MESH_STATE_DIR` | état persistant (défaut de l'image : `/var/lib/rust-mesh`, à monter en volume) |
 | `MESH_SOCKET` | socket IPC (défaut `/run/rust-mesh/meshd.sock`) |
 | `MESH_WEB` | `off` : désactive la page de statut (sinon servie sur `<IP mesh>:MESH_WEB_PORT`, réservée aux clients du mesh) |
@@ -194,9 +195,11 @@ Manifestes : `homelab-k8s/k8s/rust-mesh/` (Application ArgoCD `rust-mesh`). Nœu
 
 ## Nœud de sortie Internet (pod ou conteneur)
 
-**Console d'administration** (Contrats v17, 0.6.0) : `MESH_CONSOLE_ADDR=$(POD_IP):8084` sur les répliques d'autorité (jamais `0.0.0.0`), Service `rust-mesh-console` et route Traefik sur le nom interne seulement (`https://mesh.priv.mortier.live/`) : carte, nœuds, rôles `invite`/`exit`, révocation, invitations par QR. Réservée au réseau local.
+**Console d'administration** (Contrats v17, 0.6.0) : `MESH_CONSOLE_ADDR=$(POD_IP):8084` sur les répliques d'autorité (jamais `0.0.0.0`), Service `rust-mesh-console` et route Traefik sur le nom interne seulement (`https://mesh.priv.mortier.live/`) : carte, nœuds, rôles `invite`/`exit`/`dns`, DNS partagés, révocation, invitations par QR. Réservée au réseau local.
 
 **DNS du mesh** (Contrats v20, 0.7.0) : `MESH_DNS=on|off` (défaut `on`) et `MESH_DNS_SUFFIX` (défaut `<nom-du-mesh>.mesh`, ex. `homelab.mesh`) sur les répliques d'autorité, mêmes valeurs sur toutes (reprises dans le contexte signé, propagées aux appareils à la prochaine reconstruction du contexte). Les appareils résolvent `<nom-du-nœud>.<suffixe>` par un résolveur intégré au moteur (dernière adresse de l'espace du mesh, `10.73.255.254` : jamais attribuée) ; un pod garde le DNS du cluster (pas de systemd-resolved : avertissement sans effet).
+
+**DNS partagés** (Contrats v25, 0.7.1) : un appareil hors du réseau (téléphone en 4G) ouvre `https://<uuid>.priv.mortier.live/` ou tout `*.priv.mortier.live` parce qu'un nœud du mesh annonce son DNS interne. Dans le manifeste, `MESH_DNS_SHARE=priv.mortier.live=192.168.60.200` (AdGuard) est annoncé par `rust-mesh-0`, qui porte la route `192.168.60.0/24` : (1) `mesh grant rust-mesh-0 dns` sur l'autorité, puis `mesh renew` sur le pod (le rôle `dns` est hérité au remplacement du pod, comme `exit`), (2) `mesh dns status` sur n'importe quel appareil liste le domaine reçu (`priv.mortier.live -> rust-mesh-0 (192.168.60.200) : utilisé`), la console l'affiche dans « DNS partagés ». Le serveur doit être l'IP mesh du nœud ou dans une route qu'il annonce, sinon l'annonce est ignorée (journal du pod : `DNS partagé … ignoré`). Les pods 1 et 2 reçoivent la même variable mais, sans rôle `dns` ni route, n'annoncent rien. Côté appareil : utilisation activée par défaut (`dns_use_shared` dans `node.toml`, `mesh dns shared on|off`, interrupteur Android « Utiliser les DNS partagés du mesh ») ; sur Linux/Windows/macOS, `~priv.mortier.live` / règle NRPT / `/etc/resolver/priv.mortier.live` sont posés (et mis à jour à chaud sous Linux, Windows et macOS quand un nœud annonce ou retire un domaine) ; sur Android tout passe déjà par le moteur. Un pod ne pose rien (pas de systemd-resolved). Ne pas confondre avec le DNS annoncé par une sortie (`MESH_EXIT_DNS`, résolveur générique).
 
 **Rôles par défaut du réseau** (Contrats v16) : `MESH_DEFAULT_ROLES=member,invite` sur les répliques d'autorité donne le droit d'inviter à tout appareil enrôlé par code (seuls `member` et `invite` sont permis).
 
