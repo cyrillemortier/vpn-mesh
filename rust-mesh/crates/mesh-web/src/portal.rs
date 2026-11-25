@@ -118,6 +118,12 @@ impl PortalState {
     }
 }
 
+/// Vrai si `ip` est une adresse de CE nœud (bouclage, IP du pod, IP mesh) : un `bind` n'y réussit que pour une adresse locale, et une
+/// source locale ne peut pas être usurpée par un pair (la poignée de main TCP aboutit à cette machine).
+pub(crate) fn is_local_addr(ip: IpAddr) -> bool {
+    ip.is_loopback() || std::net::UdpSocket::bind((ip, 0)).is_ok()
+}
+
 pub(crate) fn now() -> u64 {
     mesh_core::now_secs()
 }

@@ -116,7 +116,10 @@ pub fn to_dto(s: &Status) -> StatusDto {
 }
 
 async fn only_mesh(State(st): State<StatusState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, req: Request, next: Next) -> Response {
-    let ok = matches!(peer.ip(), IpAddr::V4(ip) if st.cidr.contains(&ip));
+    // Un appel venu de ce nœud lui-même (`mesh invite` dans le pod fondateur) n'a pas pour source son IP mesh : adresse locale acceptée.
+    // Seule l'API d'invitation (`/api/mesh/*`, ré-identifiée ensuite par `mesh_api::caller`) bénéficie de cette exception.
+    let local_api = req.uri().path().starts_with("/api/mesh/") && crate::portal::is_local_addr(peer.ip());
+    let ok = local_api || matches!(peer.ip(), IpAddr::V4(ip) if st.cidr.contains(&ip));
     if !ok {
         return (StatusCode::FORBIDDEN, "accès réservé aux membres du mesh\n").into_response();
     }

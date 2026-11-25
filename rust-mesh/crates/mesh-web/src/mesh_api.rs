@@ -38,7 +38,17 @@ async fn caller(st: &Arc<PortalState>, peer: SocketAddr, h: &HeaderMap, write: b
     }
     let IpAddr::V4(ip) = peer.ip() else { return Err(refuse("accès réservé aux membres du mesh")) };
     let dir = st.cfg.state_dir.clone();
-    match tokio::task::spawn_blocking(move || mesh_node::invite_caller(&dir, ip)).await {
+    let local = crate::portal::is_local_addr(peer.ip());
+    let lookup = move || match mesh_node::invite_caller(&dir, ip) {
+        // Appel local (CLI dans le pod, y compris le fondateur dont la source n'est pas son IP mesh) : c'est ce nœud lui-même.
+        // Une adresse DANS le CIDR du mesh reste un pair : inconnu de l'IPAM = refus.
+        Err(CallerError::NotMember) if local => match mesh_node::load(&dir) {
+            Ok(n) if !n.mesh.address_space.contains(&ip) => mesh_node::invite_caller(&dir, n.cert_body.mesh_ip),
+            _ => Err(CallerError::NotMember),
+        },
+        r => r,
+    };
+    match tokio::task::spawn_blocking(lookup).await {
         Ok(Ok(c)) => Ok(c),
         Ok(Err(CallerError::Internal(e))) => {
             tracing::warn!(error = %e, "API d'invitation : erreur interne");
@@ -197,6 +207,28 @@ mod tests {
     }
 
     const NEW: &str = r#"{"ttl_secs":900,"max_uses":1,"note":"tel"}"#;
+
+    /// Fondateur (mesh 10.73.0.0/16, IP 10.73.0.1) : `mesh invite` lancé dans le pod arrive du bouclage, pas de l'IP mesh.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn l_autorite_accepte_son_propre_appel_local() {
+        let dir = tmp();
+        mesh_node::init_mesh(
+            &dir,
+            &mesh_node::InitOptions { mesh_name: "m".into(), cidr: "10.73.0.0/16".parse().unwrap(), node_name: "rust-mesh-0".into(), listen_port: 51820, routes: vec![] },
+        )
+        .unwrap();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let st = PortalState::new(PortalConfig { addr: addr.to_string(), state_dir: dir.clone(), public_url: Some("https://mesh.test".into()), admin_group: "admins".into(), ..Default::default() }).unwrap();
+        let (_tx, rx) = watch::channel(false);
+        let (_stx, srx) = watch::channel(mesh_dataplane::Status::default());
+        tokio::spawn(crate::status::serve_status_with_api(l, "10.73.0.0/16".parse().unwrap(), srx, rx, Some(st)));
+        let e = Env { addr, dir, _stop: _tx };
+        let (c, v) = tokio::task::spawn_blocking(move || crate::testutil::http(addr, "POST", "/api/mesh/codes", H, NEW)).await.unwrap();
+        assert_eq!(c, 200, "{v}");
+        assert!(v.contains("#ak="));
+        let _ = e;
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn refuse_non_membre_sans_droit_et_revoque() {
