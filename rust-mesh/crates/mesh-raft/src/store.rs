@@ -1,4 +1,5 @@
-//! Magasin Raft (journal, vote, instantané) et machine à états de l'autorité, chiffrés au repos.
+//! Magasin Raft (journal, vote, instantané) et machine à états de l'autorité : en mémoire (défaut, Contrats v13) ou
+//! chiffrés au repos sur disque.
 //!
 //! Tout l'état Raft tient dans un seul fichier `raft/raft.state`, réécrit atomiquement (tmp + rename) à chaque
 //! changement : le journal est borné par les instantanés (quelques centaines d'entrées au plus). Avec une clé d'état
@@ -39,7 +40,8 @@ struct Persisted {
 
 struct Inner {
     p: Persisted,
-    path: PathBuf,
+    /// `None` : stockage en mémoire (rien n'est écrit : journal, vote et instantanés restent dans la RAM).
+    path: Option<PathBuf>,
     key: Option<StateKey>,
     dir: PathBuf,
 }
@@ -78,7 +80,12 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Persisted::default(),
             Err(e) => return Err(e.into()),
         };
-        Ok(Self { inner: Arc::new(Mutex::new(Inner { p, path, key, dir: dir.to_path_buf() })) })
+        Ok(Self { inner: Arc::new(Mutex::new(Inner { p, path: Some(path), key, dir: dir.to_path_buf() })) })
+    }
+
+    /// Magasin en mémoire (Contrats v13) : une réplique relancée repart vide et rattrape le leader par instantané.
+    pub fn memory(dir: &Path) -> Self {
+        Self { inner: Arc::new(Mutex::new(Inner { p: Persisted::default(), path: None, key: None, dir: dir.to_path_buf() })) }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -94,15 +101,16 @@ impl Store {
 impl Inner {
     #[allow(clippy::result_large_err)]
     fn save(&self) -> Result<(), StorageError<Nid>> {
+        let Some(path) = &self.path else { return Ok(()) };
         let plain = serde_json::to_vec(&self.p).map_err(io_err)?;
         let data = match &self.key {
             Some(k) => k.seal(AAD, &plain),
             None => plain,
         };
-        if let Some(parent) = self.path.parent() {
+        if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(io_err)?;
         }
-        let tmp = self.path.with_extension("tmp");
+        let tmp = path.with_extension("tmp");
         {
             use std::io::Write;
             let mut opts = std::fs::OpenOptions::new();
@@ -116,7 +124,7 @@ impl Inner {
             f.write_all(&data).map_err(io_err)?;
             f.sync_all().map_err(io_err)?;
         }
-        std::fs::rename(&tmp, &self.path).map_err(io_err)
+        std::fs::rename(&tmp, path).map_err(io_err)
     }
 
     fn last_log_id(&self) -> Option<LogId<Nid>> {

@@ -989,12 +989,29 @@ impl State {
         {
             tracing::warn!(error = %e, "écriture de cert.toml");
         }
+        self.install_cert(signed, m);
+    }
+
+    fn install_cert(&mut self, signed: SignedCert, m: MemberCert) {
         info!(serial = m.serial, expires_at = ?m.expires_at, "nouveau certificat en service");
         self.own_cert = signed;
         self.own = m;
         self.renew_now = false;
         self.renew_backoff = RENEW_BACKOFF_MIN;
         self.renew_next = Instant::now();
+    }
+
+    /// Recharge le certificat propre déjà écrit sur disque (auto-attribution d'un rôle par l'autorité locale) :
+    /// mêmes contrôles qu'un renouvellement, sans redémarrage du moteur. Rend `false` si le certificat est refusé.
+    pub fn reload_cert(&mut self, signed: SignedCert) -> bool {
+        let Ok(m) = mesh_crypto::verify_cert(&self.mesh.authority_key, &self.mesh.mesh_id, &signed, mesh_core::now_secs()) else {
+            return false;
+        };
+        if m.node_id != self.node_id || m.identity_key != self.identity.public() || m.wg_key != self.own.wg_key || m.mesh_ip != self.own.mesh_ip || m.serial <= self.own.serial {
+            return false;
+        }
+        self.install_cert(signed, m);
+        true
     }
 
     fn note_observed(&mut self, a: SocketAddr) {

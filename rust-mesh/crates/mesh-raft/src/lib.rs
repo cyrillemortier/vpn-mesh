@@ -12,7 +12,7 @@ pub mod store;
 
 use std::io::Cursor;
 
-pub use node::{raft_id, PeerAddr, RaftAuthority, RaftSettings};
+pub use node::{raft_id, PeerAddr, RaftAuthority, RaftSettings, Storage};
 
 openraft::declare_raft_types!(
     /// Types Raft de l'autorité : commandes `AuthCmd`, réponses `AuthReply`, nœuds `BasicNode` (adresse `ip:port`).

@@ -73,6 +73,8 @@ pub struct RaftEnv {
     pub peers: Vec<String>,
     /// Nombre de répliques attendues (`MESH_RAFT_REPLICAS`, sinon la taille de `MESH_RAFT_PEERS`, sinon 1).
     pub replicas: usize,
+    /// `MESH_RAFT_STORAGE` : `memory` (défaut, rien sur disque, durabilité = quorum) ou `disk` (magasin scellé par `MESH_STATE_KEY_FILE`).
+    pub storage_disk: bool,
 }
 
 fn env_str(k: &str) -> Option<String> {
@@ -105,6 +107,7 @@ impl EnvConfig {
                 (on || !peers.is_empty()).then(|| RaftEnv {
                     listen: env_str("MESH_RAFT_ADDR").unwrap_or_else(|| "0.0.0.0:7400".into()),
                     replicas: env_str("MESH_RAFT_REPLICAS").and_then(|s| s.parse().ok()).unwrap_or(peers.len().max(1)),
+                    storage_disk: env_str("MESH_RAFT_STORAGE").is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "disk" | "file")),
                     peers,
                 })
             },
@@ -334,7 +337,8 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
         let udp = tokio::net::UdpSocket::from_std(std_udp)?;
         let routes = Arc::new(mesh_platform::SystemRoutes::new(ifname.clone(), if_index));
         // Offre de sortie : opt-in local ET rôle `exit` du certificat (l'annonce est de toute façon gardée par le moteur).
-        let exit_offer = node.exit_offer().filter(|_| cert.can_exit());
+        // Le NAT est posé dès que l'offre est activée en local (le rôle `exit` peut arriver à chaud, sans redémarrage).
+        let exit_offer = node.exit_offer();
         if exit_offer.is_some() && !mesh_platform::exit_supported() {
             warn!("offre de sortie ignorée : non prise en charge sur cet OS (Linux seulement)");
         }
@@ -457,6 +461,7 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
         // Les commandes « codes » répliquées sont appliquées au magasin partagé du portail.
         mesh_node::authority::set_ext_applier(&self.dir, Some(Arc::new(mesh_web::codes::CodeApplier(self.codes.clone()))));
         let settings = mesh_raft::RaftSettings {
+            storage: if rc.storage_disk { mesh_raft::Storage::Disk } else { mesh_raft::Storage::Memory },
             dir: self.dir.clone(),
             node_id: node.config.node_id,
             listen,
@@ -778,6 +783,12 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
                 Request::Grant { target, role, remove } => {
                     let rec = mesh_node::set_role(&self.dir, &target, &role, !remove)?;
                     info!(node = %rec.node_id.short(), %role, remove, "rôle modifié");
+                    // Auto-attribution : le certificat local vient d'être ré-émis, le moteur le recharge tout de suite.
+                    if let Ok(own) = mesh_node::load(&self.dir)
+                        && own.config.node_id == rec.node_id
+                    {
+                        self.send_cmd(mesh_dataplane::EngineCmd::ReloadCert(own.cert.clone())).await;
+                    }
                     let nodes = vec![mesh_ipc::NodeInfo {
                         name: rec.name,
                         node_id: rec.node_id.to_string(),

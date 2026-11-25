@@ -33,7 +33,28 @@ pub struct PeerAddr {
     pub addr: String,
 }
 
+/// Où vivent le journal, le vote et les instantanés Raft.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Storage {
+    /// Uniquement en RAM : la durabilité est celle du quorum (2 répliques sur 3). Une réplique relancée repart vide.
+    #[default]
+    Memory,
+    /// Fichier `raft/raft.state` (scellé si une clé d'état est fournie ; clé obligatoire au-delà d'une réplique).
+    Disk,
+}
+
+impl Storage {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "memory" | "mem" | "ram" => Some(Self::Memory),
+            "disk" | "file" => Some(Self::Disk),
+            _ => None,
+        }
+    }
+}
+
 pub struct RaftSettings {
+    pub storage: Storage,
     pub dir: PathBuf,
     pub node_id: NodeId,
     pub listen: SocketAddr,
@@ -80,10 +101,15 @@ pub struct RaftAuthority {
 
 impl RaftAuthority {
     pub async fn start(s: RaftSettings) -> Result<Arc<Self>> {
-        if s.replicas > 1 && s.key.is_none() {
-            bail!("MESH_STATE_KEY_FILE est obligatoire avec plusieurs répliques d'autorité : le journal Raft ne doit jamais être écrit en clair");
-        }
-        let store = Store::open(&s.dir, s.key.clone()).map_err(|e| anyhow!("{e}"))?;
+        let store = match s.storage {
+            Storage::Memory => Store::memory(&s.dir),
+            Storage::Disk => {
+                if s.replicas > 1 && s.key.is_none() {
+                    bail!("MESH_STATE_KEY_FILE est obligatoire avec plusieurs répliques d'autorité en stockage disque : le journal Raft ne doit jamais être écrit en clair");
+                }
+                Store::open(&s.dir, s.key.clone()).map_err(|e| anyhow!("{e}"))?
+            }
+        };
         let fresh = store.is_empty();
         let me = raft_id(&s.node_id);
         let cfg = Config {

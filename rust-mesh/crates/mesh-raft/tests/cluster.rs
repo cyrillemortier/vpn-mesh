@@ -46,9 +46,14 @@ struct Replica {
 }
 
 fn settings(dir: &Path, port: u16, key: Option<mesh_crypto::StateKey>, replicas: usize, bootstrap: bool, peers: Arc<Mutex<Vec<PeerAddr>>>) -> RaftSettings {
+    settings_in(mesh_raft::Storage::Disk, dir, port, key, replicas, bootstrap, peers)
+}
+
+fn settings_in(storage: mesh_raft::Storage, dir: &Path, port: u16, key: Option<mesh_crypto::StateKey>, replicas: usize, bootstrap: bool, peers: Arc<Mutex<Vec<PeerAddr>>>) -> RaftSettings {
     let n = mesh_node::load(dir).unwrap();
     let (d2, m2) = (dir.to_path_buf(), n.mesh.clone());
     RaftSettings {
+        storage,
         dir: dir.to_path_buf(),
         node_id: n.config.node_id,
         listen: format!("127.0.0.1:{port}").parse().unwrap(),
@@ -78,6 +83,10 @@ async fn wait<F: FnMut() -> bool>(what: &str, secs: u64, mut f: F) {
 
 /// Fondateur (A) avec `pre` nœuds déjà enrôlés avant Raft, plus deux réplicas B et C enrôlés avec le rôle `authority`.
 async fn cluster(pre: usize) -> (Vec<Replica>, Arc<Mutex<Vec<PeerAddr>>>) {
+    cluster_in(pre, mesh_raft::Storage::Disk).await
+}
+
+async fn cluster_in(pre: usize, storage: mesh_raft::Storage) -> (Vec<Replica>, Arc<Mutex<Vec<PeerAddr>>>) {
     env_key();
     let a = tmp();
     mesh_node::init_mesh(&a, &InitOptions { mesh_name: "m".into(), cidr: "10.73.0.0/16".parse().unwrap(), node_name: "r0".into(), listen_port: 51820, routes: vec![] }).unwrap();
@@ -93,7 +102,8 @@ async fn cluster(pre: usize) -> (Vec<Replica>, Arc<Mutex<Vec<PeerAddr>>>) {
     }
     let peers = Arc::new(Mutex::new(Vec::new()));
     for (i, r) in reps.iter_mut().enumerate() {
-        let st = settings(&r.dir, r.port, Some(mesh_crypto::StateKey::from_bytes(KEY)), 3, i == 0, peers.clone());
+        let key = (storage == mesh_raft::Storage::Disk).then(|| mesh_crypto::StateKey::from_bytes(KEY));
+        let st = settings_in(storage, &r.dir, r.port, key, 3, i == 0, peers.clone());
         r.raft = Some(RaftAuthority::start(st).await.unwrap());
     }
     *peers.lock().unwrap() = reps.iter().map(|r| PeerAddr { node_id: r.node_id, addr: format!("127.0.0.1:{}", r.port) }).collect();
@@ -277,4 +287,41 @@ async fn codes_du_portail_repliques_usage_unique_sur_toute_la_grappe() {
     .unwrap();
     assert!(red1.is_ok() && red2.is_err(), "un code à usage unique ne sert qu'une fois : {code:?}");
     r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quorum_en_memoire_perte_du_leader_et_replique_relancee_vide() {
+    let (mut reps, peers) = cluster_in(1, mesh_raft::Storage::Memory).await;
+    // Rien du journal Raft n'est écrit sur disque.
+    for r in &reps {
+        assert!(!r.dir.join("raft/raft.state").exists(), "magasin Raft écrit en mémoire-seule");
+    }
+    let rafts: Vec<_> = reps.iter().map(|r| r.raft.clone().unwrap()).collect();
+    let leader = rafts.iter().position(|r| r.is_leader()).unwrap();
+    // Le leader tombe : l'enrôlement continue sur les deux autres (quorum 2 sur 3).
+    reps[leader].raft.take().unwrap().shutdown().await;
+    let alive: Vec<usize> = (0..3).filter(|i| *i != leader).collect();
+    wait("nouveau leader", 30, || alive.iter().any(|i| reps[*i].raft.as_ref().unwrap().is_leader())).await;
+    let d = reps[alive[0]].dir.clone();
+    tokio::task::spawn_blocking(move || portal_enroll(&d, "apres-perte")).await.unwrap().unwrap();
+    for i in 0..9 {
+        let d = reps[alive[0]].dir.clone();
+        tokio::task::spawn_blocking(move || portal_enroll(&d, &format!("m{i}"))).await.unwrap().unwrap();
+    }
+    for i in &alive {
+        wait("réplication", 20, || ipam_has(&reps[*i].dir, "m8")).await;
+    }
+    // La réplique arrêtée repart VIDE (état local effacé) et rattrape par instantané.
+    let dir = reps[leader].dir.clone();
+    for f in ["authority/ipam.toml", "authority/revocations.toml"] {
+        let _ = std::fs::remove_file(dir.join(f));
+    }
+    let again = RaftAuthority::start(settings_in(mesh_raft::Storage::Memory, &dir, reps[leader].port, None, 3, false, peers.clone())).await.unwrap();
+    wait("rattrapage de la réplique vide", 40, || ipam_has(&dir, "m8") && ipam_has(&dir, "apres-perte")).await;
+    again.shutdown().await;
+    for r in reps.iter_mut() {
+        if let Some(x) = r.raft.take() {
+            x.shutdown().await;
+        }
+    }
 }

@@ -68,6 +68,8 @@ pub enum EngineCmd {
     SetExit(ExitSelection),
     /// Redemande un certificat à l'autorité tout de suite (après `mesh grant` : prise en compte d'un nouveau rôle).
     RenewNow,
+    /// Recharge le certificat propre déjà écrit sur disque (auto-attribution d'un rôle sur l'autorité locale).
+    ReloadCert(mesh_core::SignedCert),
 }
 
 /// Stockage durable côté nœud (écrit avant d'appliquer, pour survivre à un redémarrage).
