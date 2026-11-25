@@ -157,7 +157,10 @@ enum Cmd {
         json: bool,
     },
     /// Affiche l'identité, l'IP et le mesh
-    Show,
+    Show {
+        /// Nœud à décrire (nom ou préfixe du node_id, depuis le registre d'une réplique d'autorité) ; sans argument, ce nœud
+        node: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -383,7 +386,8 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Exit { cmd } => exit_cmd(&ep, cmd),
         Cmd::Nodes { json } => nodes(&ep, json),
-        Cmd::Show => show(&dir),
+        Cmd::Show { node: None } => show(&dir),
+        Cmd::Show { node: Some(t) } => show_node(&dir, &t),
         Cmd::Status { json } => status(&ep, json),
         Cmd::Daemon => daemon(dir, ep),
     }
@@ -561,6 +565,37 @@ fn human_span(secs: u64) -> String {
     } else {
         format!("{}j", secs / 86_400)
     }
+}
+
+/// `mesh show <nœud>` : enregistrement d'un nœud dans le registre de cette réplique d'autorité (nom ou préfixe du node_id).
+fn show_node(dir: &std::path::Path, target: &str) -> Result<()> {
+    let own = mesh_node::load(dir)?;
+    if own.config.name == target || (target.len() >= 4 && own.config.node_id.to_string().starts_with(&target.to_ascii_lowercase())) {
+        return show(dir);
+    }
+    let nodes = mesh_node::list_nodes(dir).map_err(|e| anyhow::anyhow!("registre indisponible (réservé aux répliques d'autorité) : {e:#}"))?;
+    let lower = target.to_ascii_lowercase();
+    let hits: Vec<_> = nodes.iter().filter(|n| n.name == target || (lower.len() >= 4 && n.node_id.to_string().starts_with(&lower))).collect();
+    let n = match hits.as_slice() {
+        [n] => n,
+        [] => anyhow::bail!("nœud inconnu : {target}"),
+        _ => anyhow::bail!("{target} est ambigu ({} nœuds) : utilisez le node_id complet", hits.len()),
+    };
+    println!("Nœud      : {} ({})", n.name, n.node_id);
+    println!("IP mesh   : {}", n.mesh_ip);
+    println!("Rôles     : {}", n.roles.join(", "));
+    if let Some(o) = &n.owner {
+        println!("Propriétaire : {o} (OIDC)");
+    }
+    println!("Série     : {}", n.serial);
+    match n.expires_at {
+        Some(e) => println!("Expire    : epoch {e}"),
+        None => println!("Expire    : jamais"),
+    }
+    if n.revoked {
+        println!("RÉVOQUÉ");
+    }
+    Ok(())
 }
 
 fn show(dir: &std::path::Path) -> Result<()> {
