@@ -120,7 +120,15 @@ pub fn landing() -> String {
 <p class="mut">Si l'application est installée, ce lien l'ouvre directement (Android). Sinon :</p>
 <ul><li>Téléchargez l'application : <a href="https://gitea.nuc.mortier.live/admin/homelab-vpn/releases">releases</a></li>
 <li>Sur un poste, exécutez : <code id="cmd">mesh join &lt;lien&gt;</code></li></ul></div>
-<script>document.getElementById('open').href=location.href;document.getElementById('cmd').textContent='mesh join '+location.href;</script>"##,
+<script>
+// Android : l'App Link « *.mortier.live » ne se vérifie pas (Android vérifie le domaine parent pour un joker),
+// le lien resterait dans le navigateur. Une URL intent:// ouvre l'app par son schéma rustmesh://join?url=…
+// (le fragment #ak= est encodé dans le paramètre), sinon la page des releases.
+const u=location.href,rel='https://gitea.nuc.mortier.live/admin/homelab-vpn/releases';
+document.getElementById('open').href=/Android/i.test(navigator.userAgent)
+  ?'intent://join?url='+encodeURIComponent(u)+'#Intent;scheme=rustmesh;package=com.rustmesh.vpn;S.browser_fallback_url='+encodeURIComponent(rel)+';end'
+  :u;
+document.getElementById('cmd').textContent='mesh join '+u;</script>"##,
     )
 }
 

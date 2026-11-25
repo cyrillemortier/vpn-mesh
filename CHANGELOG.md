@@ -10,6 +10,7 @@ Versions [semver](https://semver.org/lang/fr/) : un tag `vX.Y.Z` publie la relea
 
 ## Non publié
 
+- **Correctif : un lien d'invitation ouvert dans le navigateur Android n'ouvrait pas l'application** : l'App Link `*.mortier.live` ne peut pas être vérifié (Android vérifie le domaine parent `mortier.live` pour un joker, et il ne répond pas), le lien restait dans le navigateur et le bouton « Ouvrir dans l'app » pointait sur la même page. Sur Android, le bouton passe maintenant par une URL `intent://join?url=…` (schéma `rustmesh`, fragment `#ak=` encodé), avec repli vers la page des releases si l'app n'est pas installée. Testé sur la tablette : la fenêtre « Rejoindre le mesh » s'ouvre avec le lien complet.
 - **Enrôlement : réessai idempotent** (N6, contrats v18) : si la réponse du portail se perd (4G, délai dépassé, entrée suivante du lien), le même appareil peut réessayer avec le même code : il est réadmis à la même adresse sans consommer un second usage. Un autre appareil reste refusé. Une demande d'adhésion invalide est maintenant refusée avant de toucher au code. Tests : magasin de codes (réessai, autre appareil, délai de grâce, remboursement, révocation) et portail.
 - Console : page élargie (1280 px) et boutons du tableau des nœuds plus compacts, le tableau ne déborde plus.
 
