@@ -43,6 +43,9 @@ pub struct EnvConfig {
     pub extra_seeds: Vec<String>,
     pub auto_up: Option<bool>,
     pub init_mesh_name: Option<String>,
+    /// `MESH_INIT_NODE` : seul le nœud de ce nom fonde le mesh (StatefulSet de pods identiques : `rust-mesh-0`). Sans effet si `MESH_INVITE` est fourni :
+    /// un nœud qui a une invitation REJOINT (jamais de nouveau mesh après une perte d'état).
+    pub init_node: Option<String>,
     pub init_cidr: Option<Ipv4Net>,
     /// Routes de sous-réseau du nœud fondateur (`MESH_INIT_ROUTES`, séparées par des virgules).
     pub init_routes: Vec<Ipv4Net>,
@@ -92,6 +95,7 @@ impl EnvConfig {
                 .unwrap_or_default(),
             auto_up: env_str("MESH_AUTO_UP").map(|s| matches!(s.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")),
             init_mesh_name: env_str("MESH_INIT_MESH_NAME"),
+            init_node: env_str("MESH_INIT_NODE"),
             init_cidr: env_str("MESH_INIT_CIDR").and_then(|s| s.parse().ok()),
             init_routes: env_str("MESH_INIT_ROUTES")
                 .map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect())
@@ -939,7 +943,8 @@ pub async fn run(opts: DaemonOptions, mut shutdown: watch::Receiver<bool>) -> Re
         if !has_mesh(&dir) {
             let name = env.node_name.clone().unwrap_or_else(hostname);
             let port = env.listen_port.unwrap_or(DEFAULT_PORT);
-            if let Some(mesh_name) = &env.init_mesh_name {
+            let may_found = env.init_node.as_deref().is_none_or(|n| n == name) && (env.init_node.is_none() || env.invite.is_none());
+            if let Some(mesh_name) = env.init_mesh_name.as_ref().filter(|_| may_found) {
                 let cidr = env.init_cidr.unwrap_or_else(|| "10.73.0.0/16".parse().expect("cidr"));
                 match mesh_node::init_mesh(
                     &dir,

@@ -305,6 +305,19 @@ impl RaftAuthority {
                 continue;
             }
             let voters: BTreeSet<u64> = self.voters().into_iter().collect();
+            // Un votant révoqué (identité remplacée, appareil perdu) quitte le quorum, pour ne pas peser sur la majorité.
+            if let Ok(mesh) = mesh_node::mesh_params(&self.dir) {
+                let (crl, _) = mesh_node::load_revocations(&self.dir, &mesh);
+                let dead: BTreeSet<u64> = crl.entries.iter().map(|e| raft_id(&e.node_id)).filter(|id| voters.contains(id) && *id != self.me).collect();
+                if !dead.is_empty() && voters.len() > dead.len() {
+                    let next: BTreeSet<u64> = voters.difference(&dead).copied().collect();
+                    info!(removed = dead.len(), "retrait de votants révoqués du cluster Raft");
+                    if let Err(e) = self.raft.change_membership(next, false).await {
+                        warn!(error = %e, "retrait de votants révoqués");
+                    }
+                    continue;
+                }
+            }
             for p in discover() {
                 let id = raft_id(&p.node_id);
                 if id == self.me || voters.contains(&id) {

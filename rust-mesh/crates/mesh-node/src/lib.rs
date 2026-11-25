@@ -1652,6 +1652,11 @@ pub fn parse_cidrs(list: &[String]) -> Vec<Ipv4Net> {
 // ---------------------------------------------------------------------------
 
 /// Charge `revocations.toml` ; liste vide (version 0) si absent ou invalide pour ce mesh.
+/// Paramètres du mesh de ce dossier d'état.
+pub fn mesh_params(dir: &Path) -> Result<MeshParams> {
+    read_toml(&dir.join(MESH_FILE))
+}
+
 pub fn load_revocations(dir: &Path, mesh: &MeshParams) -> (RevocationList, Option<SignedRevocationList>) {
     let path = dir.join(REVOCATIONS_FILE);
     if let Ok(signed) = read_toml::<SignedRevocationList>(&path)
@@ -1803,7 +1808,9 @@ fn revoke_core(dir: &Path, target: &str, reason: &str, now: u64) -> Result<(Revo
     let (mesh, identity) = authority_identity(dir)?;
     let ipam = load_ipam(dir)?;
     let id = resolve_target(&ipam, target)?;
-    if ipam.nodes.get(&id.to_string()).is_some_and(|r| r.roles.iter().any(|x| x == "authority")) {
+    // Seule la clé d'autorité elle-même est irrévocable ; une réplique votante (identité distincte) peut l'être :
+    // le leader la retire alors du quorum (Contrats v13).
+    if ipam.nodes.get(&id.to_string()).is_some_and(|r| r.identity_key == mesh.authority_key) {
         bail!("l'autorité ne peut pas se révoquer elle-même");
     }
     let (cur, _) = load_revocations(dir, &mesh);

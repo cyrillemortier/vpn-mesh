@@ -405,3 +405,20 @@ async fn promotion_d_un_membre_en_votant_par_le_quorum() {
     rb.shutdown().await;
     ra.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn un_votant_revoque_est_retire_du_quorum() {
+    let (mut reps, _peers) = cluster_in(0, mesh_raft::Storage::Memory).await;
+    let rafts: Vec<_> = reps.iter().map(|r| r.raft.clone().unwrap()).collect();
+    let leader = rafts.iter().position(|r| r.is_leader()).unwrap();
+    // Un votant suiveur autre que le fondateur (r0) est révoqué (identité remplacée ou appareil perdu).
+    let victim = (1..3).find(|i| *i != leader).unwrap();
+    let (d, name) = (reps[leader].dir.clone(), format!("r{victim}"));
+    tokio::task::spawn_blocking(move || mesh_node::revoke(&d, &name, "perdu")).await.unwrap().unwrap();
+    wait("votant révoqué retiré du quorum", 40, || rafts[leader].voters().len() == 2).await;
+    for r in reps.iter_mut() {
+        if let Some(x) = r.raft.take() {
+            x.shutdown().await;
+        }
+    }
+}
