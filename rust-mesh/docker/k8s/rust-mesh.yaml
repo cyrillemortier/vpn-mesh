@@ -204,7 +204,7 @@ spec:
                   app: rust-mesh
       containers:
         - name: rust-mesh
-          image: harbor.nuc.mortier.live/homelab/rust-mesh:0.6.2
+          image: harbor.nuc.mortier.live/homelab/rust-mesh:0.6.3
           imagePullPolicy: IfNotPresent
           env:
             - name: MESH_NODE_NAME

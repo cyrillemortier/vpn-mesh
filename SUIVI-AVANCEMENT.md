@@ -16,7 +16,7 @@ Légende : ✅ fait et testé en vrai · 🟢 fait, testé seulement en automati
 
 ## 1. Où on en est
 
-**Dernière version publiée : 0.6.2** (25/11/2026) : **console d'administration accessible seulement depuis le réseau local** (`https://87a940a0-f19b-d05b-4474-83ced5ba1b42.priv.mortier.live/`, alias `https://mesh.priv.mortier.live/`) : inviter un appareil par QR, voir la carte et les nœuds en ligne, accorder `invite` / `exit`, révoquer ; nom public par mesh `<uuid>.mortier.live` en service ; rôles par défaut du réseau (`MESH_DEFAULT_ROLES=member,invite`) ; un pod relancé garde ses rôles `exit` / `invite` ; Android relance le VPN après redémarrage ou mise à jour. Avant : quorum Raft de 3 votants en mémoire dans k3s, admission des pods par jeton Kubernetes, ancre publique du mesh, mise à jour un pod à la fois. Mesh `homelab` courant : UUID `87a940a0…`.
+**Dernière version publiée : 0.6.3** (25/11/2026) : **console d'administration accessible seulement depuis le réseau local** (`https://87a940a0-f19b-d05b-4474-83ced5ba1b42.priv.mortier.live/`, alias `https://mesh.priv.mortier.live/`) : inviter un appareil par QR, voir la carte et les nœuds en ligne, accorder `invite` / `exit`, révoquer ; nom public par mesh `<uuid>.mortier.live` en service ; rôles par défaut du réseau (`MESH_DEFAULT_ROLES=member,invite`) ; un pod relancé garde ses rôles `exit` / `invite` ; Android relance le VPN après redémarrage ou mise à jour. Avant : quorum Raft de 3 votants en mémoire dans k3s, admission des pods par jeton Kubernetes, ancre publique du mesh, mise à jour un pod à la fois. Mesh `homelab` courant : UUID `87a940a0…`.
 
 | Où | Version | État |
 | --- | --- | --- |
@@ -81,7 +81,7 @@ xychart-beta
 | N5 | Nom public `<uuid>.mortier.live` pour le mesh `homelab` (`MESH_PUBLIC_URL`, `MESH_PRIVATE_URL`) ; `mesh.mortier.live` et `mesh.priv.mortier.live` gardés en alias tant que des liens anciens circulent | ✅ 25/11 (homelab-k8s `portail.yaml`, sondes Gatus) | — |
 | N9 | **Console d'administration réservée au réseau local** (0.6.0, contrats v17) : `MESH_CONSOLE_ADDR` sur l'IP du pod (jamais l'IP mesh, jamais `0.0.0.0`), refus de toute requête venue du tunnel (`Cf-Connecting-Ip`) ou d'une adresse mesh, en-tête anti-CSRF sur les écritures, route Traefik sur les seuls noms `*.priv.mortier.live`, NetworkPolicy qui n'ouvre le port 8084 qu'à Traefik. Invitations (QR), carte, nœuds en ligne, rôles `invite` / `exit`, révocation | ✅ déployée et testée le 25/11 (200 en interne, 404 sur les noms publics et avec un en-tête Cloudflare forgé, 403 sans en-tête anti-CSRF) | — |
 | N10 | Rôles par défaut propres au réseau (`MESH_DEFAULT_ROLES`, 0.5.6) ; plus tard : étiquettes (tags) par appareil dans les réglages | ✅ `member, invite` ; ⬜ étiquettes | — |
-| N6 | Durcissement : un code d'enrôlement n'est consommé qu'une fois par appareil (réessai idempotent, même adresse), demande vérifiée avant consommation du code (contrats v18) | 🟢 code et tests (0.6.3, non publiée) | — |
+| N6 | Durcissement : un code d'enrôlement n'est consommé qu'une fois par appareil (réessai idempotent, même adresse), demande vérifiée avant consommation du code (contrats v18) | 🟢 code et tests (0.6.3) | — |
 | N7 | Android : latence en veille (Doze, Wi-Fi en économie) : 1,2 à 2,7 s mesurés écran éteint | ⬜ | — |
 
 ### 3.3 Ensuite
@@ -163,5 +163,6 @@ xychart-beta
 | 0.6.0 | 25/11 | console d'administration réservée au réseau local, nom public par mesh |
 | 0.6.1 | 25/11 | une demande de renouvellement par essai ; Android relance le VPN après redémarrage ou mise à jour |
 | 0.6.2 | 25/11 | un pod relancé garde ses rôles `exit` et `invite` |
+| 0.6.3 | 25/11 | réessai d'enrôlement idempotent (N6), lien d'invitation qui ouvre l'app Android par `intent://`, console élargie |
 | 0.7 | à venir | FROST branché à l'autorité, parts de secours, rotation de la clé du mesh |
 | 0.8+ | à venir | capacités (fichiers, SSH, écran), fédération |
