@@ -10,6 +10,11 @@ Versions [semver](https://semver.org/lang/fr/) : un tag `vX.Y.Z` publie la relea
 
 ## Non publié
 
+## 0.5.4 — 2026-11-25
+
+- **Correctif : `mesh invite` refusé dans les pods d'autorité (403 « nœud révoqué »).** Un pod remplacé (relance k8s, Contrats v10/v14) garde son IP mesh et son ancienne identité est révoquée ; l'API d'invitation identifiait l'appelant par la première identité trouvée pour cette IP, souvent la révoquée. Elle retient maintenant l'identité non révoquée de cette IP (la plus récente) et ne répond « révoqué » que si toutes le sont. Constaté en réenrôlant le OnePlus : les 3 pods refusaient d'inviter.
+- Test : IP reprise par une nouvelle identité après révocation de l'ancienne. `cargo clippy --workspace --all-targets -- -D warnings` propre ; `cargo test --workspace` OK.
+
 ## 0.5.3 — 2026-11-25
 
 Incident réel (mise à jour 0.5.1 → 0.5.2 dans k3s, 02:25) : `podManagementPolicy: Parallel` a relancé `rust-mesh-2` et `rust-mesh-1` à 3 s d'intervalle (2 votants sur 3 perdus, quorum et état en mémoire anéantis) ; `rust-mesh-0` a paniqué (`btree/search.rs:121`) puis, relancé, a **fondé un nouveau mesh** : PC et tablette sont restés sur le mesh mort.

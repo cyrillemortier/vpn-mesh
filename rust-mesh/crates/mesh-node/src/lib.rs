@@ -1932,11 +1932,22 @@ pub fn invite_caller(dir: &Path, ip: Ipv4Addr) -> std::result::Result<InviteCall
     let (mesh, _) = authority_identity(dir).map_err(internal)?;
     let ipam = load_ipam(dir).map_err(internal)?;
     let (crl, _) = load_revocations(dir, &mesh);
-    let (key, rec) = ipam.nodes.iter().find(|(_, r)| r.mesh_ip == ip).ok_or(CallerError::NotMember)?;
-    let node_id = key.parse::<NodeId>().map_err(|e| CallerError::Internal(e.to_string()))?;
-    if crl.is_revoked(&node_id) {
-        return Err(CallerError::Revoked);
+    // Une même IP peut porter plusieurs certificats : un nœud remplacé (pod k8s relancé, Contrats
+    // v10/v14) garde son IP, l'ancienne identité est révoquée. On retient l'identité non révoquée ;
+    // « révoqué » seulement si toutes celles de cette IP le sont.
+    let mut candidates = Vec::new();
+    for (key, rec) in ipam.nodes.iter().filter(|(_, r)| r.mesh_ip == ip) {
+        let node_id = key.parse::<NodeId>().map_err(|e| CallerError::Internal(e.to_string()))?;
+        candidates.push((node_id, rec));
     }
+    if candidates.is_empty() {
+        return Err(CallerError::NotMember);
+    }
+    let (node_id, rec) = candidates
+        .into_iter()
+        .filter(|(id, _)| !crl.is_revoked(id))
+        .max_by_key(|(_, r)| r.serial)
+        .ok_or(CallerError::Revoked)?;
     if rec.expires_at.is_some_and(|e| mesh_core::now_secs() >= e) {
         return Err(CallerError::Expired);
     }
@@ -2239,6 +2250,15 @@ mod tests {
         // révoqué : refusé même avec le droit
         revoke(&a, "tel-alice", "perdu").unwrap();
         assert_eq!(invite_caller(&a, inv.mesh_ip), Err(CallerError::Revoked));
+        // même IP reprise par une nouvelle identité (pod remplacé) : l'identité active est retenue,
+        // l'ancienne révoquée ne masque plus l'appelant (incident du 2026-11-25 : 403 « nœud révoqué »)
+        let mut ipam = load_ipam(&a).unwrap();
+        let old = ipam.nodes.values().find(|r| r.name == "tel-alice").unwrap().clone();
+        let new_id = NodeId::random().unwrap();
+        ipam.nodes.insert(new_id.to_string(), IssuedNode { serial: ipam.next_serial, ..old });
+        write_toml(&a.join(IPAM_FILE), &ipam).unwrap();
+        let who = invite_caller(&a, inv.mesh_ip).unwrap();
+        assert_eq!((who.node_id, who.name.as_str()), (new_id, "tel-alice"));
         // un nœud non autorité ne peut pas répondre
         assert!(matches!(invite_caller(&b, plain.mesh_ip), Err(CallerError::Internal(_))));
     }

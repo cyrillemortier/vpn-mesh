@@ -192,7 +192,7 @@ spec:
                   app: rust-mesh
       containers:
         - name: rust-mesh
-          image: harbor.nuc.mortier.live/homelab/rust-mesh:0.5.3
+          image: harbor.nuc.mortier.live/homelab/rust-mesh:0.5.4
           imagePullPolicy: IfNotPresent
           env:
             - name: MESH_NODE_NAME
