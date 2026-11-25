@@ -449,7 +449,7 @@ static CONTROLLER: Controller = Controller::new();
 
 /// Corps du thread moteur : runtime tokio + Engine::run.
 fn run_engine(
-    cfg: mesh_dataplane::EngineConfig,
+    mut cfg: mesh_dataplane::EngineConfig,
     tun_fd: OwnedFd,
     udp_fd: OwnedFd,
     shutdown: watch::Receiver<bool>,
@@ -485,6 +485,13 @@ fn run_engine(
         };
         let _ = ready.send(Ok(()));
         let routes = std::sync::Arc::new(mesh_dataplane::NoRoutes);
+        // Renouvellement du certificat à chaque démarrage du VPN : un certificat sans échéance ne se
+        // renouvelle jamais seul, et Android n'a pas de `mesh renew` ; sans cela un rôle accordé après
+        // l'enrôlement (`mesh grant <nœud> invite|exit`) n'arrivait jamais. Le certificat renouvelé est
+        // enregistré par `persist` (NodeStore). `_cmd_tx` reste vivant tant que le moteur tourne.
+        let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let _ = _cmd_tx.send(mesh_dataplane::EngineCmd::RenewNow);
+        cfg.commands = Some(cmd_rx);
         if let Err(e) = mesh_dataplane::Engine::run(cfg, tun, udp, routes, status, shutdown).await {
             tracing::error!("engine: {e:#}");
         }

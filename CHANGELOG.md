@@ -10,6 +10,11 @@ Versions [semver](https://semver.org/lang/fr/) : un tag `vX.Y.Z` publie la relea
 
 ## Non publié
 
+## 0.5.5 — 2026-11-25
+
+Client Android seulement (pas de changement côté k3s, qui reste en 0.5.4).
+
+- **Correctif : un appareil Android ne recevait jamais un rôle accordé après son enrôlement** (`mesh grant <nœud> invite|exit`) : son certificat n'a pas d'échéance donc ne se renouvelle jamais seul, et Android n'a pas de `mesh renew`. Le moteur Android demande maintenant un renouvellement à chaque démarrage du VPN ; le certificat renouvelé est enregistré. Effet : après `mesh grant Core-T4 invite`, le bouton « Inviter un appareil » apparaît à la reconnexion (testé sur la tablette : invitation à usage unique créée, QR et lien).
 - Manifeste k8s : `rollingUpdate.maxUnavailable` retiré (effacé par l'API sans la feature gate `MaxUnavailableStatefulSet` : ArgoCD restait « OutOfSync ») ; le comportement est inchangé (un pod à la fois).
 
 ## 0.5.4 — 2026-11-25
