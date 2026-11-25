@@ -128,14 +128,14 @@ pub fn admit_pod(
     Ok((cert, bundle, crl))
 }
 
+/// Rôles qu'une nouvelle identité de pod reprend de la précédente (`authority` vient de l'admission elle-même).
+const INHERITED_ROLES: [&str; 2] = [mesh_core::ROLE_EXIT, mesh_core::ROLE_INVITE];
+
 /// Remplacement par nom de pod vérifié (appelé par `admit_core` sous le verrou d'admission, après les preuves `replaces`).
 /// Toute autre identité du même nom est révoquée, y compris celle du fondateur (dont la clé d'identité EST la clé d'autorité :
 /// la clé d'autorité reste valable, seule l'ancienne identité de pod est révoquée, donc retirée du quorum par le leader).
 /// L'IP reprise est celle de la dernière identité de ce nom, si elle est libre.
 #[allow(clippy::too_many_arguments)]
-/// Rôles qu'une nouvelle identité de pod reprend de la précédente (`authority` vient de l'admission elle-même).
-const INHERITED_ROLES: [&str; 2] = [mesh_core::ROLE_EXIT, mesh_core::ROLE_INVITE];
-
 pub(crate) fn replace_by_name(
     dir: &Path,
     mesh: &MeshParams,
