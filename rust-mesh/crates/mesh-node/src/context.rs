@@ -92,6 +92,7 @@ pub(crate) fn rebuild_context(dir: &Path, now: u64) -> Result<Option<SignedConte
         crl: crl_signed,
         voters: info.voters,
         entry_points: info.entry_points,
+        dns: dns_policy_from_env(),
     };
     if let Some((p, signed)) = &prev
         && p.same_content(&ctx)
@@ -120,4 +121,29 @@ pub fn verify_member_in_context(dir: &Path, cert: &MemberCert) -> Option<bool> {
         return Some(false);
     }
     ctx.member(&cert.node_id).map(|m| m.identity_key == cert.identity_key)
+}
+
+/// Politique DNS de l'autorité (Contrats v20) : `MESH_DNS=on|off` (défaut `on`), `MESH_DNS_SUFFIX` optionnel.
+/// Lue à chaque reconstruction du contexte ; un changement est pris en compte à la prochaine reconstruction
+/// (prochain changement de membres, ou redémarrage de l'autorité si le contenu diffère).
+pub(crate) fn dns_policy_from_env() -> mesh_core::DnsPolicy {
+    parse_dns_policy(std::env::var("MESH_DNS").ok().as_deref(), std::env::var("MESH_DNS_SUFFIX").ok().as_deref())
+}
+
+pub(crate) fn parse_dns_policy(dns: Option<&str>, suffix: Option<&str>) -> mesh_core::DnsPolicy {
+    let off = matches!(dns.map(|s| s.trim().to_ascii_lowercase()).as_deref(), Some("off" | "0" | "false" | "non" | "no"));
+    mesh_core::DnsPolicy { off, suffix: suffix.and_then(mesh_core::dns::normalize_suffix) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn politique_dns_de_l_autorite() {
+        assert_eq!(parse_dns_policy(None, None), mesh_core::DnsPolicy::default());
+        assert!(parse_dns_policy(Some("OFF"), None).off);
+        assert!(!parse_dns_policy(Some("on"), None).off);
+        assert_eq!(parse_dns_policy(Some("on"), Some(" Corp.LAN ")).suffix.as_deref(), Some("corp.lan"));
+    }
 }

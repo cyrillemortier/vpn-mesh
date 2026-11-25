@@ -488,7 +488,7 @@ mod tests {
             authority_key: auth.public(),
             created_at: 0,
         };
-        let ctx = mesh_core::MeshContext { mesh: mesh.clone(), version: 1, issued_at: 0, members: vec![], crl_version: 0, crl: None, voters: vec![], entry_points: Default::default() };
+        let ctx = mesh_core::MeshContext { mesh: mesh.clone(), version: 1, issued_at: 0, members: vec![], crl_version: 0, crl: None, voters: vec![], entry_points: Default::default(), dns: Default::default() };
         let signed = sign_context(&auth, &ctx).unwrap();
         assert_eq!(verify_context(&mesh, &signed).unwrap().version, 1);
         let thief = DeviceIdentity::generate().unwrap();

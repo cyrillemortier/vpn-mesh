@@ -86,6 +86,12 @@ pub struct NodeConfig {
     /// Résolveur DNS annoncé aux clients de la sortie (`MESH_EXIT_DNS` l'emporte).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_dns: Option<String>,
+    /// DNS du mesh sur cet appareil (Contrats v20) : `mesh dns on|off`, défaut oui. Le mesh peut aussi le couper pour tous (`MESH_DNS=off`).
+    #[serde(default = "default_true")]
+    pub dns: bool,
+    /// Suffixe des noms du mesh imposé sur cet appareil (sinon celui du mesh, sinon `<nom-du-mesh>.mesh`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_suffix: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -259,6 +265,8 @@ fn ensure_node_config(dir: &Path, name: &str, port: u16) -> Result<NodeConfig> {
             exit_allow_lan: true,
             exit_offer: false,
             exit_dns: None,
+            dns: true,
+            dns_suffix: None,
         }
     };
     write_toml(&path, &cfg)?;
@@ -492,6 +500,8 @@ pub(crate) fn admit_core(authority_dir: &Path, body: &JoinRequestBody, o: &Admit
         Some(name) => k8s::replace_by_name(authority_dir, &mesh, &identity, &body, &mut ipam, name, now, new_crl, freed_ip)?,
         None => (new_crl, freed_ip, Vec::new()),
     };
+    // Contrats v20 : la dernière adresse hôte est celle du résolveur DNS du mesh, jamais attribuée à un nœud.
+    let dns_ip = mesh_core::dns::dns_ip(&mesh.address_space);
     let used: Vec<Ipv4Addr> = ipam
         .assigned
         .iter()
@@ -502,6 +512,9 @@ pub(crate) fn admit_core(authority_dir: &Path, body: &JoinRequestBody, o: &Admit
         (Some(ip), _) => {
             if !mesh.address_space.contains(&ip) {
                 bail!("{ip} n'est pas dans {}", mesh.address_space);
+            }
+            if Some(ip) == mesh_core::dns::dns_ip(&mesh.address_space) {
+                bail!("{ip} est réservée au résolveur DNS du mesh");
             }
             if ip == mesh.address_space.network() || ip == mesh.address_space.broadcast() {
                 bail!("{ip} est l'adresse réseau/broadcast de {}", mesh.address_space);
@@ -517,7 +530,7 @@ pub(crate) fn admit_core(authority_dir: &Path, body: &JoinRequestBody, o: &Admit
             None => mesh
                 .address_space
                 .hosts()
-                .find(|h| !used.contains(h))
+                .find(|h| !used.contains(h) && Some(*h) != dns_ip)
                 .ok_or_else(|| anyhow!("plus d'adresse libre dans {}", mesh.address_space))?,
         },
     };
@@ -1299,6 +1312,22 @@ pub fn set_exit_offer(dir: &Path, on: bool, dns: Option<Option<std::net::IpAddr>
     Ok(())
 }
 
+/// Active ou coupe le DNS du mesh sur cet appareil (`node.toml` `dns`) ; `suffix` : `Some(None)` efface le suffixe imposé.
+/// Pris en compte au prochain démarrage du démon.
+pub fn set_dns(dir: &Path, on: bool, suffix: Option<Option<String>>) -> Result<()> {
+    let suffix = match suffix {
+        Some(Some(s)) => Some(Some(mesh_core::dns::normalize_suffix(&s).ok_or_else(|| anyhow!("suffixe DNS invalide : « {s} »"))?)),
+        other => other,
+    };
+    update_node_config(dir, |c| {
+        c.dns = on;
+        if let Some(s) = suffix {
+            c.dns_suffix = s;
+        }
+    })?;
+    Ok(())
+}
+
 /// Accorde (`grant`) ou retire un rôle à un nœud (autorité uniquement). Rôles gérés : `exit` et `invite`.
 ///
 /// L'enregistrement de l'IPAM est la source des certificats renouvelés : le nœud reçoit le nouveau rôle à son prochain
@@ -1630,6 +1659,22 @@ impl LoadedNode {
             exit_offer: self.exit_offer(),
             exit: self.exit_selection(),
             exit_route_assumed: false,
+            dns: self.dns_config(),
+        }
+    }
+
+    /// DNS du mesh pour ce démarrage (Contrats v20) : actif si l'appareil (`node.toml` `dns`) ET le mesh (contexte signé,
+    /// `MESH_DNS` de l'autorité) ne le coupent pas. Suffixe : appareil, sinon mesh, sinon `<nom-du-mesh>.mesh`.
+    /// Le contexte est lu au démarrage : un changement de politique du mesh est pris en compte au démarrage suivant.
+    pub fn dns_config(&self) -> mesh_dataplane::DnsConfig {
+        let policy = context::load_context(&self.dir).map(|(c, _)| c.dns).unwrap_or_default();
+        let ip = mesh_core::dns::dns_ip(&self.mesh.address_space);
+        mesh_dataplane::DnsConfig {
+            enabled: self.config.dns && !policy.off && ip.is_some(),
+            ip,
+            suffix: mesh_core::dns::effective_suffix(&self.mesh.name, self.config.dns_suffix.as_deref(), &policy),
+            relay: false,
+            upstream: Vec::new(),
         }
     }
 
@@ -2784,6 +2829,38 @@ mod tests {
         set_role(&a, &load(&a).unwrap().config.node_id.to_string(), "exit", true).unwrap();
         let after = load(&a).unwrap().cert_body;
         assert!(after.can_exit() && after.serial > before && after.roles.contains(&"authority".to_string()));
+    }
+
+    #[test]
+    fn dns_du_mesh_ip_reservee_et_options() {
+        let (a, b) = (tmp(), tmp());
+        init(&a, "Mon Mesh");
+        let req = create_join_request(&b, "tel", 51820).unwrap();
+        // l'adresse du résolveur n'est jamais attribuée, même demandée explicitement
+        let err = admit(&a, &req, &AdmitOptions { ip: Some("10.73.255.254".parse().unwrap()), ..Default::default() }).unwrap_err();
+        assert!(err.to_string().contains("résolveur DNS"), "{err}");
+        let (cert, tok) = admit(&a, &req, &AdmitOptions::default()).unwrap();
+        assert_ne!(cert.mesh_ip, "10.73.255.254".parse::<Ipv4Addr>().unwrap());
+        join(&b, &tok).unwrap();
+        // défauts : actif, suffixe <mesh>.mesh, adresse magique
+        let c = load(&b).unwrap().dns_config();
+        assert!(c.enabled);
+        assert_eq!(c.ip, Some("10.73.255.254".parse().unwrap()));
+        assert_eq!(c.suffix, "mon-mesh.mesh");
+        // niveau appareil
+        set_dns(&b, false, None).unwrap();
+        assert!(!load(&b).unwrap().dns_config().enabled);
+        set_dns(&b, true, Some(Some("Corp.LAN".into()))).unwrap();
+        let c = load(&b).unwrap().dns_config();
+        assert!(c.enabled && c.suffix == "corp.lan");
+        assert!(set_dns(&b, true, Some(Some(" . ".into()))).is_err());
+        set_dns(&b, true, Some(None)).unwrap();
+        assert_eq!(load(&b).unwrap().dns_config().suffix, "mon-mesh.mesh");
+        // un node.toml ancien (sans ces champs) : DNS actif
+        let text = std::fs::read_to_string(b.join(NODE_FILE)).unwrap();
+        let legacy: String = text.lines().filter(|l| !l.starts_with("dns")).map(|l| format!("{l}\n")).collect();
+        std::fs::write(b.join(NODE_FILE), legacy).unwrap();
+        assert!(load(&b).unwrap().dns_config().enabled);
     }
 }
 

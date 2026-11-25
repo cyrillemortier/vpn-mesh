@@ -59,6 +59,13 @@ pub struct Status {
     pub exit_kill_switch: bool,
     #[serde(default)]
     pub exit_allow_lan: bool,
+    /// DNS du mesh actif sur cet appareil (Contrats v20) : suffixe et adresse du résolveur.
+    #[serde(default)]
+    pub dns_enabled: bool,
+    #[serde(default)]
+    pub dns_suffix: String,
+    #[serde(default)]
+    pub dns_ip: Option<Ipv4Addr>,
 }
 
 /// Un nœud de sortie dans la liste (`mesh exit list`, `/api/status`, page web, Android).

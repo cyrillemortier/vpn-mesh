@@ -40,14 +40,20 @@ object MeshBridge {
 
     @JvmStatic external fun nativeRelayStop()
 
-    /** JSON `{address, prefix, mtu, routes[], listenPort}` ou `{error}`. */
+    /** JSON `{address, prefix, mtu, routes[], listenPort, meshDns{enabled, ip, suffix}, exit?}` ou `{error}`. */
     @JvmStatic external fun nativeConfig(stateDir: String): String
 
     /** fd UDP brut (à protéger avec VpnService.protect), -1 si échec. */
     @JvmStatic external fun nativeCreateSocket(stateDir: String): Int
 
-    /** Prend possession des deux fds. `exitRoute` : le VPN a été construit avec la route 0.0.0.0/0 vers la sortie. */
-    @JvmStatic external fun nativeStart(stateDir: String, tunFd: Int, udpFd: Int, exitRoute: Boolean): Boolean
+    /**
+     * Prend possession des deux fds. `exitRoute` : le VPN a été construit avec la route 0.0.0.0/0 vers la sortie.
+     * `dnsOn` : le VPN a été construit avec le DNS du mesh ; `dnsUpstream` : DNS du réseau sous-jacent (séparés par des
+     * virgules), vers lesquels le moteur relaie les requêtes hors suffixe.
+     */
+    @JvmStatic external fun nativeStart(
+        stateDir: String, tunFd: Int, udpFd: Int, exitRoute: Boolean, dnsOn: Boolean, dnsUpstream: String
+    ): Boolean
 
     /**
      * Enregistre le service pour que le moteur protège ses sockets TCP (relais WSS) avec `VpnService.protect`,

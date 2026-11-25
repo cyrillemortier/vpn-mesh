@@ -196,6 +196,8 @@ Manifestes : `homelab-k8s/k8s/rust-mesh/` (Application ArgoCD `rust-mesh`). Nœu
 
 **Console d'administration** (Contrats v17, 0.6.0) : `MESH_CONSOLE_ADDR=$(POD_IP):8084` sur les répliques d'autorité (jamais `0.0.0.0`), Service `rust-mesh-console` et route Traefik sur le nom interne seulement (`https://mesh.priv.mortier.live/`) : carte, nœuds, rôles `invite`/`exit`, révocation, invitations par QR. Réservée au réseau local.
 
+**DNS du mesh** (Contrats v20, 0.7.0) : `MESH_DNS=on|off` (défaut `on`) et `MESH_DNS_SUFFIX` (défaut `<nom-du-mesh>.mesh`, ex. `homelab.mesh`) sur les répliques d'autorité, mêmes valeurs sur toutes (reprises dans le contexte signé, propagées aux appareils à la prochaine reconstruction du contexte). Les appareils résolvent `<nom-du-nœud>.<suffixe>` par un résolveur intégré au moteur (dernière adresse de l'espace du mesh, `10.73.255.254` : jamais attribuée) ; un pod garde le DNS du cluster (pas de systemd-resolved : avertissement sans effet).
+
 **Rôles par défaut du réseau** (Contrats v16) : `MESH_DEFAULT_ROLES=member,invite` sur les répliques d'autorité donne le droit d'inviter à tout appareil enrôlé par code (seuls `member` et `invite` sont permis).
 
 Un nœud peut offrir une sortie Internet (Contrats v12) : rôle `exit` accordé par l'autorité (`mesh grant <nœud> exit`, puis `mesh renew` sur le nœud, ou `mesh invite --role exit` à l'enrôlement) et opt-in `MESH_EXIT_NODE=on` (optionnel : `MESH_EXIT_DNS=<ip>`, résolveur annoncé aux clients).

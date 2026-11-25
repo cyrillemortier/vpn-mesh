@@ -20,6 +20,8 @@ pub enum Event {
     Udp { src: SocketAddr, data: Vec<u8> },
     /// Itinérance : l'endpoint du pair a changé après un déchiffrement authentifié.
     Roam { id: NodeId, src: SocketAddr },
+    /// Paquet IP/UDP vers le résolveur du mesh, lu sur la TUN par le chemin rapide (Contrats v20) : traité par le contrôle.
+    Dns(Vec<u8>),
     /// Erreur fatale d'un thread de données.
     Fatal(String),
 }

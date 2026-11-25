@@ -6,7 +6,9 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
 import android.net.IpPrefix
+import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
 import android.os.Handler
@@ -80,7 +82,17 @@ class MeshVpnService : VpnService() {
         }
         val exit = cfg.optJSONObject("exit")
         val exitOn = exit != null && routeOn
-        if (exit != null && exitOn) addExitRoutes(builder, exit)
+        // DNS du mesh (Contrats v20) : le DNS du VPN reçoit TOUTES les requêtes ; le moteur répond au suffixe du mesh et
+        // relaie le reste (DNS du réseau sous-jacent, relevés AVANT que le VPN ne devienne le réseau actif).
+        val meshDns = cfg.optJSONObject("meshDns")
+        val dnsIp = meshDns?.optString("ip").orEmpty().takeIf { it.isNotEmpty() && it != "null" }
+        val dnsOn = dnsIp != null && meshDns!!.optBoolean("enabled") && Settings.dnsEnabled(this)
+        val upstream = if (dnsOn) underlyingDns() else ""
+        if (exit != null && exitOn) addExitRoutes(builder, exit, addDns = !dnsOn)
+        if (dnsOn) {
+            builder.addDnsServer(dnsIp!!)
+            meshDns!!.optString("suffix").takeIf { it.isNotEmpty() }?.let { builder.addSearchDomain(it) }
+        }
         val pfd = builder.establish()
         if (pfd == null) {
             lastError = "VPN non autorisé"
@@ -96,7 +108,7 @@ class MeshVpnService : VpnService() {
         exitRouteApplied = exitOn
         exitPending = 0
         // detachFd : Rust devient propriétaire du fd TUN.
-        if (!MeshBridge.nativeStart(dir, pfd.detachFd(), udpFd, exitOn)) {
+        if (!MeshBridge.nativeStart(dir, pfd.detachFd(), udpFd, exitOn, dnsOn, upstream)) {
             lastError = "démarrage du moteur échoué"
             tun = null
             return false
@@ -115,7 +127,7 @@ class MeshVpnService : VpnService() {
      * IPv6, il est donc bloqué au lieu de sortir en clair. DNS : celui annoncé par la sortie, sinon un défaut joint
      * à travers le tunnel.
      */
-    private fun addExitRoutes(builder: Builder, exit: JSONObject) {
+    private fun addExitRoutes(builder: Builder, exit: JSONObject, addDns: Boolean = true) {
         val exclude = strings(exit.optJSONArray("exclude"))
         if (exclude.isEmpty()) {
             builder.addRoute("0.0.0.0", 0)
@@ -132,9 +144,28 @@ class MeshVpnService : VpnService() {
             }
         }
         if (exit.optBoolean("blockV6", true)) builder.addRoute("::", 0)
-        val dns = exitDns?.let { listOf(it) } ?: strings(exit.optJSONArray("dns"))
-        for (d in dns) builder.addDnsServer(d)
+        // Avec le DNS du mesh, le moteur relaie lui-même vers la DNS de la sortie (par le tunnel) : un seul serveur déclaré.
+        if (addDns) {
+            val dns = exitDns?.let { listOf(it) } ?: strings(exit.optJSONArray("dns"))
+            for (d in dns) builder.addDnsServer(d)
+        }
     }
+
+    /**
+     * DNS du réseau actif hors VPN (LinkProperties), séparés par des virgules ; vide si aucun. À lire avant `establish()`.
+     */
+    private fun underlyingDns(): String = runCatching {
+        val cm = getSystemService(ConnectivityManager::class.java)
+        val nets = listOfNotNull(cm.activeNetwork) + cm.allNetworks.toList()
+        for (n in nets) {
+            val caps = cm.getNetworkCapabilities(n) ?: continue
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+            val servers = cm.getLinkProperties(n)?.dnsServers?.mapNotNull { it.hostAddress } ?: continue
+            if (servers.isNotEmpty()) return@runCatching servers.joinToString(",")
+        }
+        ""
+    }.getOrDefault("")
 
     /**
      * Surveille la sortie : sans kill switch, la route par défaut est retirée quand la sortie est injoignable (trafic

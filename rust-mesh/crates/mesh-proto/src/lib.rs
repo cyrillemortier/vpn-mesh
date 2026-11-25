@@ -946,7 +946,7 @@ mod tests {
                 serial: 1,
             })
             .collect();
-        let ctx = mesh_core::MeshContext { mesh: mesh.clone(), version: 3, issued_at: 9, members, crl_version: 0, crl: None, voters: vec![], entry_points: Default::default() };
+        let ctx = mesh_core::MeshContext { mesh: mesh.clone(), version: 3, issued_at: 9, members, crl_version: 0, crl: None, voters: vec![], entry_points: Default::default(), dns: Default::default() };
         let signed = mesh_crypto::sign_context(&authority, &ctx).unwrap();
         let chunks = split_context(&signed, 3);
         assert!(chunks.len() > 3, "le contexte doit tenir sur plusieurs fragments");

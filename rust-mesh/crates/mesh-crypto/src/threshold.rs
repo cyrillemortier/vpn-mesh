@@ -202,7 +202,7 @@ mod tests {
         }
         // Une signature à seuil passe aussi les vérifications de haut niveau (contexte du mesh signé par le groupe).
         let mesh = mesh_with(group);
-        let ctx = mesh_core::MeshContext { mesh: mesh.clone(), version: 1, issued_at: 0, members: vec![], crl_version: 0, crl: None, voters: vec![], entry_points: Default::default() };
+        let ctx = mesh_core::MeshContext { mesh: mesh.clone(), version: 1, issued_at: 0, members: vec![], crl_version: 0, crl: None, voters: vec![], entry_points: Default::default(), dns: Default::default() };
         let body = mesh_core::to_cbor(&ctx).unwrap();
         let sig = sign_with(&[&keys[&2], &keys[&3]], &public, sig_context::MESH_CONTEXT, &body).unwrap();
         let signed = mesh_core::SignedContext { body: mesh_core::ByteBuf(body), signature: sig };
@@ -254,6 +254,7 @@ mod tests {
             crl: None,
             voters: vec!["00000000000000a1".into(), "00000000000000a2".into(), "00000000000000a3".into()],
             entry_points: Default::default(),
+            dns: Default::default(),
         };
         let body = mesh_core::to_cbor(&ctx).unwrap();
         let sig = sign_with(&[&backups[0], &backups[1]], &pub2, sig_context::MESH_CONTEXT, &body).unwrap();

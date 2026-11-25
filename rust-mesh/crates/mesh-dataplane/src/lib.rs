@@ -1,5 +1,6 @@
 //! Moteur de données userspace : WireGuard (boringtun) + plan de contrôle Hello.
 
+pub mod dns;
 mod engine;
 pub mod exit;
 mod peer;
@@ -14,6 +15,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+pub use dns::DnsConfig;
 pub use engine::Engine;
 pub use exit::{ExitRouting, ExitSelection};
 pub use mesh_proto::ExitOffer;
@@ -57,6 +59,8 @@ pub struct EngineConfig {
     /// Réplique d'autorité (Contrats v11) : clé d'autorité qui signe JoinResponse et RenewResponse à la place de l'identité du nœud
     /// (chaque réplique garde sa propre identité de nœud). Absent : l'identité du nœud signe (autorité unique, membres).
     pub authority_signer: Option<Arc<mesh_crypto::DeviceIdentity>>,
+    /// DNS du mesh (Contrats v20) : résolveur intégré sur l'adresse magique, décidé par `mesh-node` (défaut : désactivé).
+    pub dns: DnsConfig,
 }
 
 pub enum EngineCmd {

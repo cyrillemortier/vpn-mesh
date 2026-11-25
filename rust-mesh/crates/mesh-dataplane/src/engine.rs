@@ -119,6 +119,9 @@ impl Engine {
         };
         let wss_params = cfg.relay_url.clone().map(&wss_mk);
         let mut state = State::new(cfg, routes, port, crate::local_endpoints(port))?;
+        let (dns_back_tx, mut dns_back_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        state.set_dns_back(dns_back_tx);
+        let dns_ip = state.dns_ip();
 
         // Relais (Contrats v8) : sockets virtuels par nœud, client WSS éventuel.
         let (shim_out_tx, mut shim_out_rx) = mpsc::channel::<(mesh_core::NodeId, Vec<u8>)>(2048);
@@ -145,7 +148,7 @@ impl Engine {
         let (ev_tx, mut ev_rx) = mpsc::channel::<Event>(4096);
         #[cfg(target_os = "linux")]
         let mut pump = if tun.tcp_gso() && !*shutdown.borrow() {
-            match crate::pump::linux::Pump::start(tun.clone(), udp.clone(), state.publish(), ev_tx.clone()) {
+            match crate::pump::linux::Pump::start(tun.clone(), udp.clone(), state.publish(), ev_tx.clone(), dns_ip) {
                 Ok(p) => Some(p),
                 Err(e) => return Err(anyhow::anyhow!("démarrage des threads de données : {e}")),
             }
@@ -198,6 +201,10 @@ impl Engine {
                             state.on_udp(src, &data, &mut out_buf, &mut io);
                         }
                         Event::Roam { id, src } => state.on_roam(id, src),
+                        Event::Dns(pkt) => {
+                            let mut io = NetIo { udp: &udp, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref() };
+                            state.on_dns(&pkt, &mut io);
+                        }
                         Event::Fatal(m) => { io_err = Some(anyhow::anyhow!(m)); break; }
                     },
                     _ = tick.tick() => {
@@ -243,6 +250,10 @@ impl Engine {
                     Some((dest, data)) = shim_out_rx.recv() => {
                         let mut io = NetIo { udp: &udp, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref() };
                         state.route_out(dest, &data, &mut io);
+                    },
+                    Some(pkt) = dns_back_rx.recv() => {
+                        let mut io = NetIo { udp: &udp, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref() };
+                        io.tun(&pkt);
                     },
                     Some((src, data)) = wss_in_rx.recv() => {
                         if !wss_rx_logged {

@@ -17,6 +17,10 @@ object Settings {
     fun setIntervalSec(ctx: Context, v: Int) = p(ctx).edit().putInt("interval_sec", v).apply()
     fun intervalMs(ctx: Context): Long = intervalSec(ctx) * 1000L
 
+    /** DNS du mesh (`<nom>.<suffixe>` résolu par le moteur) : pris en compte au prochain démarrage du VPN. */
+    fun dnsEnabled(ctx: Context): Boolean = p(ctx).getBoolean("mesh_dns", true)
+    fun setDnsEnabled(ctx: Context, v: Boolean) = p(ctx).edit().putBoolean("mesh_dns", v).apply()
+
     /** Le propriétaire veut le VPN actif : relancé après un redémarrage ou une mise à jour (StartReceiver). */
     fun wantUp(ctx: Context): Boolean = p(ctx).getBoolean("want_up", false)
     fun setWantUp(ctx: Context, v: Boolean) = p(ctx).edit().putBoolean("want_up", v).apply()

@@ -72,6 +72,24 @@ pub fn exit_json(sel: &mesh_dataplane::ExitSelection, keep: &[ipnet::Ipv4Net]) -
     }))
 }
 
+/// Bloc `meshDns` du JSON de configuration (Contrats v20) : `enabled` tient compte du mesh et de `node.toml` ; l'application
+/// y ajoute son propre interrupteur (Paramètres). `ip` et `suffix` alimentent `addDnsServer` et `addSearchDomain`.
+pub fn mesh_dns_json(c: &mesh_dataplane::DnsConfig) -> serde_json::Value {
+    serde_json::json!({
+        "enabled": c.enabled,
+        "ip": c.ip.map(|i| i.to_string()),
+        "suffix": c.suffix,
+    })
+}
+
+/// Active le DNS du mesh pour CE démarrage (`dns_on` : interrupteur de l'application) ; les requêtes hors suffixe sont
+/// relayées (le DNS du VPN reçoit tout sur Android) vers `upstream` (DNS du réseau sous-jacent, séparés par des virgules).
+pub fn apply_dns(dns: &mut mesh_dataplane::DnsConfig, dns_on: bool, upstream: &str) {
+    dns.enabled = dns.enabled && dns_on;
+    dns.relay = true;
+    dns.upstream = upstream.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+}
+
 fn op_config(dir: &Path) -> anyhow::Result<String> {
     let node = mesh_node::load(dir)?;
     let space = node.mesh.address_space;
@@ -85,6 +103,7 @@ fn op_config(dir: &Path) -> anyhow::Result<String> {
     if let Some(x) = exit_json(&node.exit_selection(), &[space]) {
         v["exit"] = x;
     }
+    v["meshDns"] = mesh_dns_json(&node.dns_config());
     Ok(v.to_string())
 }
 
@@ -499,7 +518,7 @@ fn run_engine(
 }
 
 /// `exit_route` : le VPN vient d'être construit avec la route par défaut vers la sortie.
-fn op_start(dir: &Path, tun_fd: i32, udp_fd: i32, exit_route: bool) -> bool {
+fn op_start(dir: &Path, tun_fd: i32, udp_fd: i32, exit_route: bool, dns_on: bool, dns_upstream: &str) -> bool {
     logcat::init();
     if tun_fd < 0 || udp_fd < 0 {
         return false;
@@ -515,6 +534,7 @@ fn op_start(dir: &Path, tun_fd: i32, udp_fd: i32, exit_route: bool) -> bool {
     };
     let mut cfg = node.engine_config(None);
     cfg.exit_route_assumed = exit_route;
+    apply_dns(&mut cfg.dns, dns_on, dns_upstream);
     CONTROLLER.start(move |sd, st, ready| run_engine(cfg, tun, udp, sd, st, ready))
 }
 
@@ -785,10 +805,13 @@ mod jni_glue {
         tun_fd: i32,
         udp_fd: i32,
         exit_route: bool,
+        dns_on: bool,
+        dns_upstream: JString<'l>,
     ) -> bool {
         env.with_env(|env| -> JResult<_> {
             let dir = dir_of(env, &state_dir)?;
-            Ok(op_start(&dir, tun_fd, udp_fd, exit_route))
+            let upstream = arg(env, &dns_upstream)?;
+            Ok(op_start(&dir, tun_fd, udp_fd, exit_route, dns_on, &upstream))
         })
         .resolve::<ThrowRuntimeExAndDefault>()
     }
@@ -927,6 +950,26 @@ mod tests {
         let v = exit_json(&mesh_dataplane::ExitSelection { allow_lan: false, ..sel }, &[space]).unwrap();
         assert!(v["exclude"].as_array().unwrap().is_empty() && v["complement"].as_array().unwrap().is_empty());
         assert_eq!(v["dns"][0], "1.1.1.1");
+    }
+
+    #[test]
+    fn config_du_dns_du_mesh() {
+        let mut c = mesh_dataplane::DnsConfig {
+            enabled: true,
+            ip: Some("10.73.255.254".parse().unwrap()),
+            suffix: "homelab.mesh".into(),
+            ..Default::default()
+        };
+        let v = mesh_dns_json(&c);
+        assert_eq!((v["enabled"].as_bool(), v["ip"].as_str(), v["suffix"].as_str()), (Some(true), Some("10.73.255.254"), Some("homelab.mesh")));
+        // le moteur Android relaie le hors-suffixe vers les DNS du réseau (valeurs invalides ignorées)
+        let mut d = c.clone();
+        apply_dns(&mut d, true, "192.168.1.1, 8.8.8.8,,pas-une-ip");
+        assert!(d.enabled && d.relay);
+        assert_eq!(d.upstream, vec!["192.168.1.1".parse::<std::net::IpAddr>().unwrap(), "8.8.8.8".parse().unwrap()]);
+        // interrupteur de l'application coupé : rien n'est intercepté
+        apply_dns(&mut c, false, "");
+        assert!(!c.enabled);
     }
 }
 

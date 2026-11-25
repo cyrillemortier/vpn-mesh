@@ -87,15 +87,17 @@ pub(crate) fn exit_route_cmds(ifname: &str, on: bool) -> Vec<Vec<String>> {
 
 /// Commandes `resolvectl` : DNS de la sortie sur l'interface du mesh, domaine `~.` (toutes les requêtes) ; `None` : retour
 /// à la configuration d'origine (`revert`).
-pub(crate) fn dns_cmds(ifname: &str, dns: Option<std::net::IpAddr>) -> Vec<Vec<String>> {
-    let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-    match dns {
-        Some(ip) => vec![
-            v(&["resolvectl", "dns", ifname, &ip.to_string()]),
-            v(&["resolvectl", "domain", ifname, "~."]),
-            v(&["resolvectl", "default-route", ifname, "yes"]),
-        ],
-        None => vec![v(&["resolvectl", "revert", ifname])],
+pub(crate) fn dns_cmds(ifname: &str, dns: Option<std::net::IpAddr>, mesh: Option<&crate::MeshDns>) -> Vec<Vec<String>> {
+    crate::dns::resolvectl_cmds(ifname, dns, mesh)
+}
+
+/// Applique la configuration DNS du lien (DNS de la sortie et/ou du mesh) si systemd-resolved est présent ; sinon
+/// avertissement, jamais d'échec.
+pub(crate) fn dns_apply(ifname: &str, exit_dns: Option<std::net::IpAddr>, mesh: Option<&crate::MeshDns>) {
+    if have_resolvectl() {
+        run_all(&dns_cmds(ifname, exit_dns, mesh));
+    } else if mesh.is_some() {
+        tracing::warn!("systemd-resolved absent (resolvectl) : le DNS du mesh n'est pas installé, les noms du mesh ne se résolvent pas depuis cet appareil");
     }
 }
 
@@ -116,7 +118,7 @@ fn have_resolvectl() -> bool {
 /// Applique le passage à `new` depuis `prev` : route par défaut (IPv4 via mesh0, IPv6 bloqué) et DNS.
 /// L'option `allow_lan` n'a pas de coût ici : les routes plus spécifiques de la table principale (réseaux locaux
 /// connectés) l'emportent déjà sur le défaut grâce à la règle `suppress_prefixlength 0`.
-pub fn exit_apply(ifname: &str, prev: &crate::ExitRouting, new: &crate::ExitRouting) {
+pub fn exit_apply(ifname: &str, prev: &crate::ExitRouting, new: &crate::ExitRouting, mesh: Option<&crate::MeshDns>) {
     if new.default_route && !prev.default_route {
         ensure_rules_family("-4");
         ensure_rules_family("-6");
@@ -131,12 +133,13 @@ pub fn exit_apply(ifname: &str, prev: &crate::ExitRouting, new: &crate::ExitRout
     }
     if new.dns != prev.dns {
         if new.dns.is_none() && prev.dns.is_some() {
+            // retour à la configuration d'origine, en gardant le DNS du mesh s'il est actif
             if have_resolvectl() {
-                run_all(&dns_cmds(ifname, None));
+                run_all(&dns_cmds(ifname, None, mesh));
             }
         } else if new.dns.is_some() {
             if have_resolvectl() {
-                run_all(&dns_cmds(ifname, new.dns));
+                run_all(&dns_cmds(ifname, new.dns, mesh));
             } else {
                 tracing::warn!("systemd-resolved absent (resolvectl) : le DNS de la sortie n'est pas appliqué, vos requêtes DNS passent par le tunnel avec votre résolveur actuel");
             }
@@ -287,9 +290,9 @@ mod tests {
         let off = exit_route_cmds("mesh0", false);
         assert_eq!(off[0].join(" "), "ip -4 route del default dev mesh0 table 5274");
         assert_eq!(off[1].join(" "), "ip -6 route del unreachable default table 5274");
-        let d = dns_cmds("mesh0", Some("1.1.1.1".parse().unwrap()));
+        let d = dns_cmds("mesh0", Some("1.1.1.1".parse().unwrap()), None);
         assert_eq!(d[0].join(" "), "resolvectl dns mesh0 1.1.1.1");
         assert_eq!(d[1].join(" "), "resolvectl domain mesh0 ~.");
-        assert_eq!(dns_cmds("mesh0", None)[0].join(" "), "resolvectl revert mesh0");
+        assert_eq!(dns_cmds("mesh0", None, None)[0].join(" "), "resolvectl revert mesh0");
     }
 }

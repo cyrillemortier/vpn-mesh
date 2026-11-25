@@ -34,6 +34,7 @@ impl Pump {
         udp: Arc<UdpSocket>,
         publish: Arc<Publish>,
         ev: mpsc::Sender<Event>,
+        dns_ip: Option<Ipv4Addr>,
     ) -> io::Result<Pump> {
         let fd = udp.as_raw_fd();
         let no_gso = std::env::var_os("RUST_MESH_NO_GSO").is_some();
@@ -49,7 +50,7 @@ impl Pump {
             handles.push(
                 std::thread::Builder::new()
                     .name("mesh-tx".into())
-                    .spawn(move || tx_loop(&tun, &udp, publish, &ev, &stop, slot, gso))?,
+                    .spawn(move || tx_loop(&tun, &udp, publish, &ev, &stop, slot, gso, dns_ip))?,
             );
         }
         {
@@ -77,6 +78,7 @@ fn fatal(ev: &mpsc::Sender<Event>, msg: String) {
 }
 
 /// TUN → chiffrement → UDP.
+#[allow(clippy::too_many_arguments)]
 fn tx_loop(
     tun: &AsyncDevice,
     udp: &UdpSocket,
@@ -85,6 +87,7 @@ fn tx_loop(
     stop: &AtomicBool,
     slot: usize,
     gso: bool,
+    dns_ip: Option<Ipv4Addr>,
 ) {
     let sync = std::ops::Deref::deref(tun);
     let mut reader = Reader::new(publish);
@@ -123,6 +126,11 @@ fn tx_loop(
                     continue; // IPv6 ignoré (phase 1)
                 }
                 let dst = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
+                // DNS du mesh (Contrats v20) : transmis au thread de contrôle avant la table (la route par défaut d'une sortie l'avalerait).
+                if dns_ip == Some(dst) && crate::dns::is_dns_packet(pkt, dst) {
+                    let _ = ev.try_send(Event::Dns(pkt.to_vec()));
+                    continue;
+                }
                 let Some(pi) = table.lookup(dst) else { continue };
                 if cur.as_ref().map(|c| c.0) != Some(pi) {
                     drop(cur.take());

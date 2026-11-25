@@ -356,7 +356,10 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
         let std_udp = mesh_platform::bind_udp(node.config.listen_port)
             .with_context(|| format!("ouverture du port UDP {}", node.config.listen_port))?;
         let udp = tokio::net::UdpSocket::from_std(std_udp)?;
-        let routes = Arc::new(mesh_platform::SystemRoutes::new(ifname.clone(), if_index));
+        // DNS du mesh (Contrats v20) : DNS fractionné du système vers le résolveur du moteur ; échec non fatal.
+        let dns_cfg = node.dns_config();
+        let mesh_dns = dns_cfg.active_ip().map(|ip| mesh_platform::MeshDns { ip, suffix: dns_cfg.suffix.clone() });
+        let routes = Arc::new(mesh_platform::SystemRoutes::new(ifname.clone(), if_index).with_mesh_dns(mesh_dns));
         // Offre de sortie : opt-in local ET rôle `exit` du certificat (l'annonce est de toute façon gardée par le moteur).
         // Le NAT est posé dès que l'offre est activée en local (le rôle `exit` peut arriver à chaud, sans redémarrage).
         let exit_offer = node.exit_offer();
@@ -938,6 +941,20 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
                     };
                     mesh_node::set_exit_offer(&self.dir, on, dns)?;
                     // Le NAT et ip_forward sont posés au démarrage du moteur : on le redémarre s'il tourne.
+                    if self.is_running().await {
+                        self.stop().await;
+                        self.start().await?;
+                    }
+                    Ok(Response::ok())
+                }
+                Request::Dns { on, suffix } => {
+                    let suffix = match suffix.as_deref().map(str::trim) {
+                        None => None,
+                        Some("") => Some(None),
+                        Some(s) => Some(Some(s.to_string())),
+                    };
+                    mesh_node::set_dns(&self.dir, on, suffix)?;
+                    // L'intégration système (resolvectl, NRPT, /etc/resolver) est posée au démarrage du moteur.
                     if self.is_running().await {
                         self.stop().await;
                         self.start().await?;

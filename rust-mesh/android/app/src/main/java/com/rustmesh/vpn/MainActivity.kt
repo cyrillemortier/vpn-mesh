@@ -641,6 +641,15 @@ class MainActivity : Activity() {
         spin.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, labels)
         spin.setSelection(Settings.intervalsSec.indexOf(Settings.intervalSec(this)))
         box.addView(spin)
+        val dnsBox = CheckBox(this).apply {
+            text = "DNS du mesh (<nom>.<suffixe>, ex. latitude7330.homelab.mesh)"
+            isChecked = Settings.dnsEnabled(this@MainActivity)
+        }
+        box.addView(dnsBox)
+        box.addView(TextView(this).apply {
+            text = "Pris en compte au prochain démarrage du VPN. L'autorité peut aussi le couper pour tout le mesh."
+            textSize = 12f
+        })
 
         // Nœud de sortie : tout le trafic de l'appareil passe par le nœud choisi (il voit ce trafic en clair).
         val dir = MeshVpnService.stateDir(this)
@@ -706,6 +715,7 @@ class MainActivity : Activity() {
             .setPositiveButton("Enregistrer") { _, _ ->
                 Settings.setShowMap(this, mapBox.isChecked)
                 Settings.setIntervalSec(this, Settings.intervalsSec[spin.selectedItemPosition])
+                Settings.setDnsEnabled(this, dnsBox.isChecked)
                 val checked = radios.indexOfChild(radios.findViewById(radios.checkedRadioButtonId))
                 val newId = ids.getOrElse(checked) { curId }
                 val changed = newId != curId || killBox.isChecked != cur.optBoolean("killSwitch", false) ||

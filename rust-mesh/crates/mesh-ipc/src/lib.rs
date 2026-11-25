@@ -69,6 +69,13 @@ pub enum Request {
         #[serde(default)]
         dns: Option<String>,
     },
+    /// Active ou coupe le DNS du mesh sur cet appareil (Contrats v20). `suffix` : suffixe imposé, chaîne vide pour l'effacer,
+    /// absent pour ne pas y toucher. Le démon redémarre le moteur s'il tourne.
+    Dns {
+        on: bool,
+        #[serde(default)]
+        suffix: Option<String>,
+    },
     /// Autorité : accorde (ou retire) un rôle (`exit`, `invite`) à un nœud ; effectif à son prochain renouvellement.
     Grant {
         target: String,

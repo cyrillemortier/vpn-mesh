@@ -142,6 +142,12 @@ pub struct State {
     exit_route_on: bool,
     exit_applied: Option<ExitRouting>,
     renew_now: bool,
+    /// DNS du mesh (Contrats v20).
+    dns: crate::DnsConfig,
+    /// Réponses DNS relayées (tâches asynchrones), à réécrire dans la TUN par le moteur.
+    dns_back: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+    /// Membres du dernier contexte du mesh adopté (noms connus même sans pair établi).
+    ctx_members: Vec<mesh_core::ContextMember>,
 }
 
 /// Vrai si l'une des adresses locales appartient à un réseau interne (jamais pour une liste vide).
@@ -296,6 +302,9 @@ impl State {
             exit_route_on: cfg.exit_route_assumed && cfg.exit.node.is_some(),
             exit_applied: None,
             renew_now: false,
+            dns: cfg.dns,
+            dns_back: None,
+            ctx_members: Vec::new(),
         };
         if st.exit_offer.is_some() && !st.own.can_exit() {
             warn!("offre de sortie demandée mais le certificat n'a pas le rôle `exit` : rien n'est annoncé (`mesh grant <nœud> exit` sur l'autorité)");
@@ -307,6 +316,7 @@ impl State {
             && let Ok(ctx) = mesh_crypto::verify_context(&st.mesh, &c)
         {
             st.ctx_version = ctx.version;
+            st.ctx_members = ctx.members;
             st.ctx_signed = Some(c);
         }
         Ok(st)
@@ -560,6 +570,11 @@ impl State {
         if pkt.len() < 20 || pkt[0] >> 4 != 4 {
             return; // IPv6 ignoré (phase 1)
         }
+        // DNS du mesh (Contrats v20) : intercepté avant la table de routage (la route par défaut d'une sortie l'avalerait).
+        if self.dns.active_ip().is_some_and(|ip| crate::dns::is_dns_packet(pkt, ip)) {
+            self.on_dns(pkt, io);
+            return;
+        }
         let dst = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
         let Some(id) = self.table.lookup(dst) else {
             debug!(%dst, "pas de route");
@@ -578,6 +593,79 @@ impl State {
             }
             TunnResult::Err(e) => debug!(?e, "encapsulate"),
             _ => {}
+        }
+    }
+
+    // ------------------------------------------------------------------ DNS du mesh (v20)
+
+    /// Canal par lequel les tâches de relais renvoient leur réponse (paquet IP complet) au moteur.
+    pub fn set_dns_back(&mut self, tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>) {
+        self.dns_back = Some(tx);
+    }
+
+    /// Adresse du résolveur à intercepter dans les threads de données (`None` : DNS inactif).
+    pub fn dns_ip(&self) -> Option<Ipv4Addr> {
+        self.dns.active_ip()
+    }
+
+    /// Noms connus : soi-même, les pairs et le contexte du mesh, hors révoqués.
+    pub fn dns_zone(&self) -> crate::dns::Zone {
+        use crate::dns::ZoneEntry;
+        let mut v = vec![ZoneEntry { node_id: self.node_id, name: self.own.name.clone(), ip: self.own.mesh_ip, serial: self.own.serial }];
+        v.extend(self.peers.values().map(|p| ZoneEntry { node_id: p.node_id, name: p.cert.name.clone(), ip: p.cert.mesh_ip, serial: p.cert.serial }));
+        v.extend(
+            self.ctx_members
+                .iter()
+                .filter(|m| !self.crl.is_revoked(&m.node_id))
+                .map(|m| ZoneEntry { node_id: m.node_id, name: m.name.clone(), ip: m.mesh_ip, serial: m.serial }),
+        );
+        crate::dns::Zone::build(&self.dns.suffix, v)
+    }
+
+    /// DNS à joindre par le tunnel quand la route par défaut passe par la sortie choisie : celui qu'elle annonce (IPv4 : le
+    /// moteur ne porte pas IPv6), sinon 1.1.1.1 (comme `DEFAULT_EXIT_DNS` côté Android).
+    fn exit_dns(&self) -> Option<Ipv4Addr> {
+        if !self.exit_route_on {
+            return None;
+        }
+        let peer = self.exit_sel.node.and_then(|id| self.peers.get(&id))?;
+        match peer.exit.as_ref().and_then(|o| o.dns) {
+            Some(std::net::IpAddr::V4(ip)) => Some(ip),
+            Some(_) | None => Some(crate::dns::FALLBACK_UPSTREAM),
+        }
+    }
+
+    /// Résolveurs amont d'un relais et protection du socket. Sortie Internet active avec sa DNS : elle seule, par le tunnel
+    /// (socket non protégé : la requête suit la route par défaut vers la sortie). Sinon : DNS du réseau sous-jacent fournis
+    /// par l'application, puis 1.1.1.1, socket protégé (hors tunnel).
+    fn dns_upstreams(&self) -> (Vec<SocketAddr>, bool) {
+        if let Some(ip) = self.exit_dns() {
+            return (vec![SocketAddr::new(ip.into(), 53)], false);
+        }
+        let mut v: Vec<SocketAddr> = self.dns.upstream.iter().map(|ip| SocketAddr::new(*ip, 53)).collect();
+        v.push(SocketAddr::new(crate::dns::FALLBACK_UPSTREAM.into(), 53));
+        v.dedup();
+        (v, true)
+    }
+
+    /// Paquet UDP vers le résolveur du mesh : répond depuis la zone, ou relaie (hors suffixe, si autorisé : Android, ou
+    /// sortie Internet avec DNS, dont la configuration système n'envoie alors tout qu'à ce résolveur).
+    pub fn on_dns<I: PacketIo>(&mut self, pkt: &[u8], io: &mut I) {
+        let Some(dns_ip) = self.dns.active_ip() else { return };
+        let Some(q) = crate::dns::intercept(pkt, dns_ip) else { return };
+        let relay = self.dns.relay || self.exit_dns().is_some();
+        match crate::dns::answer(&self.dns_zone(), &q.payload, relay) {
+            crate::dns::Resolution::Reply(r) => io.tun(&crate::dns::build_reply_packet(dns_ip, q.src, q.sport, &r)),
+            crate::dns::Resolution::Ignore => {}
+            crate::dns::Resolution::Forward => {
+                let Some(back) = self.dns_back.clone() else { return };
+                let (ups, protect) = self.dns_upstreams();
+                tokio::spawn(async move {
+                    if let Some(r) = crate::dns::forward(&ups, &q.payload, protect).await {
+                        let _ = back.send(crate::dns::build_reply_packet(dns_ip, q.src, q.sport, &r));
+                    }
+                });
+            }
         }
     }
 
@@ -857,6 +945,7 @@ impl State {
         }
         info!(version = ctx.version, members = ctx.members.len(), "contexte du mesh mis à jour");
         self.ctx_version = ctx.version;
+        self.ctx_members = ctx.members;
         self.ctx_signed = Some(signed);
         if let Some(crl) = ctx.crl {
             self.apply_crl(crl, from, io);
@@ -1646,6 +1735,9 @@ impl State {
             exit_route_on: self.exit_route_on,
             exit_kill_switch: self.exit_sel.kill_switch,
             exit_allow_lan: self.exit_sel.allow_lan,
+            dns_enabled: self.dns.active_ip().is_some(),
+            dns_suffix: if self.dns.active_ip().is_some() { self.dns.suffix.clone() } else { String::new() },
+            dns_ip: self.dns.active_ip(),
         }
     }
 
@@ -1843,7 +1935,7 @@ mod tests {
                 internal_cidrs: vec![],
                 relay_out: None,
                 exit_offer: None,
-                exit: Default::default(), exit_route_assumed: false,
+                exit: Default::default(), exit_route_assumed: false, dns: Default::default(),
                 authority_signer: None,
             };
             let st = State::new(cfg, Arc::new(NoRoutes), port, vec![addr]).unwrap();
@@ -2118,7 +2210,7 @@ mod tests {
             announce_relay_url: None,
             authority_cert,
             internal_cidrs: vec![],
-            relay_out: None, exit_offer: None, exit: Default::default(), exit_route_assumed: false,
+            relay_out: None, exit_offer: None, exit: Default::default(), exit_route_assumed: false, dns: Default::default(),
             authority_signer: None,
         };
         let st = State::new(cfg, Arc::new(NoRoutes), 1000, vec![addr]).unwrap();
@@ -2447,7 +2539,7 @@ mod tests {
                 serial: 1,
             })
             .collect();
-        let ctx = mesh_core::MeshContext { mesh: mesh.clone(), version, issued_at: 1, members, crl_version, crl, voters: vec![], entry_points: Default::default() };
+        let ctx = mesh_core::MeshContext { mesh: mesh.clone(), version, issued_at: 1, members, crl_version, crl, voters: vec![], entry_points: Default::default(), dns: Default::default() };
         mesh_crypto::sign_context(auth, &ctx).unwrap()
     }
 
@@ -2576,7 +2668,7 @@ mod tests {
             mesh: mesh.clone(), node_id: nid, identity: Arc::new(id), wg,
             cert: mesh_crypto::sign_cert(&auth, &cert).unwrap(), seeds: vec![], persistent_keepalive: 0,
             status_file: None, admission: None, revocations: Some(crl(&auth, &mesh, 1, &[nid])),
-            persist: None, commands: None, relay_url: None, announce_relay_url: None, authority_cert: None, internal_cidrs: vec![], relay_out: None, authority_signer: None, exit_offer: None, exit: Default::default(), exit_route_assumed: false,
+            persist: None, commands: None, relay_url: None, announce_relay_url: None, authority_cert: None, internal_cidrs: vec![], relay_out: None, authority_signer: None, exit_offer: None, exit: Default::default(), exit_route_assumed: false, dns: Default::default(),
         };
         let st = State::new(cfg, Arc::new(NoRoutes), 1, vec![]).unwrap();
         assert_eq!(st.self_revoked(), Some("test"));
@@ -2788,5 +2880,52 @@ mod tests {
         a.st.set_exit(ExitSelection { node: Some(id), kill_switch: true, allow_lan: true });
         a.st.shutdown();
         assert!(!last().default_route);
+    }
+
+    #[test]
+    fn dns_du_mesh_intercepte_sur_la_tun() {
+        let (mut a, _b, _auth, mesh) = mk_full(None);
+        let dns_ip = mesh_core::dns::dns_ip(&mesh.address_space).unwrap();
+        a.st.dns = crate::DnsConfig { enabled: true, ip: Some(dns_ip), suffix: "t.mesh".into(), ..Default::default() };
+        // requête A pour le nom du nœud lui-même
+        let mut q = vec![0xAB, 0xCD, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        for l in ["N1", "t", "mesh"] {
+            q.push(l.len() as u8);
+            q.extend_from_slice(l.as_bytes());
+        }
+        q.extend_from_slice(&[0, 0, 1, 0, 1]);
+        let mut pkt = crate::dns::build_reply_packet(Ipv4Addr::new(10, 73, 0, 1), dns_ip, 53, &q);
+        pkt[20..22].copy_from_slice(&40001u16.to_be_bytes());
+        let mut out = vec![0u8; 2048];
+        a.st.on_tun(&pkt, &mut out, &mut a.io);
+        assert!(a.io.udp.is_empty(), "rien ne part vers un pair");
+        assert_eq!(a.io.tun.len(), 1);
+        let r = &a.io.tun[0];
+        assert_eq!(&r[12..16], &dns_ip.octets());
+        assert_eq!(&r[16..20], &[10, 73, 0, 1]);
+        assert_eq!(&r[22..24], &40001u16.to_be_bytes());
+        assert_eq!(&r[r.len() - 4..], &[10, 73, 0, 1], "adresse mesh du nœud");
+        let sum = |d: &[u8]| {
+            let mut s = 0u32;
+            for c in d.chunks(2) {
+                s += u32::from(u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)]));
+            }
+            while s > 0xFFFF {
+                s = (s & 0xFFFF) + (s >> 16);
+            }
+            s as u16
+        };
+        assert_eq!(sum(&r[..20]), 0xFFFF, "somme IP");
+        let mut pseudo = r[12..20].to_vec();
+        pseudo.extend_from_slice(&[0, 17]);
+        pseudo.extend_from_slice(&r[24..26]);
+        pseudo.extend_from_slice(&r[20..]);
+        assert_eq!(sum(&pseudo), 0xFFFF, "somme UDP");
+        // DNS désactivé : le paquet suit la route normale (aucune route vers l'adresse magique : rien n'est écrit)
+        a.io.tun.clear();
+        a.st.dns.enabled = false;
+        a.st.on_tun(&pkt, &mut out, &mut a.io);
+        assert!(a.io.tun.is_empty());
+        assert_eq!(a.st.status().dns_ip, None);
     }
 }

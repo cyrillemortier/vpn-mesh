@@ -16,6 +16,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub use ipnet;
 
+pub mod dns;
+pub use dns::DnsPolicy;
+
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {
     #[error("encodage CBOR : {0}")]
@@ -613,6 +616,9 @@ pub struct MeshContext {
     pub voters: Vec<String>,
     #[serde(default)]
     pub entry_points: EntryPoints,
+    /// Politique DNS du mesh (Contrats v20).
+    #[serde(default)]
+    pub dns: DnsPolicy,
 }
 
 impl MeshContext {
@@ -626,6 +632,7 @@ impl MeshContext {
             && self.crl_version == o.crl_version
             && self.voters == o.voters
             && self.entry_points == o.entry_points
+            && self.dns == o.dns
     }
 }
 

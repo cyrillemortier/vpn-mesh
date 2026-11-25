@@ -144,6 +144,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ExitCmd,
     },
+    /// DNS du mesh : résoudre `<nom-du-nœud>.<suffixe>` (par défaut `<mesh>.mesh`) depuis cet appareil
+    Dns {
+        #[command(subcommand)]
+        cmd: DnsCmd,
+    },
     /// Liste les certificats émis par l'autorité (via le démon)
     Nodes {
         #[arg(long)]
@@ -163,6 +168,23 @@ enum Cmd {
     Show {
         /// Nœud à décrire (nom ou préfixe du node_id, depuis le registre d'une réplique d'autorité) ; sans argument, ce nœud
         node: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum DnsCmd {
+    /// Active le DNS du mesh sur cet appareil (persisté, redémarre le moteur)
+    On {
+        /// Suffixe des noms (défaut : celui du mesh, sinon `<nom-du-mesh>.mesh`) ; `-` l'efface
+        #[arg(long)]
+        suffix: Option<String>,
+    },
+    /// Coupe le DNS du mesh sur cet appareil (persisté, redémarre le moteur)
+    Off,
+    /// Affiche l'état du DNS du mesh : activé, suffixe, adresse du résolveur
+    Status {
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -388,6 +410,7 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Exit { cmd } => exit_cmd(&ep, cmd),
+        Cmd::Dns { cmd } => dns_cmd(&ep, cmd),
         Cmd::Nodes { json } => nodes(&ep, json),
         Cmd::Show { node: None } => show(&dir),
         Cmd::Show { node: Some(t) } => show_node(&dir, &t),
@@ -466,6 +489,39 @@ fn ipc(endpoint: &str, req: Request) -> Result<Response> {
         bail!("{}", r.error.unwrap_or_else(|| "échec".into()));
     }
     Ok(r)
+}
+
+fn dns_cmd(ep: &str, cmd: DnsCmd) -> Result<()> {
+    match cmd {
+        DnsCmd::On { suffix } => {
+            let suffix = suffix.map(|s| if s.trim() == "-" { String::new() } else { s });
+            ipc(ep, Request::Dns { on: true, suffix })?;
+            eprintln!("DNS du mesh activé sur cet appareil (`mesh dns status` pour le suffixe).");
+            Ok(())
+        }
+        DnsCmd::Off => {
+            ipc(ep, Request::Dns { on: false, suffix: None })?;
+            eprintln!("DNS du mesh coupé sur cet appareil.");
+            Ok(())
+        }
+        DnsCmd::Status { json } => {
+            let st = ipc(ep, Request::Status)?.status.context("réponse sans statut")?.mesh.context("le mesh n'est pas démarré (`mesh up`)")?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "dns_enabled": st.dns_enabled, "dns_suffix": st.dns_suffix, "dns_ip": st.dns_ip }))?);
+            } else {
+                print!("{}", format_dns_status(&st));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Texte de `mesh dns status`.
+fn format_dns_status(st: &mesh_dataplane::Status) -> String {
+    match (st.dns_enabled, st.dns_ip) {
+        (true, Some(ip)) => format!("DNS du mesh : activé\nSuffixe      : {}\nRésolveur    : {ip}\nExemple      : ping {}.{}\n", st.dns_suffix, st.node_name.to_lowercase(), st.dns_suffix),
+        _ => "DNS du mesh : désactivé (`mesh dns on` ; ou coupé pour tout le mesh par l'autorité : MESH_DNS=off)\n".to_string(),
+    }
 }
 
 fn exit_cmd(ep: &str, cmd: ExitCmd) -> Result<()> {
@@ -719,6 +775,9 @@ fn status(endpoint: &str, json: bool) -> Result<()> {
     if st.exit_offering {
         println!("Offre une sortie Internet");
     }
+    if st.dns_enabled {
+        println!("DNS  : <nom>.{} via {}", st.dns_suffix, st.dns_ip.map(|i| i.to_string()).unwrap_or_default());
+    }
     if !st.observed_endpoints.is_empty() {
         let v: Vec<String> = st.observed_endpoints.iter().map(|e| e.to_string()).collect();
         println!("Vu par les pairs : {}", v.join(", "));
@@ -809,6 +868,17 @@ mod tests {
         let l: Vec<&str> = t.lines().collect();
         assert!(l[1].starts_with("* paris") && l[1].contains("en ligne") && l[1].contains("relais") && l[1].contains("42 ms") && l[1].contains("1.1.1.1"), "{t}");
         assert!(l[2].starts_with("  tokyo") && l[2].contains("hors ligne"), "{t}");
+    }
+
+    #[test]
+    fn statut_dns() {
+        let mut st = mesh_dataplane::Status { node_name: "Latitude7330".into(), ..Default::default() };
+        assert!(format_dns_status(&st).contains("désactivé"));
+        st.dns_enabled = true;
+        st.dns_suffix = "homelab.mesh".into();
+        st.dns_ip = Some("10.73.255.254".parse().unwrap());
+        let t = format_dns_status(&st);
+        assert!(t.contains("10.73.255.254") && t.contains("ping latitude7330.homelab.mesh"));
     }
 }
 

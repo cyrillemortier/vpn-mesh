@@ -9,6 +9,9 @@ use std::sync::Mutex;
 use ipnet::Ipv4Net;
 use mesh_dataplane::{ExitRouting, RouteSink};
 
+pub mod dns;
+pub use dns::MeshDns;
+
 #[cfg(target_os = "android")]
 mod android;
 #[cfg(target_os = "linux")]
@@ -191,11 +194,22 @@ pub struct SystemRoutes {
     if_index: u32,
     routes: Mutex<BTreeSet<Ipv4Net>>,
     exit: Mutex<ExitRouting>,
+    mesh_dns: Option<MeshDns>,
 }
 
 impl SystemRoutes {
     pub fn new(ifname: String, if_index: u32) -> Self {
-        Self { ifname, if_index, routes: Mutex::new(BTreeSet::new()), exit: Mutex::new(ExitRouting::default()) }
+        Self { ifname, if_index, routes: Mutex::new(BTreeSet::new()), exit: Mutex::new(ExitRouting::default()), mesh_dns: None }
+    }
+
+    /// Installe le DNS du mesh (Contrats v20) sur le système ; retiré au Drop. Sous Linux il se compose avec la DNS
+    /// d'une sortie Internet (voir `dns::resolvectl_cmds`).
+    pub fn with_mesh_dns(mut self, dns: Option<MeshDns>) -> Self {
+        if let Some(d) = &dns {
+            dns::install(&self.ifname, d);
+        }
+        self.mesh_dns = dns;
+        self
     }
 }
 
@@ -227,7 +241,7 @@ impl SystemRoutes {
             return;
         }
         #[cfg(target_os = "linux")]
-        os::exit_apply(&self.ifname, &cur, routing);
+        os::exit_apply(&self.ifname, &cur, routing, self.mesh_dns.as_ref());
         #[cfg(not(target_os = "linux"))]
         if routing.default_route {
             tracing::warn!("sortie Internet : non pris en charge sur cet OS");
@@ -239,6 +253,9 @@ impl SystemRoutes {
 impl Drop for SystemRoutes {
     fn drop(&mut self) {
         self.apply_exit(&ExitRouting::default());
+        if let Some(d) = &self.mesh_dns {
+            dns::remove(&self.ifname, d);
+        }
         let cur = self.routes.get_mut().unwrap_or_else(|e| e.into_inner());
         for n in std::mem::take(cur) {
             os::del_route(&self.ifname, self.if_index, n);

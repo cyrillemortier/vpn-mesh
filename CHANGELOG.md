@@ -10,6 +10,8 @@ Versions [semver](https://semver.org/lang/fr/) : un tag `vX.Y.Z` publie la relea
 
 ## Non publié
 
+- **DNS du mesh** (L8, contrats v20) : `ping latitude7330.homelab.mesh` (`<nom-du-nœud>.<nom-du-mesh>.mesh`) résout l'IP mesh du nœud depuis n'importe quel appareil. Le résolveur est dans le moteur (une IP réservée, la dernière adresse hôte de l'espace du mesh, `10.73.255.254` : les paquets UDP port 53 lus sur la TUN sont interceptés et la réponse réécrite dans la TUN, sans socket), donc le même code sert Linux, Windows, macOS et Android. Noms normalisés (`[a-z0-9-]`), A seulement (AAAA : réponse vide), NXDOMAIN sous le suffixe, TTL 30 s, révoqués exclus, doublon : le certificat le plus récent. Intégration : systemd-resolved (domaine de routage, coexiste avec la DNS d'une sortie), règle NRPT (Windows), `/etc/resolver/<suffixe>` (macOS), `addDnsServer` + `addSearchDomain` (Android, qui relaie le reste vers le DNS du réseau). Activable : `MESH_DNS=on|off` et `MESH_DNS_SUFFIX` sur l'autorité (contexte du mesh signé), `dns` / `dns_suffix` dans `node.toml`, `mesh dns on|off|status`, interrupteur « DNS du mesh » dans les Paramètres Android ; `dns_enabled`, `dns_suffix`, `dns_ip` dans le statut. L'adresse du résolveur n'est plus jamais attribuée à un nœud.
+
 - **Licence GPL v3** (`GPL-3.0-or-later`, fichier `LICENSE`) en vue de la publication sur GitHub ; remplace `MIT OR Apache-2.0` déclaré dans le Cargo.toml.
 
 - **Correctif : « Inviter un appareil » échouait sur Android (« autorité injoignable »)** quand le premier pod d'autorité trouvé avait un lien mort (ordre quelconque de la table des pairs, fréquent juste après une mise à jour des pods) : le statut désigne maintenant une réplique d'autorité connectée, puis la plus petite IP.
