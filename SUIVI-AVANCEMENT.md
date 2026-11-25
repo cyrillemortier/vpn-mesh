@@ -39,7 +39,7 @@ Légende : ✅ fait et testé en vrai · 🟢 fait, testé seulement en automati
 | Enrôlement | `████████░░` 85 % | ✅ | codes 130 bits, QR, liens par mail, entrées `lan=` / `pub=`, inviter depuis Android, fail fast | Bluetooth, royaume Keycloak dédié |
 | Joignabilité (NAT, relais) | `████████░░` 80 % | ✅ | relais WSS par le tunnel, amorçage d'un appareil neuf, perçage coordonné | retour en direct jamais observé en 4G (CGNAT) |
 | Résilience (Raft, FROST) | `██████░░░░` 60 % | 🟢 | Raft 3 réplicas **en mémoire** (option disque chiffré), promotion des votants par le quorum, contexte du mesh signé porté par chaque appareil, FROST 2 sur 3 et parts de secours en bibliothèque (tests automatisés seulement ; à 1 votant, Raft tourne en k3s) | déploiement à 3 votants, FROST branché à la signature de l'autorité (la clé complète est encore dans l'instantané), DKG par le mesh, `mesh frost backup-share`, `mesh recover`, rafraîchissement des parts |
-| Routage | `███████░░░` 70 % | ✅ | sous-réseau `192.168.60.0/24` ✅ ; nœud de sortie ✅ Linux (testé le 25/11 : PC par `homelab-k3s`), 🟢 Android | nœud de sortie testé sur Android, DNS mesh, IPv6, Windows/macOS |
+| Routage | `███████░░░` 70 % | ✅ | sous-réseau `192.168.60.0/24` ✅ ; nœud de sortie ✅ Linux et ✅ Android (testés le 25/11 par `homelab-k3s`) | DNS mesh, IPv6, Windows/macOS |
 | Clients | `███████░░░` 70 % | ✅ | Linux, Android (testé en 4G), k3s/Docker ; Windows en VM | macOS réel, optimisation Android en veille |
 | Livraison | `█████████░` 90 % | ✅ | CI parallèle (z640 + gmktec), releases 4 OS, image Harbor, ArgoCD | secret de signature APK à créer |
 | Capacités (fichiers, écran, SSH) | `░░░░░░░░░░` 0 % | ⬜ | conçues (ADR infra-0039) | tout |
@@ -73,10 +73,10 @@ xychart-beta
 
 | # | Tâche | État | Dépend de |
 | :---: | --- | :---: | --- |
-| N1 | Déployer 0.4.1 sur l'autorité (Raft à un votant, import de l'état), instantané Longhorn `rust-mesh-avant-raft` pris | 🟡 | image 0.4.0 |
+| N1 | Déployer 0.4.1 sur l'autorité (Raft à un votant, import de l'état), instantané Longhorn `rust-mesh-avant-raft` pris | ✅ déployé ; instantané + sauvegarde `rust-mesh-avant-raft` terminés vers le Gen8 le 25/11 | image 0.4.0 |
 | N2 | État Raft **en mémoire** répliqué par le quorum (`MESH_RAFT_STORAGE=memory`, tmpfs, sans volume) ; le contexte du mesh signé porté par chaque appareil remplace l'instantané de secours | 🟢 code et tests (0.5.0), pas déployé | U4 ✅ |
 | N3 | Votants 2 et 3 : StatefulSet de 3 pods identiques (anti-affinité), promotion par `mesh grant <pod> authority` ; retrait des membres et du Lease. Manifeste : [docker/README.md](rust-mesh/docker/README.md) | 🟢 promotion testée en cluster simulé ; manifeste à appliquer | N1, N2 |
-| N4 | Tester le nœud de sortie : `homelab-k3s` en sortie, PC puis Android (`mesh exit use`) | ✅ Linux, ⬜ Android | testé le 25/11 : `homelab-k3s` (0.4.1, après `mesh grant homelab-k3s exit` + redémarrage du pod) offre la sortie ; PC `latitude7330` (0.4.1) `mesh exit use homelab-k3s` : route `1.1.1.1 dev mesh0` table 5274, HTTPS 200 en 0,11 s, IP de sortie = IP publique du domicile ; `mesh exit off` rétablit la route directe ; l'auto-attribution du rôle avait demandé un redémarrage du pod, corrigé en 0.5.0 (rechargement du certificat) |
+| N4 | Tester le nœud de sortie : `homelab-k3s` en sortie, PC puis Android (`mesh exit use`) | ✅ Linux, ✅ Android | testé le 25/11 : `homelab-k3s` (0.4.1, après `mesh grant homelab-k3s exit` + redémarrage du pod) offre la sortie ; **PC** `latitude7330` : route `1.1.1.1 dev mesh0` table 5274, HTTPS 200 en 0,11 s, IP de sortie = IP publique du domicile, `mesh exit off` rétablit la route directe ; **tablette Android** (0.4.1) : sortie listée en ligne, direct, 31 ms, choisie, routes VPN `0.0.0.0/5…` (complémentaires, réseau local exclu) via `tun0`, ping 1.1.1.1 et 9.9.9.9 sans perte à travers la sortie, puis retour à aucune. L'auto-attribution du rôle avait demandé un redémarrage du pod, corrigé en 0.5.0 (rechargement du certificat) |
 | N5 | Nom public `<uuid>.mortier.live` pour le mesh `homelab`, puis retrait de `mesh.mortier.live` | ⬜ | — |
 | N6 | Durcissement : un code d'enrôlement n'est consommé qu'une fois par appareil (réessai idempotent), remplacement automatique si la clé d'identité est déjà connue | ⬜ | — |
 | N7 | Android : latence en veille (Doze, Wi-Fi en économie) : 1,2 à 2,7 s mesurés écran éteint | ⬜ | — |
@@ -105,8 +105,8 @@ xychart-beta
 | Identités mortes non révoquées | appareils en trop sur les cartes (grisés après 10 min, oubliés après 1 h) | U1 |
 | OnePlus sans identité | hors du mesh | U3 |
 | App Links sur `*.mortier.live` | le lien peut ouvrir un sélecteur au lieu de l'app | vérifier `assetlinks.json` sur chaque nom |
-| Raft jamais exécuté dans k3s | risque à la migration | N1 avec l'instantané Longhorn |
-| Nœud de sortie jamais lancé sur Android | routes Android non vérifiées | N4 |
+| Raft à 3 votants jamais exécuté dans k3s | seul le votant unique tourne (0.4.1) ; risque au passage à 3 pods en mémoire | N3 |
+| ~~Android : « Sortie choisie (null…) » sans sortie~~ | corrigé en 0.5.0 : le champ JSON `null` était lu comme la chaîne « null » | — |
 | Retour en direct en 4G | les liens restent sur le relais (CGNAT) | observer, diagnostics NAT |
 
 ---
@@ -125,11 +125,11 @@ xychart-beta
 | 8 | Un appareil en invite un autre | ✅ bouton Android, rôle `invite` |
 | 9 | L'invitation marche par l'inviteur ou un autre seed | ✅ entrées `lan=`, `pub=`, URL |
 | 10 | Accès à un sous-réseau privé | ✅ `192.168.60.0/24` |
-| 11 | Nœud de sortie du homelab | ✅ Linux (testé le 25/11), Android à tester |
+| 11 | Nœud de sortie du homelab | ✅ Linux et Android (testé le 25/11) |
 | 12 | La révocation coupe le membre | ✅ |
 | 13 | Une panne de Cloudflare ne coupe pas le mesh formé | ✅ |
 
-**Score : 10 critères atteints sur 13, 3 en cours.**
+**Score : 10 critères atteints sur 13, 3 en cours** (le critère 11 est maintenant atteint sur Linux et Android).
 
 ---
 
