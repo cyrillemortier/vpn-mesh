@@ -7,6 +7,7 @@
 
 pub mod codes;
 pub mod identity;
+pub mod k8s_join;
 pub mod mesh_api;
 mod pages;
 pub mod portal;
@@ -17,6 +18,7 @@ pub mod status;
 #[cfg(test)]
 mod testutil;
 
+pub use k8s_join::{K8sJoinState, k8s_join_router, serve_k8s_join};
 pub use mesh_api::mesh_api_router;
 pub use portal::{PortalConfig, PortalState, portal_router, public_router, run_portal, run_portal_with, serve_portal};
 pub use relay::{RelayConfig, relay_router, relay_router_with_ws, serve_relay, serve_relay_with_ws};

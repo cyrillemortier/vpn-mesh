@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub mod k8s_admission;
 pub mod k8s_leader;
 
 use anyhow::{Context, Result, bail};
@@ -65,6 +66,8 @@ pub struct EnvConfig {
     pub raft: Option<RaftEnv>,
     /// `MESH_K8S_LEADER_LABEL=on` : le label `leader=true` du pod suit la direction Raft (remplace le Lease).
     pub k8s_leader_label: bool,
+    /// `MESH_K8S_ADMISSION=on` : admission des pods du StatefulSet par jeton de compte de service (Contrats v14).
+    pub k8s: Option<k8s_admission::K8sEnv>,
 }
 
 /// Réglages Raft de l'autorité (`MESH_RAFT_*`).
@@ -116,6 +119,7 @@ impl EnvConfig {
                 })
             },
             k8s_leader_label: env_str("MESH_K8S_LEADER_LABEL").is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")),
+            k8s: k8s_admission::K8sEnv::from_env(),
             relay_ws: env_str("MESH_RELAY_WS").is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")),
         }
     }
@@ -569,7 +573,29 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
     }
 
     /// Démarre l'adhésion en ligne en arrière-plan. L'appelant tient `cmd`.
+    /// Admission du pod par jeton Kubernetes (Contrats v14), en arrière-plan : attend une réplique jusqu'au succès ou au premier refus.
+    async fn begin_k8s_join(self: &Arc<Self>, k: k8s_admission::K8sEnv, name: String) -> Result<Arc<JoinTask>> {
+        let task = self.new_join_task().await?;
+        let (me, t) = (self.clone(), task.clone());
+        tokio::spawn(async move {
+            let peers = me.env.raft.as_ref().map(|r| r.peers.clone()).unwrap_or_default();
+            let urls = k.entry_urls(&name, &peers);
+            let port = me.env.listen_port.unwrap_or(DEFAULT_PORT);
+            let res = k8s_admission::join_loop(&me.dir, &k, urls, &name, port, &t.cancel, std::time::Duration::from_secs(3)).await;
+            me.finish_join(t, res).await;
+        });
+        Ok(task)
+    }
+
     async fn begin_join(self: &Arc<Self>, invite: String, name: Option<String>) -> Result<Arc<JoinTask>> {
+        let task = self.new_join_task().await?;
+        let me = self.clone();
+        let t = task.clone();
+        tokio::spawn(async move { me.run_join(t, invite, name).await });
+        Ok(task)
+    }
+
+    async fn new_join_task(self: &Arc<Self>) -> Result<Arc<JoinTask>> {
         if self.is_running().await {
             bail!("le nœud est actif : `mesh down` puis `mesh leave` avant de rejoindre un autre mesh");
         }
@@ -591,9 +617,6 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
             inner.joining = Some(task.clone());
             inner.join_error = None;
         }
-        let me = self.clone();
-        let t = task.clone();
-        tokio::spawn(async move { me.run_join(t, invite, name).await });
         Ok(task)
     }
 
@@ -944,7 +967,36 @@ pub async fn run(opts: DaemonOptions, mut shutdown: watch::Receiver<bool>) -> Re
             let name = env.node_name.clone().unwrap_or_else(hostname);
             let port = env.listen_port.unwrap_or(DEFAULT_PORT);
             let may_found = env.init_node.as_deref().is_none_or(|n| n == name) && (env.init_node.is_none() || env.invite.is_none());
-            if let Some(mesh_name) = env.init_mesh_name.as_ref().filter(|_| may_found) {
+            // Contrats v14 : admission par jeton Kubernetes. Un pod sans état rejoint ; le fondateur ne fonde que si aucune
+            // réplique ne porte un mesh (jamais de second mesh quand le quorum survit à son redémarrage).
+            let k8s_join = match env.k8s.clone().filter(|_| env.invite.is_none()) {
+                None => None,
+                Some(k) => {
+                    let peers = env.raft.as_ref().map(|r| r.peers.clone()).unwrap_or_default();
+                    let join = if may_found && env.init_mesh_name.is_some() {
+                        let urls = k.entry_urls(&name, &peers);
+                        let wait = std::time::Duration::from_secs(k.founder_wait);
+                        info!(replicas = urls.len(), "fondateur : recherche d'un quorum existant avant de fonder");
+                        let boot = tokio::task::spawn_blocking(move || {
+                            k8s_admission::founder_decision(&urls, wait, std::time::Duration::from_secs(1), &k8s_admission::probe)
+                        })
+                        .await
+                        .unwrap_or(k8s_admission::Boot::Found);
+                        boot == k8s_admission::Boot::Join
+                    } else {
+                        true
+                    };
+                    join.then_some(k)
+                }
+            };
+            if let Some(k) = k8s_join {
+                if env.raft.as_ref().is_none_or(|r| r.peers.is_empty()) {
+                    d.inner.lock().await.st = St::Error("MESH_K8S_ADMISSION exige MESH_RAFT_PEERS (liste des pods autorisés)".into());
+                } else if let Err(e) = d.begin_k8s_join(k, name.clone()).await {
+                    error!(error = %e, "admission Kubernetes");
+                    d.inner.lock().await.st = St::Error(format!("join : {e:#}"));
+                }
+            } else if let Some(mesh_name) = env.init_mesh_name.as_ref().filter(|_| may_found) {
                 let cidr = env.init_cidr.unwrap_or_else(|| "10.73.0.0/16".parse().expect("cidr"));
                 match mesh_node::init_mesh(
                     &dir,
@@ -1021,6 +1073,40 @@ pub async fn run(opts: DaemonOptions, mut shutdown: watch::Receiver<bool>) -> Re
         }
     }
 
+    // Admission Kubernetes (Contrats v14) : serveur réservé au cluster, actif dès le démarrage (il répond « sans mesh » tant que ce
+    // pod n'en a pas, ce qui permet au fondateur de distinguer une première installation d'un quorum existant).
+    let (k8s_stop_tx, k8s_stop_rx) = watch::channel(false);
+    if let Some(k) = env.k8s.clone() {
+        let peers = env.raft.as_ref().map(|r| r.peers.clone()).unwrap_or_default();
+        match (k.namespace.clone(), peers.is_empty()) {
+            (_, true) => error!("MESH_K8S_ADMISSION exige MESH_RAFT_PEERS : serveur d'admission non démarré"),
+            (None, _) => error!("MESH_K8S_ADMISSION : espace de noms inconnu (POD_NAMESPACE) : serveur d'admission non démarré"),
+            (Some(ns), false) => match k8s_leader::KubeClient::from_env("") {
+                Ok(kube) => {
+                    let policy = mesh_node::k8s::K8sPolicy { audience: k.audience.clone(), namespace: ns, service_account: k.service_account.clone(), peers };
+                    let dd = d.clone();
+                    let sink: mesh_web::k8s_join::CrlSink = Arc::new(move |crl| {
+                        let dd = dd.clone();
+                        tokio::spawn(async move { dd.send_cmd(mesh_dataplane::EngineCmd::Revocations(crl)).await });
+                    });
+                    let st = mesh_web::K8sJoinState::new(dir.clone(), policy, Arc::new(kube), sink);
+                    match tokio::net::TcpListener::bind(&k.listen).await {
+                        Ok(l) => {
+                            info!(addr = %k.listen, "admission des pods par jeton Kubernetes (réservée au cluster)");
+                            tokio::spawn(async move {
+                                if let Err(e) = mesh_web::serve_k8s_join(l, st, k8s_stop_rx).await {
+                                    error!(error = %e, "serveur d'admission Kubernetes");
+                                }
+                            });
+                        }
+                        Err(e) => error!(error = %e, addr = %k.listen, "MESH_K8S_ADMISSION_ADDR : serveur d'admission non démarré"),
+                    }
+                }
+                Err(e) => error!(error = %e, "MESH_K8S_ADMISSION : API Kubernetes inaccessible, serveur d'admission non démarré"),
+            },
+        }
+    }
+
     let res = tokio::select! {
         r = &mut ipc => match r {
             Ok(Ok(())) => Ok(()),
@@ -1034,6 +1120,7 @@ pub async fn run(opts: DaemonOptions, mut shutdown: watch::Receiver<bool>) -> Re
     let _ = portal_stop_tx.send(true);
     let _ = relay_stop_tx.send(true);
     let _ = leader_stop_tx.send(true);
+    let _ = k8s_stop_tx.send(true);
     d.stop().await;
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ipc).await;
     res

@@ -270,7 +270,7 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Admit { token, ip, routes, seeds, ttl_days, ttl_secs } => {
-            let (cert, bundle) = mesh_node::admit(&dir, &token, &AdmitOptions { ip, routes, roles: vec![], seeds, ttl_days, ttl_secs, owner: None })?;
+            let (cert, bundle) = mesh_node::admit(&dir, &token, &AdmitOptions { ip, routes, roles: vec![], seeds, ttl_days, ttl_secs, owner: None, replace_name: None })?;
             eprintln!("Nœud admis : {} ({}) -> {} (série {})", cert.name, cert.node_id.short(), cert.mesh_ip, cert.serial);
             eprintln!("Transmettez ce token au nœud (`mesh join`) :");
             println!("{bundle}");

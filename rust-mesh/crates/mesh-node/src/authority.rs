@@ -29,6 +29,9 @@ pub struct AdmitSpec {
     pub seeds: Vec<String>,
     pub ttl_secs: Option<u64>,
     pub owner: Option<(String, String)>,
+    /// Contrats v14 : nom de pod vérifié dont les identités précédentes sont remplacées.
+    #[serde(default)]
+    pub replace_name: Option<String>,
 }
 
 impl From<&AdmitOptions> for AdmitSpec {
@@ -40,6 +43,7 @@ impl From<&AdmitOptions> for AdmitSpec {
             seeds: o.seeds.clone(),
             ttl_secs: o.ttl_secs.or(o.ttl_days.map(|d| d * 86_400)),
             owner: o.owner.clone(),
+            replace_name: o.replace_name.clone(),
         }
     }
 }
@@ -54,6 +58,7 @@ impl AdmitSpec {
             ttl_days: None,
             ttl_secs: self.ttl_secs,
             owner: self.owner.clone(),
+            replace_name: self.replace_name.clone(),
         }
     }
 }

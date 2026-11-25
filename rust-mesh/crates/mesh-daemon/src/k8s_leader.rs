@@ -125,8 +125,51 @@ impl KubeClient {
         &self.pod
     }
 
+    /// Espace de noms du pod (`POD_NAMESPACE` ou fichier du compte de service).
+    pub fn namespace(&self) -> &str {
+        &self.ns
+    }
+
+    /// Jeton du compte de service du pod : relu à chaque appel (le kubelet le renouvelle), sinon celui lu au démarrage.
+    fn bearer(&self) -> String {
+        std::fs::read_to_string(format!("{SA_DIR}/token")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| self.token.clone())
+    }
+
     fn lease_url(&self) -> String {
         format!("{}/apis/coordination.k8s.io/v1/namespaces/{}/leases", self.base, self.ns)
+    }
+}
+
+/// Validation d'un jeton par l'API TokenReview (Contrats v14). RBAC requis : `create` sur `tokenreviews.authentication.k8s.io`.
+impl mesh_node::k8s::TokenReviewer for KubeClient {
+    fn review(&self, token: &str, audience: &str) -> Result<mesh_node::k8s::TokenReview> {
+        let body = json!({"apiVersion": "authentication.k8s.io/v1", "kind": "TokenReview", "spec": {"token": token, "audiences": [audience]}});
+        let mut r = self
+            .agent
+            .post(&format!("{}/apis/authentication.k8s.io/v1/tokenreviews", self.base))
+            .header("Authorization", &format!("Bearer {}", self.bearer()))
+            .header("Content-Type", "application/json")
+            .send(body.to_string().as_bytes())
+            .map_err(|e| anyhow!("{e}"))?;
+        let status = r.status().as_u16();
+        let v = body_json(&mut r)?;
+        if !matches!(status, 200 | 201) {
+            bail!("TokenReview : HTTP {status}");
+        }
+        Ok(parse_token_review(&v))
+    }
+}
+
+/// Extrait le `status` d'une réponse TokenReview.
+pub fn parse_token_review(v: &Value) -> mesh_node::k8s::TokenReview {
+    let st = &v["status"];
+    let strs = |x: &Value| x.as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect::<Vec<_>>()).unwrap_or_default();
+    mesh_node::k8s::TokenReview {
+        authenticated: st["authenticated"].as_bool().unwrap_or(false),
+        username: st["user"]["username"].as_str().unwrap_or_default().to_string(),
+        audiences: strs(&st["audiences"]),
+        pod_name: strs(&st["user"]["extra"][mesh_node::k8s::EXTRA_POD_NAME]).into_iter().next(),
+        error: st["error"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
     }
 }
 
@@ -286,6 +329,21 @@ mod tests {
             *self.label.borrow_mut() = Some(leader);
             Ok(())
         }
+    }
+
+    #[test]
+    fn reponse_tokenreview_analysee() {
+        let v = json!({"status": {"authenticated": true, "audiences": ["rust-mesh"],
+            "user": {"username": "system:serviceaccount:mesh:rust-mesh", "extra": {"authentication.kubernetes.io/pod-name": ["rust-mesh-1"], "authentication.kubernetes.io/pod-uid": ["x"]}}}});
+        let r = parse_token_review(&v);
+        assert!(r.authenticated);
+        assert_eq!(r.username, "system:serviceaccount:mesh:rust-mesh");
+        assert_eq!(r.audiences, ["rust-mesh"]);
+        assert_eq!(r.pod_name.as_deref(), Some("rust-mesh-1"));
+        let r = parse_token_review(&json!({"status": {"authenticated": false, "error": "token has expired"}}));
+        assert!(!r.authenticated && r.pod_name.is_none());
+        assert_eq!(r.error.as_deref(), Some("token has expired"));
+        assert_eq!(parse_token_review(&json!({})), mesh_node::k8s::TokenReview::default());
     }
 
     #[test]

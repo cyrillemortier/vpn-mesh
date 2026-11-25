@@ -30,6 +30,7 @@ const AUTHORITY_KEY_FILE: &str = "authority/authority.key";
 const AUTHORITY_KEY_SEALED: &str = "authority/authority.key.sealed";
 
 pub mod authority;
+pub mod k8s;
 pub mod context;
 pub use context::{load_context_info, context_version, load_context, save_context, verify_member_in_context, ContextInfo};
 pub use authority::{AuthCmd, AuthReply, AuthorityBackend, ExtApplier};
@@ -431,6 +432,8 @@ pub struct AdmitOptions {
     pub ttl_secs: Option<u64>,
     /// Propriétaire humain (OIDC) inscrit dans le certificat : (owner, sub).
     pub owner: Option<(String, String)>,
+    /// Contrats v14 : nom de pod VÉRIFIÉ (TokenReview) dont les identités précédentes sont remplacées (révoquées, IP reprise).
+    pub replace_name: Option<String>,
 }
 
 /// Admet un nœud : doit tourner sur l'autorité du mesh.
@@ -485,6 +488,10 @@ pub(crate) fn admit_core(authority_dir: &Path, body: &JoinRequestBody, o: &Admit
     let key = body.node_id.to_string();
     // Contrats v10 : remplacement prouvé d'anciennes identités (révocation dans la même transaction).
     let (new_crl, freed_ip) = apply_replacements(authority_dir, &mesh, &identity, &body, &mut ipam, now)?;
+    let (new_crl, freed_ip) = match &o.replace_name {
+        Some(name) => k8s::replace_by_name(authority_dir, &mesh, &identity, &body, &mut ipam, name, now, new_crl, freed_ip)?,
+        None => (new_crl, freed_ip),
+    };
     let used: Vec<Ipv4Addr> = ipam
         .assigned
         .iter()
@@ -848,6 +855,7 @@ impl NodeAdmission {
             seeds: inv.seeds.clone(),
             ttl_days: None,
             ttl_secs: inv.cert_ttl_secs,
+            replace_name: None,
         };
         // L'usage de l'invitation et l'admission forment UNE commande (répliquée par Raft en mode autorité à plusieurs répliques).
         let mut o = opts;
