@@ -25,7 +25,7 @@ pub const MAGIC: [u8; 4] = [0xFF, b'R', b'M', 0x01];
 /// Nombre maximal d'indices de pairs par Hello (garde le paquet < ~1200 o).
 pub const MAX_HINTS: usize = 12;
 /// Nombre maximal d'endpoints par indice / endpoints locaux annoncés.
-pub const MAX_ENDPOINTS: usize = 4;
+pub const MAX_ENDPOINTS: usize = 6;
 /// Nombre maximal de liens annoncés par Hello (borne côté émission ET réception).
 pub const MAX_LINKS: usize = 64;
 /// Taille encodée maximale d'un Hello : au-delà, les liens annoncés sont tronqués.
@@ -189,7 +189,17 @@ pub struct Hello {
     /// reçoivent alors jamais de fragment de contexte.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ctx_version: Option<u64>,
+    /// Type de NAT IPv4 de l'émetteur (Contrats v22) : `NAT_*`. Absent chez les nœuds <= 0.7.0 (type inconnu).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nat: Option<u8>,
 }
+
+/// Type de NAT (Contrats v22) : adresse publique locale, mapping indépendant de la destination (« cône »),
+/// mapping dépendant de la destination (« symétrique »), ou inconnu (pas assez d'observations).
+pub const NAT_UNKNOWN: u8 = 0;
+pub const NAT_NONE: u8 = 1;
+pub const NAT_INDEPENDENT: u8 = 2;
+pub const NAT_DEPENDENT: u8 = 3;
 
 /// Taille des fragments d'un contexte signé (garde chaque datagramme sous ~1200 octets).
 pub const CONTEXT_CHUNK_BYTES: usize = 900;
@@ -646,7 +656,48 @@ mod tests {
             relay_url: None,
             exit: None,
             ctx_version: None,
+            nat: None,
         })
+    }
+
+    /// Contrats v22 : des endpoints IPv6 et le type de NAT voyagent dans le Hello ; un Hello d'avant (sans `nat`)
+    /// se décode ; un nœud ancien (forme sans `nat`) lit un Hello portant des candidats IPv6 sans casser.
+    #[test]
+    fn hello_endpoints_v6_et_nat_compatibles() {
+        #[derive(Serialize, Deserialize)]
+        struct HelloAvant {
+            cert: SignedCert,
+            reply: bool,
+            observed_addr: Option<SocketAddr>,
+            local_endpoints: Vec<SocketAddr>,
+            hints: Vec<PeerHint>,
+        }
+        let (_a, mesh, node, cert, id) = setup();
+        let v6: SocketAddr = "[2001:db8::7]:51820".parse().unwrap();
+        let v4: SocketAddr = "198.51.100.7:40000".parse().unwrap();
+        let Message::Hello(mut h) = hello(cert.clone()) else { unreachable!() };
+        h.observed_addr = Some(v6);
+        h.local_endpoints = vec![v4, v6];
+        h.hints = vec![PeerHint { node_id: NodeId([7; 16]), endpoints: vec![v6, v4] }];
+        h.nat = Some(NAT_DEPENDENT);
+        let pkt = encode(&node, id, 1_000_000, &Message::Hello(h.clone())).unwrap();
+        assert_eq!(open(&pkt, &mesh, 1_000_500).unwrap().hello.nat, Some(NAT_DEPENDENT));
+        let env = to_cbor(&h).unwrap();
+        let old: HelloAvant = from_cbor(&env).unwrap();
+        assert_eq!(old.local_endpoints, vec![v4, v6]);
+        assert_eq!(old.hints[0].endpoints, vec![v6, v4]);
+        assert_eq!(old.observed_addr, Some(v6));
+        // Sans `nat` : champ omis, relu comme inconnu.
+        h.nat = None;
+        let bytes = to_cbor(&h).unwrap();
+        let back: Hello = from_cbor(&bytes).unwrap();
+        assert_eq!(back.nat, None);
+        assert_eq!(back.local_endpoints, vec![v4, v6]);
+        // Un Hello d'avant (forme réduite) se lit dans la forme actuelle.
+        let ancien = HelloAvant { cert, reply: false, observed_addr: None, local_endpoints: vec![v6], hints: vec![] };
+        let back: Hello = from_cbor(&to_cbor(&ancien).unwrap()).unwrap();
+        assert_eq!(back.nat, None);
+        assert_eq!(back.local_endpoints, vec![v6]);
     }
 
     /// Compatibilité 0.3.0 : un Hello portant `relay_url` se décode dans l'ancienne forme (champ inconnu ignoré),

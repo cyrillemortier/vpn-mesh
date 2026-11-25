@@ -1553,6 +1553,7 @@ dependencies = [
  "mesh-web",
  "qrcode",
  "serde_json",
+ "socket2",
  "tokio",
  "tracing",
  "tracing-subscriber",

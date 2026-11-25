@@ -19,6 +19,12 @@ pub struct Status {
     #[serde(default)]
     pub mesh_ip6: Option<Ipv6Addr>,
     pub listen_port: u16,
+    /// Type de NAT IPv4 de ce nœud, d'après les adresses vues par les pairs (Contrats v22).
+    #[serde(default)]
+    pub nat_type: crate::nat::NatKind,
+    /// Endpoints publics (IPv4 vues par les pairs ou publique locale, IPv6 globales) : ceux qu'un pair peut viser.
+    #[serde(default)]
+    pub public_endpoints: Vec<SocketAddr>,
     pub observed_endpoints: Vec<SocketAddr>,
     pub local_endpoints: Vec<SocketAddr>,
     pub peers: Vec<PeerStatus>,
@@ -153,6 +159,9 @@ pub struct PeerStatus {
     /// Rôles du certificat du pair (Contrats v11 : `authority` = réplique d'autorité).
     #[serde(default)]
     pub roles: Vec<String>,
+    /// Type de NAT annoncé par le pair (Contrats v22).
+    #[serde(default)]
+    pub nat: crate::nat::NatKind,
 }
 
 /// Écrit tmp puis renomme.

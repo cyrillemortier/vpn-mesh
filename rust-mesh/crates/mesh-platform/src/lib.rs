@@ -114,25 +114,44 @@ pub fn create_tun(p: &TunParams) -> anyhow::Result<tun_rs::AsyncDevice> {
     builder().build_async().context("création du périphérique TUN")
 }
 
-/// Socket UDP 0.0.0.0:port, non bloquant, buffers 4 MiB si possible.
+/// Socket UDP double pile `[::]:port` (IPV6_V6ONLY = 0, Contrats v22) : un seul socket pour l'IPv4 et l'IPv6 de
+/// l'underlay ; repli sur `0.0.0.0:port` si l'IPv6 est indisponible (noyau sans IPv6, `ipv6.disable=1`).
+/// Non bloquant, buffers 4 MiB si possible. Les adresses IPv4 y sont vues IPv4-mappées (le moteur les canonise).
 pub fn bind_udp(port: u16) -> anyhow::Result<std::net::UdpSocket> {
     use anyhow::Context;
     use socket2::{Domain, Protocol, Socket, Type};
-    let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).context("socket UDP")?;
-    const BUF: usize = 4 * 1024 * 1024;
-    if let Err(e) = s.set_recv_buffer_size(BUF) {
-        tracing::debug!("SO_RCVBUF: {e}");
+    fn tune(s: &Socket) {
+        const BUF: usize = 4 * 1024 * 1024;
+        if let Err(e) = s.set_recv_buffer_size(BUF) {
+            tracing::debug!("SO_RCVBUF: {e}");
+        }
+        if let Err(e) = s.set_send_buffer_size(BUF) {
+            tracing::debug!("SO_SNDBUF: {e}");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let _ = linux::mark_socket(s.as_raw_fd());
+        }
     }
-    if let Err(e) = s.set_send_buffer_size(BUF) {
-        tracing::debug!("SO_SNDBUF: {e}");
-    }
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd;
-        let _ = linux::mark_socket(s.as_raw_fd());
-    }
-    s.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())
-        .with_context(|| format!("bind UDP 0.0.0.0:{port}"))?;
+    let dual = (|| -> std::io::Result<Socket> {
+        let s = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+        s.set_only_v6(false)?;
+        tune(&s);
+        s.bind(&SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)).into())?;
+        Ok(s)
+    })();
+    let s = match dual {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!("socket double pile [::]:{port} indisponible ({e}) : IPv4 seul");
+            let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).context("socket UDP")?;
+            tune(&s);
+            s.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())
+                .with_context(|| format!("bind UDP 0.0.0.0:{port}"))?;
+            s
+        }
+    };
     s.set_nonblocking(true).context("set_nonblocking")?;
     Ok(s.into())
 }

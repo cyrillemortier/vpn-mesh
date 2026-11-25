@@ -17,6 +17,8 @@ use crate::{EngineCmd, EngineConfig, RouteSink};
 
 struct NetIo<'a> {
     udp: &'a UdpSocket,
+    /// Socket double pile (`[::]`) : les destinations IPv4 sont envoyées IPv4-mappées.
+    udp_v6: bool,
     tun: &'a AsyncDevice,
     /// TUN en mode offload (virtio-net hdr) : l'écriture passe par `send_multiple`.
     offload: bool,
@@ -36,6 +38,7 @@ impl PacketIo for NetIo<'_> {
         self.wss.is_some_and(|w| *w.up.borrow() && w.tx.try_send((dest, payload.to_vec())).is_ok())
     }
     fn udp(&mut self, dst: SocketAddr, data: &[u8]) {
+        let dst = crate::to_wire(dst, self.udp_v6);
         if let Err(e) = self.udp.try_send_to(data, dst) {
             debug!(%dst, error = %e, "envoi UDP");
         }
@@ -108,6 +111,7 @@ impl Engine {
         let udp = Arc::new(udp);
         let local = udp.local_addr()?;
         let port = local.port();
+        let udp_v6 = local.is_ipv6();
         let ipv4_only = local.is_ipv4();
         let seeds = cfg.seeds.clone();
         let status_file = cfg.status_file.clone();
@@ -118,7 +122,7 @@ impl Engine {
             move |url: String| WssParams { url, identity: identity.clone(), cert: cert.clone(), mesh_id }
         };
         let wss_params = cfg.relay_url.clone().map(&wss_mk);
-        let mut state = State::new(cfg, routes, port, crate::local_endpoints(port))?;
+        let mut state = State::new(cfg, routes, port, crate::local_endpoints_for(port, udp_v6))?;
         let (dns_back_tx, mut dns_back_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         state.set_dns_back(dns_back_tx);
         let dns_targets = state.dns_targets();
@@ -183,32 +187,32 @@ impl Engine {
                 tokio::select! {
                     r = tun.recv(&mut tun_buf), if !fast => match r {
                         Ok(n) => {
-                            let mut io = NetIo { udp: &udp, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref() };
+                            let mut io = NetIo { udp: &udp, udp_v6, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref() };
                             state.on_tun(&tun_buf[..n], &mut out_buf, &mut io);
                         }
                         Err(e) => { io_err = Some(anyhow::anyhow!("lecture TUN : {e}")); break; }
                     },
                     r = udp.recv_from(&mut udp_buf), if !fast => match r {
                         Ok((n, src)) => {
-                            let mut io = NetIo { udp: &udp, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref() };
-                            state.on_udp(src, &udp_buf[..n], &mut out_buf, &mut io);
+                            let mut io = NetIo { udp: &udp, udp_v6, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref() };
+                            state.on_udp(crate::from_wire(src), &udp_buf[..n], &mut out_buf, &mut io);
                         }
                         Err(e) => debug!(error = %e, "lecture UDP"),
                     },
                     Some(e) = ev_rx.recv() => match e {
                         Event::Udp { src, data } => {
-                            let mut io = NetIo { udp: &udp, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref() };
+                            let mut io = NetIo { udp: &udp, udp_v6, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref() };
                             state.on_udp(src, &data, &mut out_buf, &mut io);
                         }
                         Event::Roam { id, src } => state.on_roam(id, src),
                         Event::Dns(pkt) => {
-                            let mut io = NetIo { udp: &udp, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref() };
+                            let mut io = NetIo { udp: &udp, udp_v6, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref() };
                             state.on_dns(&pkt, &mut io);
                         }
                         Event::Fatal(m) => { io_err = Some(anyhow::anyhow!(m)); break; }
                     },
                     _ = tick.tick() => {
-                        let mut io = NetIo { udp: &udp, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref() };
+                        let mut io = NetIo { udp: &udp, udp_v6, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref() };
                         state.on_timer(&mut out_buf, &mut io);
                         // Contrats v9 : URL de relais apprise de l'autorité -> démarrage à chaud du client WSS.
                         if let Some(u) = state.take_learned_relay_url()
@@ -238,21 +242,21 @@ impl Engine {
                         let iv = if state.any_connected() && !state.any_relayed() { 5 } else { 2 };
                         if last_hello.elapsed() >= Duration::from_secs(iv) {
                             last_hello = Instant::now();
-                            let mut io = NetIo { udp: &udp, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref() };
+                            let mut io = NetIo { udp: &udp, udp_v6, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref() };
                             state.on_hello_tick(&mut io);
                         }
-                        if last_local.elapsed() >= Duration::from_secs(60) {
+                        if last_local.elapsed() >= Duration::from_secs(5) {
                             last_local = Instant::now();
-                            state.set_local_endpoints(crate::local_endpoints(port));
+                            state.set_local_endpoints(crate::local_endpoints_for(port, udp_v6));
                         }
                     },
                     Some(a) = seed_rx.recv() => state.set_seed_addrs(a),
                     Some((dest, data)) = shim_out_rx.recv() => {
-                        let mut io = NetIo { udp: &udp, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref() };
+                        let mut io = NetIo { udp: &udp, udp_v6, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref() };
                         state.route_out(dest, &data, &mut io);
                     },
                     Some(pkt) = dns_back_rx.recv() => {
-                        let mut io = NetIo { udp: &udp, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref() };
+                        let mut io = NetIo { udp: &udp, udp_v6, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref() };
                         io.tun(&pkt);
                     },
                     Some((src, data)) = wss_in_rx.recv() => {
@@ -265,14 +269,14 @@ impl Engine {
                     },
                     cmd = next_cmd(&mut cmd_rx) => match cmd {
                         EngineCmd::RelayFromClient { src, dest, payload } => {
-                            let mut io = NetIo { udp: &udp, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref() };
+                            let mut io = NetIo { udp: &udp, udp_v6, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref() };
                             state.forward_from_client(src, dest, &payload, &mut io);
                         }
                         EngineCmd::SetExit(sel) => state.set_exit(sel),
                         EngineCmd::RenewNow => state.renew_now(),
                         EngineCmd::ReloadCert(c) => { if !state.reload_cert(c) { tracing::warn!("rechargement du certificat refusé"); } }
                         EngineCmd::Revocations(crl) => {
-                            let mut io = NetIo { udp: &udp, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref() };
+                            let mut io = NetIo { udp: &udp, udp_v6, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref() };
                             state.apply_crl(crl, None, &mut io);
                         }
                     },

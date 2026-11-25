@@ -569,7 +569,7 @@ pub(crate) fn admit_core(authority_dir: &Path, body: &JoinRequestBody, o: &Admit
     ipam.nodes.insert(cert.node_id.to_string(), IssuedNode::from_cert(&cert, ttl));
 
     let seeds = if o.seeds.is_empty() {
-        let mut s: Vec<String> = mesh_dataplane::local_endpoints(node_cfg.listen_port)
+        let mut s: Vec<String> = mesh_dataplane::local_endpoints_for(node_cfg.listen_port, false)
             .into_iter()
             .map(|a| a.to_string())
             .collect();
@@ -741,7 +741,7 @@ struct InviteStore {
 }
 
 fn authority_seeds(dir: &Path, node_cfg: &NodeConfig) -> Vec<String> {
-    let mut s: Vec<String> = mesh_dataplane::local_endpoints(node_cfg.listen_port)
+    let mut s: Vec<String> = mesh_dataplane::local_endpoints_for(node_cfg.listen_port, false)
         .into_iter()
         .map(|a| a.to_string())
         .collect();

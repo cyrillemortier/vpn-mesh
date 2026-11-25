@@ -3,6 +3,7 @@
 pub mod dns;
 mod engine;
 pub mod exit;
+pub mod nat;
 mod peer;
 mod pump;
 mod relay;
@@ -168,15 +169,79 @@ impl RouteSink for NoRoutes {
     fn set_routes(&self, _routes: &[ipnet::Ipv4Net]) {}
 }
 
-/// Adresse locale sortante (sans envoi), port remplacé par `port`.
+/// Adresse IPv4 -> IPv4-mappée (`::ffff:a.b.c.d`) pour émettre sur un socket double pile (Contrats v22).
+pub fn to_wire(a: SocketAddr, v6_socket: bool) -> SocketAddr {
+    match a {
+        SocketAddr::V4(v) if v6_socket => SocketAddr::V6(std::net::SocketAddrV6::new(v.ip().to_ipv6_mapped(), v.port(), 0, 0)),
+        o => o,
+    }
+}
+
+/// Inverse : une adresse IPv4-mappée reçue sur un socket double pile redevient IPv4 (le reste du moteur ne voit
+/// que des adresses canoniques).
+pub fn from_wire(a: SocketAddr) -> SocketAddr {
+    match a {
+        SocketAddr::V6(v) => match v.ip().to_ipv4_mapped() {
+            Some(ip4) => SocketAddr::new(IpAddr::V4(ip4), v.port()),
+            None => a,
+        },
+        o => o,
+    }
+}
+
+/// Adresses locales sortantes (sans envoi), port remplacé par `port` : l'IPv4 de la route par défaut, puis
+/// l'IPv6 **globale** de la route IPv6 (Contrats v22 ; ni lien local, ni ULA, ni adresse du mesh).
 pub fn local_endpoints(port: u16) -> Vec<SocketAddr> {
-    let probe = || -> std::io::Result<IpAddr> {
+    let probe4 = || -> std::io::Result<IpAddr> {
         let s = std::net::UdpSocket::bind("0.0.0.0:0")?;
         s.connect("192.0.2.1:9")?;
         Ok(s.local_addr()?.ip())
     };
-    match probe() {
-        Ok(ip) if !ip.is_unspecified() => vec![SocketAddr::new(ip, port)],
-        _ => Vec::new(),
+    let probe6 = || -> std::io::Result<IpAddr> {
+        let s = std::net::UdpSocket::bind("[::]:0")?;
+        s.connect("[2001:4860:4860::8888]:9")?;
+        Ok(s.local_addr()?.ip())
+    };
+    let mut v = Vec::new();
+    if let Ok(ip) = probe4()
+        && !ip.is_unspecified()
+    {
+        v.push(SocketAddr::new(ip, port));
+    }
+    if let Ok(ip) = probe6()
+        && nat::is_global_ip(ip)
+    {
+        v.push(SocketAddr::new(ip, port));
+    }
+    v
+}
+
+/// Comme [`local_endpoints`], sans IPv6 quand le socket du moteur est IPv4 seul (il ne pourrait ni les émettre ni les recevoir).
+pub fn local_endpoints_for(port: u16, v6_socket: bool) -> Vec<SocketAddr> {
+    let mut v = local_endpoints(port);
+    if !v6_socket {
+        v.retain(SocketAddr::is_ipv4);
+    }
+    v
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+
+    #[test]
+    fn adresses_ipv4_mappees_sur_socket_double_pile() {
+        let v4: SocketAddr = "192.0.2.7:51820".parse().unwrap();
+        let v6: SocketAddr = "[2a01:e0a::7]:51820".parse().unwrap();
+        // socket IPv4 seul : rien ne change ; double pile : IPv4 mappée, IPv6 inchangée
+        assert_eq!(to_wire(v4, false), v4);
+        assert_eq!(to_wire(v4, true).to_string(), "[::ffff:192.0.2.7]:51820");
+        assert_eq!(to_wire(v6, true), v6);
+        // aller-retour : le moteur ne voit que des adresses canoniques
+        assert_eq!(from_wire(to_wire(v4, true)), v4);
+        assert_eq!(from_wire(v6), v6);
+        assert_eq!(from_wire(v4), v4);
+        // sans IPv6 sur le socket, l'IPv6 locale n'est pas annoncée
+        assert!(local_endpoints_for(1000, false).iter().all(SocketAddr::is_ipv4));
     }
 }

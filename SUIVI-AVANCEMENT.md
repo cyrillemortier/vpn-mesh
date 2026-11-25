@@ -6,7 +6,7 @@
 | --- | --- |
 | Ce qui a changé, version par version | [CHANGELOG.md](CHANGELOG.md) |
 | Les décisions d'architecture | ADR [infra-0037](https://archi.priv.mortier.live/) (rust-mesh), infra-0038 (portail et relais par le tunnel), infra-0039 (réplicas, FROST, nom public par mesh), infra-0040 (fédération, Keycloak optionnel) |
-| Les protocoles et formats (v1 à v21) | [rust-mesh/docs/CONTRACTS.md](rust-mesh/docs/CONTRACTS.md) |
+| Les protocoles et formats (v1 à v22) | [rust-mesh/docs/CONTRACTS.md](rust-mesh/docs/CONTRACTS.md) |
 | Le journal technique (choix, tests, mesures) | [rust-mesh/PROGRESS.md](rust-mesh/PROGRESS.md) |
 | Toute la documentation | [rust-mesh/docs/README.md](rust-mesh/docs/README.md) |
 
@@ -37,7 +37,7 @@ Légende : ✅ fait et testé en vrai · 🟢 fait, testé seulement en automati
 | Data plane | `█████████░` 90 % | ✅ | WireGuard userspace (boringtun), 3,4 Gbit/s sous Linux (≈ 95 % du noyau), 6 Mio de RAM | plusieurs cœurs (≥ 5 Gbit/s), lots hors Linux |
 | Identité, certificats, révocation | `██████████` 100 % | ✅ | Ed25519, CRL signée, renouvellement auto, une identité par appareil (0.3.2) | — |
 | Enrôlement | `█████████░` 90 % | ✅ | codes 130 bits, QR, liens par mail, entrées `lan=` / `pub=`, inviter depuis Android, console locale (QR, rôles, révocation), rôles par défaut, fail fast | Bluetooth, royaume Keycloak dédié |
-| Joignabilité (NAT, relais) | `████████░░` 80 % | ✅ | relais WSS par le tunnel, amorçage d'un appareil neuf, perçage coordonné | retour en direct jamais observé en 4G (CGNAT) |
+| Joignabilité (NAT, relais) | `████████░░` 80 % | ✅ | relais WSS par le tunnel, amorçage d'un appareil neuf, perçage coordonné, underlay IPv6 double pile, diagnostic NAT, reprise du direct à recul exponentiel | retour en direct jamais observé en 4G (CGNAT) : à essayer sur deux Android (IPv6 d'abord) |
 | Résilience (Raft, FROST) | `██████░░░░` 60 % | 🟢 | Raft 3 réplicas **en mémoire** (option disque chiffré), promotion des votants par le quorum, contexte du mesh signé porté par chaque appareil, FROST 2 sur 3 et parts de secours en bibliothèque (tests automatisés seulement ; à 1 votant, Raft tourne en k3s) | déploiement à 3 votants, FROST branché à la signature de l'autorité (la clé complète est encore dans l'instantané), DKG par le mesh, `mesh frost backup-share`, `mesh recover`, rafraîchissement des parts |
 | Routage | `███████░░░` 70 % | ✅ | sous-réseau `192.168.60.0/24` ✅ ; nœud de sortie ✅ Linux et ✅ Android (testés le 25/11 par `homelab-k3s`) | DNS mesh, IPv6, Windows/macOS |
 | Clients | `███████░░░` 70 % | ✅ | Linux, Android (testé en 4G), k3s/Docker ; Windows en VM | macOS réel, optimisation Android en veille |
@@ -117,7 +117,7 @@ xychart-beta
 | ~~`mesh invite` refusé dans les pods (403 « nœud révoqué »)~~ | corrigé en 0.5.4 : l'identité non révoquée d'une IP mesh est retenue (pod remplacé = ancienne identité révoquée, même IP) | — |
 | ~~ArgoCD `rust-mesh` toujours « OutOfSync »~~ | corrigé le 25/11 : `rollingUpdate.maxUnavailable` retiré du manifeste (effacé par l'API sans la feature gate `MaxUnavailableStatefulSet`) | — |
 | ~~Android : « Sortie choisie (null…) » sans sortie~~ | corrigé en 0.5.0 : le champ JSON `null` était lu comme la chaîne « null » | — |
-| Retour en direct en 4G | les liens restent sur le relais (CGNAT) | observer, diagnostics NAT |
+| Retour en direct en 4G | les liens restent sur le relais (CGNAT) | 🟡 contrats v22 écrits et testés en mémoire (IPv6 de l'underlay, `nat_type`, prédiction de port bornée) ; à observer sur deux Android en 4G, `mesh status` donne le NAT |
 
 ---
 

@@ -35,7 +35,10 @@ pub fn poll_fd(fd: RawFd, events: i16, timeout_ms: i32) -> bool {
     r > 0
 }
 
-fn to_sockaddr(a: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
+use crate::{from_wire, to_wire};
+
+fn to_sockaddr(a: SocketAddr, v6_socket: bool) -> (libc::sockaddr_storage, libc::socklen_t) {
+    let a = to_wire(a, v6_socket);
     // SAFETY: sockaddr_storage est un POD ; on écrit ensuite sockaddr_in/in6 dedans (taille/alignement OK).
     unsafe {
         let mut st: libc::sockaddr_storage = std::mem::zeroed();
@@ -74,12 +77,12 @@ fn from_sockaddr(st: &libc::sockaddr_storage) -> Option<SocketAddr> {
             }
             libc::AF_INET6 => {
                 let sa = &*(st as *const _ as *const libc::sockaddr_in6);
-                Some(SocketAddr::V6(std::net::SocketAddrV6::new(
+                Some(from_wire(SocketAddr::V6(std::net::SocketAddrV6::new(
                     Ipv6Addr::from(sa.sin6_addr.s6_addr),
                     u16::from_be(sa.sin6_port),
                     sa.sin6_flowinfo,
                     sa.sin6_scope_id,
-                )))
+                ))))
             }
             _ => None,
         }
@@ -188,6 +191,7 @@ pub struct SendBatch {
     pos: usize,
     lens: Vec<usize>,
     dsts: Vec<SocketAddr>,
+    v6: bool,
     msgs: Vec<libc::mmsghdr>,
     iovs: Vec<libc::iovec>,
     ctrl: Vec<Ctrl>,
@@ -213,8 +217,13 @@ impl SendBatch {
                 names: vec![std::mem::zeroed(); max_pkts],
                 runs: Vec::with_capacity(max_pkts),
                 gso,
+                v6: false,
             }
         }
+    }
+    /// Le socket d'envoi est en IPv6 (double pile) : les destinations IPv4 sont mappées.
+    pub fn set_v6(&mut self, v6: bool) {
+        self.v6 = v6;
     }
     pub fn is_empty(&self) -> bool {
         self.lens.is_empty()
@@ -255,7 +264,7 @@ impl SendBatch {
                 j = i + 1;
             }
             let r = self.runs.len();
-            self.names[r] = to_sockaddr(dst);
+            self.names[r] = to_sockaddr(dst, self.v6);
             self.iovs[r] = libc::iovec { iov_base: self.buf[off..].as_mut_ptr() as *mut _, iov_len: bytes };
             let h = &mut self.msgs[r].msg_hdr;
             h.msg_name = &mut self.names[r].0 as *mut _ as *mut _;

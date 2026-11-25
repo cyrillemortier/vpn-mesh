@@ -28,7 +28,8 @@ pub const LINKS_TTL: Duration = Duration::from_secs(300);
 pub const PEER_OFFLINE_AFTER: Duration = Duration::from_secs(600);
 /// Au-delà, le pair est oublié (il reviendra par son Hello ou les hints s'il existe encore).
 pub const PEER_FORGET_AFTER: Duration = Duration::from_secs(3600);
-pub const PUNCH_DURATION: Duration = Duration::from_secs(60);
+/// Durée d'une cible de perçage : réarmée à chaque fenêtre de sondage (`nat::ProbeSchedule`), donc courte.
+pub const PUNCH_DURATION: Duration = Duration::from_secs(12);
 const MAX_CANDIDATES: usize = 8;
 const MAX_PUNCH: usize = 64;
 
@@ -171,6 +172,9 @@ pub struct Peer {
     /// Instant de la première initiation de handshake envoyée en direct restée sans réponse directe :
     /// c'est le seul cas où l'on « attend une réponse » (un lien au repos ne reçoit que des keepalives).
     pub direct_init_at: std::cell::Cell<Option<Instant>>,
+    /// Type de NAT annoncé par le pair (Contrats v22) et planification des sondages directs (recul exponentiel).
+    pub nat: crate::nat::NatKind,
+    pub probe: crate::nat::ProbeSchedule,
 }
 
 /// Initiation de handshake WireGuard (type 1, 148 octets).
@@ -200,6 +204,8 @@ impl Peer {
             relay_clients: Vec::new(),
             last_upgrade: None,
             direct_init_at: std::cell::Cell::new(None),
+            nat: crate::nat::NatKind::Inconnu,
+            probe: crate::nat::ProbeSchedule::default(),
         }
     }
 

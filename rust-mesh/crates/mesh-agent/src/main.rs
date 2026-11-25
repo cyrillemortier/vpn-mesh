@@ -779,6 +779,7 @@ fn status(endpoint: &str, json: bool) -> Result<()> {
         let v: Vec<String> = st.observed_endpoints.iter().map(|e| e.to_string()).collect();
         println!("Vu par les pairs : {}", v.join(", "));
     }
+    print!("{}", format_nat_lines(&st));
     println!();
     if st.peers.is_empty() {
         println!("Aucun pair.");
@@ -798,6 +799,17 @@ fn status(endpoint: &str, json: bool) -> Result<()> {
         println!("{:<16} {:<15} {:<22} {:<12} {:<16} {:>10} {:>10}  {}", p.name, ip, ep, state, hs, human_bytes(p.rx_bytes), human_bytes(p.tx_bytes), ip6);
     }
     Ok(())
+}
+
+/// Lignes `NAT` et `Public` de `mesh status` (Contrats v22) : type de NAT IPv4 et endpoints publics (IPv4 vues par les
+/// pairs, IPv6 globales) ; vide si rien n'est connu.
+fn format_nat_lines(st: &mesh_dataplane::Status) -> String {
+    let mut t = format!("NAT  : {}\n", st.nat_type.label());
+    if !st.public_endpoints.is_empty() {
+        let v: Vec<String> = st.public_endpoints.iter().map(|e| e.to_string()).collect();
+        t.push_str(&format!("Public : {}\n", v.join(", ")));
+    }
+    t
 }
 
 /// Lignes `IP` et `IPv6` de `mesh status` (Contrats v21) ; la ligne IPv6 n'apparaît que si l'IPv6 est actif.
@@ -886,6 +898,11 @@ mod tests {
         assert_eq!(format_ip_lines(&st), "IP   : 10.73.0.5\n", "IPv6 coupé : pas de ligne IPv6");
         st.mesh_ip6 = Some("fd12:3456:789a::a49:5".parse().unwrap());
         assert_eq!(format_ip_lines(&st), "IP   : 10.73.0.5\nIPv6 : fd12:3456:789a::a49:5\n");
+        // Contrats v22 : NAT et endpoints publics
+        assert_eq!(format_nat_lines(&st), "NAT  : inconnu\n");
+        st.nat_type = mesh_dataplane::nat::NatKind::Dependant;
+        st.public_endpoints = vec!["51.15.0.1:40000".parse().unwrap(), "[2a01:e0a::7]:51820".parse().unwrap()];
+        assert_eq!(format_nat_lines(&st), "NAT  : dépendant (symétrique)\nPublic : 51.15.0.1:40000, [2a01:e0a::7]:51820\n");
     }
 
     #[test]

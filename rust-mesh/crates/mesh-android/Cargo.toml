@@ -23,6 +23,7 @@ tun-rs = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["registry"] }
 jni = { workspace = true }
+socket2 = { workspace = true }
 
 [features]
 # Activée par défaut : mesh_node::join_with_invite est disponible.

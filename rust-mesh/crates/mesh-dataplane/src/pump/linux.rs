@@ -97,6 +97,7 @@ fn tx_loop(
     let mut bufs = vec![vec![0u8; slot]; MAXB];
     let mut sizes = vec![0usize; MAXB];
     let mut sb = SendBatch::new(MAXB, slot, gso);
+    sb.set_v6(udp.local_addr().is_ok_and(|a| a.is_ipv6()));
     while !stop.load(Ordering::Relaxed) {
         if !poll_fd(tun_fd, libc::POLLIN, POLL_MS) {
             continue;
@@ -181,6 +182,7 @@ fn rx_loop(
     let mut rx = Rx {
         tun,
         udp,
+        udp_v6: udp.local_addr().is_ok_and(|a| a.is_ipv6()),
         ev,
         slot,
         outs: (0..IDEAL_BATCH_SIZE).map(|_| vec![0u8; OFF + slot]).collect(),
@@ -211,6 +213,7 @@ fn rx_loop(
 struct Rx<'a> {
     tun: &'a AsyncDevice,
     udp: &'a UdpSocket,
+    udp_v6: bool,
     ev: &'a mpsc::Sender<Event>,
     slot: usize,
     outs: Vec<Vec<u8>>,
@@ -270,9 +273,9 @@ impl Rx<'_> {
                 TunnResult::Done => authed = Some(pi),
                 TunnResult::WriteToNetwork(x) => {
                     authed = Some(pi);
-                    let _ = self.udp.try_send_to(x, src);
+                    let _ = self.udp.try_send_to(x, crate::to_wire(src, self.udp_v6));
                     while let TunnResult::WriteToNetwork(x) = g.decapsulate(None, &[], &mut self.outs[kk][OFF..]) {
-                        let _ = self.udp.try_send_to(x, src);
+                        let _ = self.udp.try_send_to(x, crate::to_wire(src, self.udp_v6));
                     }
                 }
                 TunnResult::Err(_) => {}

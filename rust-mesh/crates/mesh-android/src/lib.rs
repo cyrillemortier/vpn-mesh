@@ -239,7 +239,23 @@ fn op_create_socket(dir: &Path) -> i32 {
             return -1;
         }
     };
-    match std::net::UdpSocket::bind(("0.0.0.0", port)) {
+    // Double pile `[::]` (Contrats v22) : un seul socket pour l'IPv4 et l'IPv6 de l'underlay (4G/5G, box) ; le
+    // fd reste protégé côté Kotlin (`VpnService.protect`). Repli sur `0.0.0.0` si l'IPv6 est indisponible.
+    let dual = (|| -> std::io::Result<std::net::UdpSocket> {
+        use socket2::{Domain, Protocol, Socket, Type};
+        let s = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+        s.set_only_v6(false)?;
+        s.bind(&std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)).into())?;
+        Ok(s.into())
+    })();
+    let sock = match dual {
+        Ok(s) => Ok(s),
+        Err(e) => {
+            tracing::warn!("socket double pile indisponible ({e}) : IPv4 seul");
+            std::net::UdpSocket::bind(("0.0.0.0", port))
+        }
+    };
+    match sock {
         Ok(s) => s.into_raw_fd(),
         Err(e) => {
             tracing::error!("bind udp {port}: {e}");

@@ -44,6 +44,8 @@ pub struct PeerDto {
     /// Aucun signe de vie depuis plus de 10 minutes : grisé, non compté (Contrats v10).
     pub offline: bool,
     pub last_seen_secs: Option<u64>,
+    /// Type de NAT annoncé par le pair : `inconnu`, `aucun`, `independant`, `dependant` (Contrats v22).
+    pub nat_type: mesh_dataplane::nat::NatKind,
 }
 
 #[derive(Serialize)]
@@ -56,6 +58,10 @@ pub struct StatusDto {
     /// IPv6 de ce nœud dans le mesh (Contrats v21) ; absente si l'IPv6 est coupé.
     pub mesh_ip6: Option<Ipv6Addr>,
     pub listen_port: u16,
+    /// Type de NAT IPv4 de ce nœud (Contrats v22) : `inconnu`, `aucun`, `independant`, `dependant`.
+    pub nat_type: mesh_dataplane::nat::NatKind,
+    /// Endpoints publics joignables (IPv4 vues par les pairs, IPv6 globales), Contrats v22.
+    pub public_endpoints: Vec<String>,
     pub updated_at: u64,
     pub crl_version: u64,
     /// Version du contexte du mesh connu de cet appareil (Contrats v13).
@@ -85,6 +91,8 @@ pub fn to_dto(s: &Status) -> StatusDto {
         mesh_ip: s.mesh_ip,
         mesh_ip6: s.mesh_ip6,
         listen_port: s.listen_port,
+        nat_type: s.nat_type,
+        public_endpoints: s.public_endpoints.iter().map(|e| e.to_string()).collect(),
         updated_at: s.updated_at,
         crl_version: s.crl_version,
         ctx_version: s.ctx_version,
@@ -116,6 +124,7 @@ pub fn to_dto(s: &Status) -> StatusDto {
                 routes: p.routes.iter().map(|r| r.to_string()).collect(),
                 offline: p.offline,
                 last_seen_secs: p.last_seen_secs,
+                nat_type: p.nat,
             })
             .collect(),
     }

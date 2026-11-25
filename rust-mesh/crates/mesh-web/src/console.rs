@@ -109,7 +109,7 @@ async fn overview(State(st): State<ConsoleState>, ConnectInfo(peer): ConnectInfo
                     "revoked": n.revoked, "owner": n.owner, "roles": n.roles, "is_self": is_self,
                     "online": is_self || peer.is_some_and(|q| !q.offline && q.last_handshake_secs.is_some_and(|s| s < 180)),
                     "path": peer.map(|q| q.path.clone()), "rtt_ms": peer.and_then(|q| q.rtt_ms),
-                    "last_handshake_secs": peer.and_then(|q| q.last_handshake_secs), "endpoint": peer.and_then(|q| q.endpoint.clone()),
+                    "last_handshake_secs": peer.and_then(|q| q.last_handshake_secs), "endpoint": peer.and_then(|q| q.endpoint.clone()), "nat_type": if is_self { status.as_ref().map(|s| s.nat_type) } else { peer.map(|q| q.nat_type) },
                     "rx_bytes": peer.map(|q| q.rx_bytes), "tx_bytes": peer.map(|q| q.tx_bytes) })
         })
         .collect();

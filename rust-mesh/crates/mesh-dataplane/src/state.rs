@@ -86,6 +86,8 @@ pub struct State {
     punch: PunchSet,
     next_index: u32,
     observed: Vec<SocketAddr>,
+    /// Adresse publique IPv4 vue par chaque pair (Contrats v22) : sert à classer le NAT.
+    nat_obs: crate::nat::NatObservations,
     local_eps: Vec<SocketAddr>,
     seed_addrs: Vec<SocketAddr>,
     last_ts: u64,
@@ -272,6 +274,7 @@ impl State {
             punch: PunchSet::default(),
             next_index: 1,
             observed: Vec::new(),
+            nat_obs: crate::nat::NatObservations::default(),
             seed_addrs: Vec::new(),
             last_ts: 0,
             sink,
@@ -555,7 +558,48 @@ impl State {
             info!(inside, "réseau interne : {}", if inside { "endpoint public non publié, entrée par le relais" } else { "hors réseau interne : endpoint public publié" });
         }
         self.inside = inside;
+        let ips = |v: &[SocketAddr]| -> std::collections::BTreeSet<std::net::IpAddr> { v.iter().map(|x| x.ip()).collect() };
+        let changed = ips(&self.local_eps) != ips(&a);
         self.local_eps = a;
+        if changed {
+            self.on_network_change();
+        }
+    }
+
+    /// Les adresses locales ont changé (Wi-Fi <-> 4G, retour à la maison) : l'adresse publique vue par les pairs, la
+    /// classification du NAT et les perçages en cours ne valent plus (Contrats v22). Les pairs en direct repassent par
+    /// le relais le temps de retrouver un chemin ; les sondages directs (LAN, IPv6, public) repartent à zéro.
+    fn on_network_change(&mut self) {
+        info!("réseau local changé : endpoints observés et NAT réinitialisés, sondages directs relancés");
+        self.observed.clear();
+        self.nat_obs.clear();
+        self.punch = PunchSet::default();
+        let relay_up = self.relay_up;
+        for p in self.peers.values_mut() {
+            p.probe.reset();
+            if relay_up
+                && let Some(rep) = p.shared.relay_ep()
+                && p.endpoint() != Some(rep)
+            {
+                p.shared.set_endpoint(Some(rep));
+            }
+        }
+    }
+
+    /// Type de NAT IPv4 de ce nœud (Contrats v22).
+    pub fn nat_kind(&self, now: Instant) -> crate::nat::NatKind {
+        self.nat_obs.classify(&self.local_eps, now)
+    }
+
+    /// Endpoints publics de ce nœud : IPv4 vues par les pairs (ou locale publique) et IPv6 globales locales.
+    pub fn public_endpoints(&self, now: Instant) -> Vec<SocketAddr> {
+        let mut v: Vec<SocketAddr> = self.local_eps.iter().filter(|a| crate::nat::is_global_ip(a.ip())).copied().collect();
+        for a in self.nat_obs.public_v4(now) {
+            if !v.contains(&a) {
+                v.push(a);
+            }
+        }
+        v
     }
 
     pub fn any_relayed(&self) -> bool {
@@ -1278,6 +1322,7 @@ impl State {
             && !via_relay
         {
             self.note_observed(a);
+            self.nat_obs.note(sender, a, now);
         }
         self.punch.remove(&src);
 
@@ -1354,13 +1399,16 @@ impl State {
             if !via_relay {
                 peer.add_candidate(src);
             }
+            peer.nat = crate::nat::NatKind::from_u8(hello.nat);
             for e in hello.local_endpoints.iter().take(MAX_ENDPOINTS) {
                 peer.add_candidate(*e);
             }
             peer.relay_clients = hello.relay_clients.iter().take(64).copied().collect();
             // Perçage coordonné : un Hello reçu par le relais révèle les endpoints publics du pair ; on les
             // sonde tout de suite (le pair fait de même en recevant le nôtre : envoi quasi simultané).
-            if via_relay {
+            // Seulement pendant une fenêtre de sondage du pair (recul exponentiel, `nat::ProbeSchedule`) : un lien qui
+            // reste sur le relais (CGNAT) ne coûte plus un perçage permanent.
+            if via_relay && peer.probe.window(now) {
                 for e in hello.local_endpoints.iter().take(MAX_ENDPOINTS) {
                     if valid_endpoint(e) && !self.local_eps.contains(e) {
                         self.punch.add(*e, now);
@@ -1385,6 +1433,13 @@ impl State {
                     info!(peer = %sender.short(), endpoint = %src, "endpoint du pair");
                 }
                 peer.shared.set_endpoint(Some(src));
+            } else if !via_relay && !on_relay && crate::nat::better_path(peer.endpoint(), true, peer.shared.relay_ep(), src) {
+                // Un Hello authentifié reçu par un meilleur chemin direct (IPv6 global, ou LAN) : on y passe.
+                info!(peer = %sender.short(), endpoint = %src, "meilleur chemin direct : changement d'endpoint");
+                peer.shared.set_endpoint(Some(src));
+            }
+            if !via_relay && peer.endpoint() == Some(src) {
+                peer.probe.reset();
             }
             if peer.endpoint() == Some(src) {
                 peer.shared.touch_seen(now);
@@ -1537,6 +1592,7 @@ impl State {
             relay_clients: self.my_relay_clients.iter().take(64).copied().collect(),
             relay_url: self.announce_relay_url.clone().or_else(|| self.relay_url.clone()),
             exit: self.exit_offer.clone().filter(|_| self.own.can_exit()),
+            nat: Some(self.nat_kind(now).as_u8()).filter(|n| *n != mesh_proto::NAT_UNKNOWN),
         };
         let ts = self.next_ts();
         match mesh_proto::encode_hello(&self.identity, self.node_id, ts, msg) {
@@ -1564,15 +1620,27 @@ impl State {
                 t.push(a);
             }
         };
-        for p in self.peers.values() {
+        let own_nat = self.nat_kind(now);
+        let mut spray: Vec<SocketAddr> = Vec::new();
+        for p in self.peers.values_mut() {
             if let Some(ep) = p.endpoint() {
                 push(ep, &mut targets);
             }
             let on_relay = p.shared.relay_ep().is_some() && p.endpoint() == p.shared.relay_ep();
             if !p.endpoint_active(now) || on_relay {
-                for c in &p.candidates {
-                    push(*c, &mut targets);
+                // Recul exponentiel borné (2 s -> 60 s) : le direct est retenté périodiquement, sans boucle coûteuse.
+                if p.probe.window(now) {
+                    for c in &p.candidates {
+                        push(*c, &mut targets);
+                    }
+                    // Prédiction de port bornée : nous derrière un NAT indépendant, le pair derrière un NAT dépendant.
+                    if on_relay {
+                        let cands: Vec<SocketAddr> = p.candidates.clone();
+                        spray.extend(crate::nat::spray_targets(own_nat, p.nat, &cands));
+                    }
                 }
+            } else {
+                p.probe.reset();
             }
         }
         for a in self.punch.active(now) {
@@ -1580,6 +1648,9 @@ impl State {
         }
         for a in &self.seed_addrs {
             push(*a, &mut targets);
+        }
+        for a in spray {
+            push(a, &mut targets);
         }
         targets.retain(|a| !self.local_eps.contains(a));
         // Amorçage par le relais WSS : aucun pair connu ou aucun pair ne répond en direct.
@@ -1742,6 +1813,7 @@ impl State {
                     offline,
                     last_seen_secs: Some(idle.as_secs()),
                     roles: p.cert.roles.clone(),
+                    nat: p.nat,
                 }
             })
             .collect();
@@ -1761,6 +1833,8 @@ impl State {
             mesh_ip: Some(self.own.mesh_ip),
             mesh_ip6: self.ip6_of(self.own.mesh_ip),
             listen_port: self.listen_port,
+            nat_type: self.nat_kind(now),
+            public_endpoints: self.public_endpoints(now),
             observed_endpoints: self.observed.clone(),
             local_endpoints: self.local_eps.clone(),
             peers,
@@ -2286,6 +2360,8 @@ mod tests {
         // adresse locale hors des réseaux internes (ex. 4G) : dehors, endpoint public publié
         a.st.set_local_endpoints(vec!["100.64.3.4:51820".parse().unwrap()]);
         assert!(!a.st.inside);
+        assert!(a.st.observed.is_empty(), "changement de réseau : l'adresse publique observée est oubliée");
+        a.st.observed = vec![public];
         assert!(eps(&mut a).contains(&public));
         let _ = b;
     }
@@ -3113,5 +3189,274 @@ mod tests {
         a.st.on_tun(&pkt, &mut out, &mut a.io);
         assert!(a.io.tun.is_empty());
         assert_eq!(a.st.status().dns_ip, None);
+    }
+
+    // ------------------------------------------------ chemins directs (Contrats v22)
+
+    fn sa(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    /// Le NAT est classé d'après les adresses vues par les pairs, exposé dans le statut et annoncé dans le Hello.
+    #[test]
+    fn nat_classe_par_les_pairs_et_annonce() {
+        let (mut a, _b, _auth, mesh) = mk_full(None);
+        a.st.set_local_endpoints(vec![sa("192.168.1.5:1000")]);
+        let now = Instant::now();
+        assert_eq!(a.st.status().nat_type, crate::nat::NatKind::Inconnu);
+        a.st.nat_obs.note(NodeId([7; 16]), sa("51.15.0.1:40000"), now);
+        assert_eq!(a.st.nat_kind(now), crate::nat::NatKind::Inconnu, "un seul pair");
+        a.st.nat_obs.note(NodeId([8; 16]), sa("51.15.0.1:40000"), now);
+        let st = a.st.status();
+        assert_eq!(st.nat_type, crate::nat::NatKind::Independant);
+        assert_eq!(st.public_endpoints, vec![sa("51.15.0.1:40000")]);
+        let hello = |a: &mut Node| {
+            let pkt = a.st.build_hello(false, None).unwrap();
+            mesh_proto::open(&pkt, &mesh, mesh_core::now_millis()).unwrap().hello
+        };
+        assert_eq!(hello(&mut a).nat, Some(mesh_proto::NAT_INDEPENDENT));
+        a.st.nat_obs.note(NodeId([9; 16]), sa("51.15.0.1:40007"), now);
+        assert_eq!(a.st.status().nat_type, crate::nat::NatKind::Dependant);
+        assert_eq!(hello(&mut a).nat, Some(mesh_proto::NAT_DEPENDENT));
+        // changement de réseau : observations et classification réinitialisées
+        a.st.set_local_endpoints(vec![sa("100.72.1.2:1000")]);
+        assert_eq!(a.st.status().nat_type, crate::nat::NatKind::Inconnu);
+        assert!(a.st.status().public_endpoints.is_empty());
+        // adresse publique portée localement : pas de NAT
+        a.st.set_local_endpoints(vec![sa("8.8.4.4:1000")]);
+        assert_eq!(a.st.status().nat_type, crate::nat::NatKind::Aucun);
+    }
+
+    /// Les endpoints IPv6 globaux sont des candidats annoncés (même « à l'intérieur ») ; ni ULA, ni lien local,
+    /// ni adresses du mesh ne sont publiés (filtrés à la source par `is_global_ip`).
+    #[test]
+    fn ipv6_global_annonce_comme_candidat() {
+        let (mut a, _b, _auth, mesh) = mk_full(None);
+        let v6 = sa("[2a01:e0a:1:2::7]:1000");
+        a.st.internal_cidrs = vec!["192.168.0.0/16".parse().unwrap()];
+        a.st.set_local_endpoints(vec![sa("192.168.1.5:1000"), v6]);
+        assert!(a.st.inside);
+        let pkt = a.st.build_hello(false, None).unwrap();
+        let h = mesh_proto::open(&pkt, &mesh, mesh_core::now_millis()).unwrap().hello;
+        assert!(h.local_endpoints.contains(&v6));
+        assert!(a.st.status().public_endpoints.contains(&v6));
+        for non_global in ["[fe80::1]:1", "[fd12:3456:789a::5]:1", "[fc00::1]:1"] {
+            assert!(!crate::nat::is_global_ip(sa(non_global).ip()));
+        }
+        // un Hello reçu avec des candidats IPv6 et IPv4 les ajoute tous au pair
+        let (mut a, mut b) = mk_nodes();
+        let mut hb = b.st.build_hello(false, None).unwrap();
+        let _ = &mut hb;
+        b.st.set_local_endpoints(vec![sa("192.0.2.2:1000"), sa("[2a01:e0a::9]:1000")]);
+        let hello = b.st.build_hello(false, None).unwrap();
+        let mut out = vec![0u8; 65536];
+        a.st.on_udp(b.addr, &hello, &mut out, &mut a.io);
+        let bid = b.st.node_id;
+        assert!(a.st.peers[&bid].candidates.contains(&sa("[2a01:e0a::9]:1000")));
+        assert!(a.st.peers[&bid].candidates.contains(&sa("192.0.2.2:1000")));
+    }
+
+    /// Un Hello authentifié reçu par une IPv6 globale alors que le pair est joint en IPv4 : on passe en IPv6 ;
+    /// l'inverse n'arrive pas (IPv4 reçu alors que l'IPv6 vit).
+    #[test]
+    fn chemin_direct_ipv6_prefere_a_ipv4() {
+        let (mut a, mut b) = mk_nodes();
+        let (v4, v6) = (sa("51.15.0.2:40000"), sa("[2a01:e0a::2]:1000"));
+        let bid = b.st.node_id;
+        let mut out = vec![0u8; 65536];
+        let hello = b.st.build_hello(false, None).unwrap();
+        a.st.on_udp(v4, &hello, &mut out, &mut a.io);
+        assert_eq!(a.st.peers[&bid].endpoint(), Some(v4));
+        let hello = b.st.build_hello(true, None).unwrap();
+        a.st.on_udp(v6, &hello, &mut out, &mut a.io);
+        assert_eq!(a.st.peers[&bid].endpoint(), Some(v6), "IPv6 direct > IPv4 direct");
+        let hello = b.st.build_hello(true, None).unwrap();
+        a.st.on_udp(v4, &hello, &mut out, &mut a.io);
+        assert_eq!(a.st.peers[&bid].endpoint(), Some(v6), "l'IPv4 ne supplante pas l'IPv6 vivant");
+    }
+
+    /// Reprise du direct après une période sur le relais : un Hello direct du pair relance le handshake direct
+    /// et l'endpoint quitte le relais.
+    #[test]
+    fn reprise_du_direct_apres_une_periode_relais() {
+        let (mut a, mut b) = mk_nodes();
+        let hello = a.st.build_hello(false, None).unwrap();
+        a.io.udp.push((b.addr, hello));
+        pump(&mut a, &mut b);
+        let bid = b.st.node_id;
+        let rep = relay_pret(&mut a, bid);
+        a.st.peers[&bid].shared.set_endpoint(Some(rep));
+        assert!(a.st.any_relayed());
+        // pendant le relais, les candidats restent sondés (fenêtre de sondage ouverte au premier tick)
+        a.io.udp.clear();
+        a.st.on_hello_tick(&mut a.io);
+        assert!(a.io.udp.iter().any(|(d, _)| *d == b.addr), "le direct est retenté");
+        a.io.udp.clear();
+        // le chemin direct revient : un Hello direct de B est reçu, handshake direct, endpoint direct
+        let hello = b.st.build_hello(false, None).unwrap();
+        let mut out = vec![0u8; 65536];
+        a.st.on_udp(b.addr, &hello, &mut out, &mut a.io);
+        pump(&mut a, &mut b);
+        assert_eq!(a.st.peers[&bid].endpoint(), Some(b.addr));
+        assert!(!a.st.any_relayed());
+    }
+
+    /// Changement de réseau (4G -> Wi-Fi maison) : endpoints observés effacés, pairs directs repassés par le relais,
+    /// sondages relancés ; un simple changement de port ne déclenche rien.
+    #[test]
+    fn changement_de_reseau_reinitialise_les_endpoints() {
+        let (mut a, mut b) = mk_nodes();
+        a.st.set_local_endpoints(vec![sa("100.72.1.2:1000")]);
+        let hello = a.st.build_hello(false, None).unwrap();
+        a.io.udp.push((b.addr, hello));
+        pump(&mut a, &mut b);
+        let bid = b.st.node_id;
+        let rep = relay_pret(&mut a, bid);
+        a.st.observed = vec![sa("51.15.0.1:40000")];
+        a.st.set_local_endpoints(vec![sa("100.72.1.2:2000")]);
+        assert_eq!(a.st.observed.len(), 1, "même adresse, autre port : rien ne change");
+        assert_eq!(a.st.peers[&bid].endpoint(), Some(b.addr));
+        a.st.set_local_endpoints(vec![sa("192.168.1.9:1000")]);
+        assert!(a.st.observed.is_empty());
+        assert_eq!(a.st.peers[&bid].endpoint(), Some(rep), "en attendant un chemin direct, le relais");
+        assert_eq!(a.st.peers[&bid].probe.gap(), crate::nat::PROBE_GAP_MIN);
+        // le pair reste candidat : le direct (LAN) sera retenté
+        assert!(a.st.peers[&bid].candidates.contains(&b.addr));
+    }
+
+    /// Prédiction de port : nous derrière un NAT indépendant, le pair derrière un NAT dépendant et sur le relais :
+    /// une rafale bornée autour de son port public ; jamais si nous sommes dépendants.
+    #[test]
+    fn prediction_de_port_bornee_dans_le_moteur() {
+        let (mut a, mut b) = mk_nodes();
+        let hello = a.st.build_hello(false, None).unwrap();
+        a.io.udp.push((b.addr, hello));
+        pump(&mut a, &mut b);
+        let bid = b.st.node_id;
+        let rep = relay_pret(&mut a, bid);
+        let now = Instant::now();
+        a.st.nat_obs.note(NodeId([7; 16]), sa("51.15.0.1:40000"), now);
+        a.st.nat_obs.note(NodeId([8; 16]), sa("51.15.0.1:40000"), now);
+        a.st.peers.get_mut(&bid).unwrap().nat = crate::nat::NatKind::Dependant;
+        a.st.peers.get_mut(&bid).unwrap().add_candidate(sa("52.0.0.9:50000"));
+        a.st.peers[&bid].shared.set_endpoint(Some(rep));
+        a.io.udp.clear();
+        a.st.on_hello_tick(&mut a.io);
+        let ports: std::collections::BTreeSet<u16> =
+            a.io.udp.iter().filter(|(d, _)| d.ip() == sa("52.0.0.9:1").ip()).map(|(d, _)| d.port()).collect();
+        assert!(ports.contains(&50000), "le port observé reste essayé");
+        assert!(ports.len() > 8 && ports.len() <= 1 + crate::nat::MAX_SPRAY_PORTS, "rafale bornée : {}", ports.len());
+        // nous dépendants : on reste sur le relais, une seule cible
+        a.st.nat_obs.note(NodeId([9; 16]), sa("51.15.0.1:40007"), now);
+        assert_eq!(a.st.nat_kind(now), crate::nat::NatKind::Dependant);
+        a.st.peers.get_mut(&bid).unwrap().probe.reset();
+        a.io.udp.clear();
+        a.st.on_hello_tick(&mut a.io);
+        let n = a.io.udp.iter().filter(|(d, _)| d.ip() == sa("52.0.0.9:1").ip()).count();
+        assert_eq!(n, 1, "pas de prédiction entre deux NAT dépendants");
+    }
+
+    // ---- banc d'essai : deux nœuds derrière des NAT simulés
+
+    /// NAT simulé : cône à restriction de port (`symetrique = false`) ou symétrique (un port par destination).
+    struct SimNat {
+        pub_ip: Ipv4Addr,
+        symetrique: bool,
+        base: u16,
+        ports: HashMap<Option<SocketAddr>, u16>,
+        autorises: std::collections::HashSet<(u16, SocketAddr)>,
+    }
+    impl SimNat {
+        fn new(pub_ip: [u8; 4], base: u16, _priv_addr: SocketAddr, symetrique: bool) -> Self {
+            Self { pub_ip: Ipv4Addr::from(pub_ip), symetrique, base, ports: HashMap::new(), autorises: Default::default() }
+        }
+        /// Source publique d'un paquet sortant vers `dst` (ouvre le retour depuis `dst`).
+        fn sortant(&mut self, dst: SocketAddr) -> SocketAddr {
+            let key = self.symetrique.then_some(dst);
+            let n = self.ports.len() as u16;
+            let port = *self.ports.entry(key).or_insert(self.base + n * 3);
+            self.autorises.insert((port, dst));
+            SocketAddr::new(self.pub_ip.into(), port)
+        }
+        /// Un paquet de `remote` vers le port public `port` entre-t-il ?
+        fn entrant(&self, port: u16, remote: SocketAddr) -> bool {
+            self.autorises.contains(&(port, remote))
+        }
+    }
+
+    /// Fait tourner A et B derrière leurs NAT ; chaque paquet sortant passe par le NAT de l'émetteur puis celui du
+    /// destinataire. `seed_a`/`seed_b` : adresse publique de l'autre connue de l'extérieur (comme par un Hello relayé).
+    fn tourne_avec_nat(a: &mut Node, b: &mut Node, na: &mut SimNat, nb: &mut SimNat, rounds: usize) {
+        let mut out = vec![0u8; 65536];
+        for _ in 0..rounds {
+            a.st.on_hello_tick(&mut a.io);
+            b.st.on_hello_tick(&mut b.io);
+            a.st.on_timer(&mut out, &mut a.io);
+            b.st.on_timer(&mut out, &mut b.io);
+            for _ in 0..6 {
+                let from_a = std::mem::take(&mut a.io.udp);
+                let from_b = std::mem::take(&mut b.io.udp);
+                if from_a.is_empty() && from_b.is_empty() {
+                    break;
+                }
+                for (dst, d) in from_a {
+                    let src = na.sortant(dst);
+                    if dst.ip() == IpAddr::V4(nb.pub_ip) && nb.entrant(dst.port(), src) {
+                        b.st.on_udp(src, &d, &mut out, &mut b.io);
+                    }
+                }
+                for (dst, d) in from_b {
+                    let src = nb.sortant(dst);
+                    if dst.ip() == IpAddr::V4(na.pub_ip) && na.entrant(dst.port(), src) {
+                        a.st.on_udp(src, &d, &mut out, &mut a.io);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Deux nœuds derrière des NAT indépendants (cônes) : le perçage coordonné (adresses publiques échangées par un
+    /// canal hors bande, ici les seeds) aboutit en direct, sans relais ; les NAT sont classés `indépendant`.
+    #[test]
+    fn deux_nat_independants_passent_en_direct() {
+        let (mut a, mut b) = mk_nodes();
+        let (pa, pb) = (sa("192.168.1.2:1000"), sa("192.168.2.2:1000"));
+        a.st.set_local_endpoints(vec![pa]);
+        b.st.set_local_endpoints(vec![pb]);
+        let mut na = SimNat::new([51, 15, 0, 1], 30000, pa, false);
+        let mut nb = SimNat::new([52, 0, 0, 1], 31000, pb, false);
+        // l'extérieur (relais) fait connaître à chacun l'adresse publique de l'autre : ports des premiers mappings
+        let (pub_a, pub_b) = (sa("51.15.0.1:30000"), sa("52.0.0.1:31000"));
+        a.st.set_seed_addrs(vec![pub_b]);
+        b.st.set_seed_addrs(vec![pub_a]);
+        // les mappings « vers l'autre » doivent exister dès le premier paquet : on les prépare comme le ferait le STUN
+        na.ports.insert(None, 30000);
+        nb.ports.insert(None, 31000);
+        tourne_avec_nat(&mut a, &mut b, &mut na, &mut nb, 12);
+        let (aid, bid) = (a.st.node_id, b.st.node_id);
+        assert_eq!(a.st.peers[&bid].endpoint(), Some(pub_b), "A voit B par son adresse publique");
+        assert_eq!(b.st.peers[&aid].endpoint(), Some(pub_a));
+        let (sa_, sb_) = (a.st.status(), b.st.status());
+        assert_eq!(sa_.peers[0].state, "connected");
+        assert_eq!(sb_.peers[0].state, "connected");
+        assert_eq!(sa_.peers[0].path, "internet");
+        assert!(sa_.observed_endpoints.contains(&pub_a), "A a appris son adresse publique de B");
+    }
+
+    /// NAT symétrique d'un côté et adresses publiques mal prédites : pas de direct, pas de panique, pas de boucle
+    /// qui explose (le relais reste le repli).
+    #[test]
+    fn nat_symetrique_sans_prediction_reste_sans_direct() {
+        let (mut a, mut b) = mk_nodes();
+        let (pa, pb) = (sa("192.168.1.2:1000"), sa("192.168.2.2:1000"));
+        a.st.set_local_endpoints(vec![pa]);
+        b.st.set_local_endpoints(vec![pb]);
+        let mut na = SimNat::new([51, 15, 0, 1], 30000, pa, true);
+        let mut nb = SimNat::new([52, 0, 0, 1], 31000, pb, true);
+        // ports « devinés » (celui d'un autre pair) : un NAT symétrique en choisit un autre pour chaque destination
+        a.st.set_seed_addrs(vec![sa("52.0.0.1:31001")]);
+        b.st.set_seed_addrs(vec![sa("51.15.0.1:30001")]);
+        tourne_avec_nat(&mut a, &mut b, &mut na, &mut nb, 12);
+        assert!(a.st.peers.is_empty() && b.st.peers.is_empty(), "aucun Hello n'a traversé deux NAT symétriques");
     }
 }
