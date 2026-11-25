@@ -563,7 +563,7 @@ class MainActivity : Activity() {
 
     /** « paris » ou « paris (injoignable : trafic direct) » ; null sans sortie choisie. */
     private fun exitLabel(st: org.json.JSONObject): String? {
-        if (st.optString("exit_selected").isEmpty()) return null
+        if (st.strOrEmpty("exit_selected").isEmpty()) return null
         val nodes = st.optJSONArray("exit_nodes")
         var name = "inconnue"
         for (i in 0 until (nodes?.length() ?: 0)) {
@@ -602,7 +602,7 @@ class MainActivity : Activity() {
         // Nœud de sortie : tout le trafic de l'appareil passe par le nœud choisi (il voit ce trafic en clair).
         val dir = MeshVpnService.stateDir(this)
         val cur = MeshBridge.parse(MeshBridge.nativeExitState(dir))
-        val curId = cur.optString("selected")
+        val curId = cur.strOrEmpty("selected")
         box.addView(heading("Nœud de sortie"))
         val st = MeshBridge.parse(MeshBridge.nativeStatus())
         val nodes = st.optJSONArray("exit_nodes")

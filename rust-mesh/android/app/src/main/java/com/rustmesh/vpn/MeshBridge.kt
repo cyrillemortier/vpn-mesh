@@ -76,3 +76,6 @@ object MeshBridge {
         JSONObject()
     }
 }
+
+/** Chaîne d'un champ JSON, vide si le champ est absent ou `null` (`optString` rendrait la chaîne littérale « null »). */
+fun JSONObject.strOrEmpty(key: String): String = if (isNull(key)) "" else optString(key, "")

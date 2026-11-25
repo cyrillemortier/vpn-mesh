@@ -141,7 +141,7 @@ class MeshVpnService : VpnService() {
      */
     private fun checkExit() {
         val st = MeshBridge.parse(MeshBridge.nativeStatus())
-        val sel = st.optString("exit_selected")
+        val sel = st.strOrEmpty("exit_selected")
         if (sel.isEmpty()) return
         val desired = st.optBoolean("exit_kill_switch") || st.optBoolean("exit_route_on")
         var dns: String? = null
