@@ -328,10 +328,16 @@ pub(crate) async fn enroll(State(st): State<Arc<PortalState>>, ConnectInfo(peer)
         warn!(%ip, "enrôlement : limite de débit (code)");
         return generic_error(StatusCode::TOO_MANY_REQUESTS);
     }
-    if !st.store.is_valid_code(&code, t) {
+    if !st.store.may_redeem(&code, t) {
         return generic_error(StatusCode::FORBIDDEN); // aucune écriture, aucun décodage
     }
-    let redeemed = match st.store.redeem(&code, t) {
+    // Demande vérifiée (signature, borne de taille déjà appliquée) AVANT de consommer le code :
+    // une demande invalide ne touche plus au code, et le `node_id` reconnaît un réessai (Contrats v18).
+    let Ok(node) = mesh_node::join_request_node_id(&req.join_request) else {
+        warn!(%ip, "enrôlement refusé : demande d'adhésion invalide");
+        return generic_error(StatusCode::FORBIDDEN);
+    };
+    let redeemed = match st.store.redeem_for(&code, Some(&node), t) {
         Ok(r) => r,
         Err(_) => {
             warn!(%ip, "enrôlement refusé : code invalide, expiré, épuisé ou révoqué");
@@ -350,14 +356,16 @@ pub(crate) async fn enroll(State(st): State<Arc<PortalState>>, ConnectInfo(peer)
             {
                 sink(crl);
             }
-            info!(owner = %redeemed.owner, node = %cert.name, ip = %cert.mesh_ip, "nœud admis par le portail");
+            info!(owner = %redeemed.owner, node = %cert.name, ip = %cert.mesh_ip, retry = redeemed.retry, "nœud admis par le portail");
             match mesh_core::encode_token(mesh_core::ADMISSION_PREFIX, &bundle) {
                 Ok(tok) => json_resp(StatusCode::OK, json!({ "bundle": tok })),
                 Err(_) => generic_error(StatusCode::INTERNAL_SERVER_ERROR),
             }
         }
         other => {
-            st.store.refund(&redeemed.id);
+            if !redeemed.retry {
+                st.store.refund_for(&redeemed.id, Some(&node));
+            }
             match other {
                 Ok(Err(e)) => warn!(%ip, error = %e, "enrôlement : admission refusée"),
                 Err(e) => warn!(error = %e, "enrôlement : tâche interrompue"),
@@ -567,8 +575,8 @@ mod tests {
         // mauvais code -> 403 générique
         let (c, body) = call(addr, "POST", "/api/enroll".into(), &[], payload("0".repeat(26).as_str(), &jr)).await;
         assert_eq!((c, body.contains("demande refusée")), (403, true));
-        // requête corrompue : 400 et l'usage n'est pas consommé
-        assert_eq!(call(addr, "POST", "/api/enroll".into(), &[], payload(&code, "rmjoin1.AAAA")).await.0, 400);
+        // requête corrompue : refusée avant de toucher au code (403 générique, usage non consommé)
+        assert_eq!(call(addr, "POST", "/api/enroll".into(), &[], payload(&code, "rmjoin1.AAAA")).await.0, 403);
         // bon code (insensible à la casse)
         let (c, body) = call(addr, "POST", "/api/enroll".into(), &[], payload(&code.to_lowercase(), &jr)).await;
         assert_eq!(c, 200, "{body}");
@@ -579,7 +587,13 @@ mod tests {
         let ak = mesh_core::authority_fingerprint(&mesh_node::load(&dir).unwrap().mesh.authority_key);
         let b: mesh_core::AdmissionBundle = mesh_core::decode_token(mesh_core::ADMISSION_PREFIX, &tok).unwrap();
         mesh_node::check_bundle_authority(&b, &ak).unwrap();
-        // rejeu : refusé
+        // réessai du MÊME appareil (réponse perdue) : admis de nouveau, même adresse, sans usage consommé
+        let (c, body) = call(addr, "POST", "/api/enroll".into(), &[], payload(&code, &jr)).await;
+        assert_eq!(c, 200, "{body}");
+        let tok2 = serde_json::from_str::<serde_json::Value>(&body).unwrap()["bundle"].as_str().unwrap().to_string();
+        let b2: mesh_core::AdmissionBundle = mesh_core::decode_token(mesh_core::ADMISSION_PREFIX, &tok2).unwrap();
+        assert_eq!(b2.cert.decode_unverified().unwrap().mesh_ip, cert.mesh_ip);
+        // rejeu par un AUTRE appareil : refusé
         let jr2 = mesh_node::create_join_request(&tmp(), "autre", 51820).unwrap();
         assert_eq!(call(addr, "POST", "/api/enroll".into(), &[], payload(&code, &jr2)).await.0, 403);
         // code révoqué : refusé

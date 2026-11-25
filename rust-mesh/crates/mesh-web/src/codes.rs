@@ -17,6 +17,8 @@ pub const MAX_NOTE: usize = 80;
 pub const ALLOWED_TTLS: [u64; 3] = [900, 86_400, 604_800];
 pub const QR_TTL: u64 = 600;
 const KEEP_AFTER_EXPIRY: u64 = 86_400;
+/// Délai après expiration pendant lequel un appareil déjà admis peut réessayer avec le même code.
+pub const RETRY_GRACE: u64 = 600;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CodeEntry {
@@ -39,11 +41,20 @@ pub struct CodeEntry {
     /// Le nœud admis avec ce code reçoit le droit d'inviter (rôle `invite`, Contrats v7).
     #[serde(default)]
     pub grant_invite: bool,
+    /// Nœuds (`node_id`) admis avec ce code : un réessai du même appareil ne consomme pas
+    /// un second usage (réponse perdue, Contrats v18).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redeemed_by: Vec<String>,
 }
 
 impl CodeEntry {
     pub fn is_active(&self, now: u64) -> bool {
         !self.revoked && self.uses_left > 0 && self.expires_at > now
+    }
+
+    /// Un appareil déjà admis avec ce code peut le réutiliser jusqu'à `expires_at + RETRY_GRACE`.
+    fn allows_retry(&self, node: &str, now: u64) -> bool {
+        !self.revoked && self.expires_at.saturating_add(RETRY_GRACE) > now && self.redeemed_by.iter().any(|n| n == node)
     }
 }
 
@@ -54,6 +65,9 @@ pub struct Redeemed {
     pub owner: String,
     pub owner_name: String,
     pub grant_invite: bool,
+    /// Réessai d'un appareil déjà admis : aucun usage consommé (ne pas rembourser en cas d'échec).
+    #[serde(default)]
+    pub retry: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -114,8 +128,18 @@ fn random_id() -> Result<String, CodeError> {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum CodeOp {
     Insert { entry: CodeEntry, now: u64 },
-    Redeem { code: String, now: u64 },
-    Refund { id: String },
+    Redeem {
+        code: String,
+        now: u64,
+        /// `node_id` de l'appareil (absent avant Contrats v18) : réessai idempotent.
+        #[serde(default)]
+        node: Option<String>,
+    },
+    Refund {
+        id: String,
+        #[serde(default)]
+        node: Option<String>,
+    },
     Revoke { id: String, owner: Option<String> },
 }
 
@@ -217,19 +241,30 @@ impl CodeStore {
                 self.persist(&v)?;
                 Ok(CodeReply::Entry(entry.clone()))
             }
-            CodeOp::Redeem { code, now } => {
+            CodeOp::Redeem { code, now, node } => {
                 let e = v.iter_mut().find(|e| e.code == *code).ok_or(CodeError::Invalid)?;
+                let r = Redeemed { id: e.id.clone(), owner: e.owner.clone(), owner_name: e.owner_name.clone(), grant_invite: e.grant_invite, retry: false };
+                if let Some(n) = node
+                    && e.allows_retry(n, *now)
+                {
+                    return Ok(CodeReply::Redeemed(Redeemed { retry: true, ..r }));
+                }
                 if !e.is_active(*now) {
                     return Err(CodeError::Invalid);
                 }
                 e.uses_left -= 1;
-                let r = Redeemed { id: e.id.clone(), owner: e.owner.clone(), owner_name: e.owner_name.clone(), grant_invite: e.grant_invite };
+                if let Some(n) = node {
+                    e.redeemed_by.push(n.clone());
+                }
                 self.persist(&v)?;
                 Ok(CodeReply::Redeemed(r))
             }
-            CodeOp::Refund { id } => {
+            CodeOp::Refund { id, node } => {
                 if let Some(e) = v.iter_mut().find(|e| e.id == *id) {
                     e.uses_left = (e.uses_left + 1).min(e.max_uses);
+                    if let Some(n) = node {
+                        e.redeemed_by.retain(|x| x != n);
+                    }
                     let _ = self.persist(&v);
                 }
                 Ok(CodeReply::Done(true))
@@ -319,6 +354,7 @@ impl CodeStore {
             uses_left: uses,
             revoked: false,
             grant_invite,
+            redeemed_by: Vec::new(),
         };
         match self.dispatch(CodeOp::Insert { entry, now })? {
             CodeReply::Entry(e) => Ok(e),
@@ -343,10 +379,24 @@ impl CodeStore {
         self.lock().iter().any(|e| e.code == code && e.is_active(now))
     }
 
+    /// Lecture seule : le code peut-il encore servir, soit actif, soit réessai possible d'un
+    /// appareil déjà admis (le `node_id` n'est connu qu'après vérification de la demande).
+    pub fn may_redeem(&self, code: &str, now: u64) -> bool {
+        let Some(code) = normalize_code(code) else { return false };
+        self.lock().iter().any(|e| {
+            e.code == code && (e.is_active(now) || (!e.redeemed_by.is_empty() && !e.revoked && e.expires_at.saturating_add(RETRY_GRACE) > now))
+        })
+    }
+
     /// Consomme un usage (atomique). Toute raison de refus -> `Invalid`.
     pub fn redeem(&self, code: &str, now: u64) -> Result<Redeemed, CodeError> {
+        self.redeem_for(code, None, now)
+    }
+
+    /// Comme `redeem`, en notant l'appareil : son réessai ne consomme pas un second usage.
+    pub fn redeem_for(&self, code: &str, node: Option<&str>, now: u64) -> Result<Redeemed, CodeError> {
         let code = normalize_code(code).ok_or(CodeError::Invalid)?;
-        match self.dispatch(CodeOp::Redeem { code, now })? {
+        match self.dispatch(CodeOp::Redeem { code, now, node: node.map(String::from) })? {
             CodeReply::Redeemed(r) => Ok(r),
             _ => Err(CodeError::Io("réponse inattendue".into())),
         }
@@ -354,7 +404,12 @@ impl CodeStore {
 
     /// Rend un usage (admission échouée après décrément).
     pub fn refund(&self, id: &str) {
-        let _ = self.dispatch(CodeOp::Refund { id: id.to_string() });
+        self.refund_for(id, None);
+    }
+
+    /// Rend un usage et oublie l'appareil noté par `redeem_for`.
+    pub fn refund_for(&self, id: &str, node: Option<&str>) {
+        let _ = self.dispatch(CodeOp::Refund { id: id.to_string(), node: node.map(String::from) });
     }
 
     /// Codes actifs de type `link` (tous si `owner` est `None`).
@@ -430,6 +485,33 @@ mod tests {
         s.refund(&r.id);
         assert!(s.redeem(&d.code, T).is_ok());
         assert!(s.revoke(&d.id, None), "admin");
+    }
+
+    #[test]
+    fn reessai_du_meme_appareil() {
+        let s = CodeStore::in_memory();
+        let c = mk(&s, 1, 900);
+        let r = s.redeem_for(&c.code, Some("n1"), T).unwrap();
+        assert!(!r.retry);
+        assert!(!s.is_valid_code(&c.code, T + 1), "épuisé");
+        assert!(s.may_redeem(&c.code, T + 1), "réessai encore possible");
+        assert!(s.redeem_for(&c.code, Some("n1"), T + 1).unwrap().retry, "même appareil : sans usage");
+        assert_eq!(s.redeem_for(&c.code, Some("n2"), T + 1), Err(CodeError::Invalid), "autre appareil");
+        assert_eq!(s.redeem(&c.code, T + 1), Err(CodeError::Invalid), "sans appareil");
+        assert!(s.redeem_for(&c.code, Some("n1"), T + 900 + RETRY_GRACE - 1).unwrap().retry);
+        assert_eq!(s.redeem_for(&c.code, Some("n1"), T + 900 + RETRY_GRACE), Err(CodeError::Invalid), "délai dépassé");
+        // remboursement : l'appareil est oublié
+        let d = mk(&s, 1, 900);
+        let r = s.redeem_for(&d.code, Some("n1"), T).unwrap();
+        s.refund_for(&r.id, Some("n1"));
+        assert!(s.redeem_for(&d.code, Some("n2"), T).is_ok());
+        assert_eq!(s.redeem_for(&d.code, Some("n1"), T), Err(CodeError::Invalid));
+        // code révoqué : plus de réessai
+        let e = mk(&s, 1, 900);
+        s.redeem_for(&e.code, Some("n1"), T).unwrap();
+        s.revoke(&e.id, None);
+        assert!(!s.may_redeem(&e.code, T));
+        assert_eq!(s.redeem_for(&e.code, Some("n1"), T), Err(CodeError::Invalid));
     }
 
     #[test]

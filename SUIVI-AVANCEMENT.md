@@ -6,7 +6,7 @@
 | --- | --- |
 | Ce qui a changé, version par version | [CHANGELOG.md](CHANGELOG.md) |
 | Les décisions d'architecture | ADR [infra-0037](https://archi.priv.mortier.live/) (rust-mesh), infra-0038 (portail et relais par le tunnel), infra-0039 (réplicas, FROST, nom public par mesh) |
-| Les protocoles et formats (v1 à v17) | [rust-mesh/docs/CONTRACTS.md](rust-mesh/docs/CONTRACTS.md) |
+| Les protocoles et formats (v1 à v18) | [rust-mesh/docs/CONTRACTS.md](rust-mesh/docs/CONTRACTS.md) |
 | Le journal technique (choix, tests, mesures) | [rust-mesh/PROGRESS.md](rust-mesh/PROGRESS.md) |
 | Toute la documentation | [rust-mesh/docs/README.md](rust-mesh/docs/README.md) |
 
@@ -81,7 +81,7 @@ xychart-beta
 | N5 | Nom public `<uuid>.mortier.live` pour le mesh `homelab` (`MESH_PUBLIC_URL`, `MESH_PRIVATE_URL`) ; `mesh.mortier.live` et `mesh.priv.mortier.live` gardés en alias tant que des liens anciens circulent | ✅ 25/11 (homelab-k8s `portail.yaml`, sondes Gatus) | — |
 | N9 | **Console d'administration réservée au réseau local** (0.6.0, contrats v17) : `MESH_CONSOLE_ADDR` sur l'IP du pod (jamais l'IP mesh, jamais `0.0.0.0`), refus de toute requête venue du tunnel (`Cf-Connecting-Ip`) ou d'une adresse mesh, en-tête anti-CSRF sur les écritures, route Traefik sur les seuls noms `*.priv.mortier.live`, NetworkPolicy qui n'ouvre le port 8084 qu'à Traefik. Invitations (QR), carte, nœuds en ligne, rôles `invite` / `exit`, révocation | ✅ déployée et testée le 25/11 (200 en interne, 404 sur les noms publics et avec un en-tête Cloudflare forgé, 403 sans en-tête anti-CSRF) | — |
 | N10 | Rôles par défaut propres au réseau (`MESH_DEFAULT_ROLES`, 0.5.6) ; plus tard : étiquettes (tags) par appareil dans les réglages | ✅ `member, invite` ; ⬜ étiquettes | — |
-| N6 | Durcissement : un code d'enrôlement n'est consommé qu'une fois par appareil (réessai idempotent), remplacement automatique si la clé d'identité est déjà connue | ⬜ | — |
+| N6 | Durcissement : un code d'enrôlement n'est consommé qu'une fois par appareil (réessai idempotent, même adresse), demande vérifiée avant consommation du code (contrats v18) | 🟢 code et tests (0.6.3, non publiée) | — |
 | N7 | Android : latence en veille (Doze, Wi-Fi en économie) : 1,2 à 2,7 s mesurés écran éteint | ⬜ | — |
 
 ### 3.3 Ensuite

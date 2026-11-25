@@ -23,6 +23,7 @@
 | [v15](#contrats-v15-ancre-publique-du-mesh-quorum-perdu-disponibilité-et-mise-à-jour-progressive-053) | ancre publique du mesh (ConfigMap), quorum perdu sans nouveau mesh, `mesh ready`, mise à jour progressive | 0.5.3 |
 | [v16](#contrats-v16-rôles-par-défaut-du-réseau-et-renouvellement-android-055056) | rôles par défaut du réseau (`MESH_DEFAULT_ROLES`), renouvellement du certificat Android à chaque démarrage | 0.5.5, 0.5.6 |
 | [v17](#contrats-v17-console-dadministration-réservée-au-réseau-local-060) | console d'administration réservée au réseau local (`MESH_CONSOLE_ADDR`) | 0.6.0 |
+| [v18](#contrats-v18-réessai-denrôlement-idempotent-063) | réessai d'enrôlement idempotent (réponse perdue) | 0.6.3 |
 
 
 Ce document fige les API publiques entre crates pour permettre un développement
@@ -1137,3 +1138,11 @@ Dès qu'un mesh existe, le **leader Raft** écrit (création seule, jamais d'éc
   - `POST /api/console/nodes/{nœud}/role` `{role: "invite"|"exit", grant}` (répliqué par Raft, pris en compte au renouvellement du certificat du nœud). `authority` reste en ligne de commande.
   - `POST /api/console/nodes/{nœud}/revoke` `{reason}` : révocation répliquée puis diffusée au moteur (liste poussée aux pairs). Une réplique d'autorité ne se révoque pas depuis la console.
 
+# Contrats v18 : réessai d'enrôlement idempotent (0.6.3)
+
+- **Problème** : la réponse de `POST /api/enroll` perdue (coupure 4G, délai dépassé, entrée suivante du lien essayée) laissait le code consommé ; l'appareil, pourtant admis, ne pouvait plus réessayer avec le même code.
+- **Ordre du fail fast** (complète v8) : débit IP, taille, forme, débit par code, code utilisable (lecture seule : actif, **ou** réessai encore possible), **puis vérification de la demande signée** (`mesh_node::join_request_node_id`), puis consommation. Une demande invalide est refusée (403 générique) sans toucher au code (avant : 400 après consommation puis remboursement).
+- **Codes** : `CodeEntry.redeemed_by: Vec<String>` (`node_id` admis, `serde(default)`, omis si vide). `CodeOp::Redeem { code, now, node: Option<String> }` et `CodeOp::Refund { id, node }` (champs `serde(default)` : une réplique ancienne les ignore). Si `node` figure déjà dans `redeemed_by`, que le code n'est pas révoqué et que `now < expires_at + RETRY_GRACE` (600 s) : `Redeemed { retry: true, … }` sans décrément. Sinon décrément et ajout de `node`. Le remboursement retire `node`.
+- **Admission** : un réessai repasse par l'admission normale (`admit_portal`) ; l'IPAM rend la même adresse au même `node_id`, un nouveau certificat (numéro de série suivant) est émis. Un échec d'admission sur un réessai ne rembourse rien.
+- **API Rust** (mesh-web) : `CodeStore::may_redeem`, `redeem_for(code, node, now)`, `refund_for(id, node)` ; `redeem` / `refund` gardés (sans appareil). mesh-node : `join_request_node_id(token) -> Result<String>`.
+- **Mise à jour progressive** : pendant qu'une réplique ancienne applique encore le journal Raft, un réessai y décrémente le code ; sans effet sur l'admission (décidée par le meneur), seul le compteur d'usages de cette réplique diffère jusqu'à sa mise à jour.

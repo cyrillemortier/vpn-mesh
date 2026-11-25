@@ -10,6 +10,7 @@ Versions [semver](https://semver.org/lang/fr/) : un tag `vX.Y.Z` publie la relea
 
 ## Non publié
 
+- **Enrôlement : réessai idempotent** (N6, contrats v18) : si la réponse du portail se perd (4G, délai dépassé, entrée suivante du lien), le même appareil peut réessayer avec le même code : il est réadmis à la même adresse sans consommer un second usage. Un autre appareil reste refusé. Une demande d'adhésion invalide est maintenant refusée avant de toucher au code. Tests : magasin de codes (réessai, autre appareil, délai de grâce, remboursement, révocation) et portail.
 - Console : page élargie (1280 px) et boutons du tableau des nœuds plus compacts, le tableau ne déborde plus.
 
 ## 0.6.2 — 2026-11-25

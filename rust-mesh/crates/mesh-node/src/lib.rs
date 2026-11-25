@@ -918,6 +918,15 @@ pub fn admit_portal(
     Ok((cert, bundle, crl))
 }
 
+/// Identifiant du nœud d'une demande d'adhésion signée (`rmjoin1.`), après vérification de la
+/// preuve de possession : sert au portail pour reconnaître le réessai d'un appareil (Contrats v18).
+pub fn join_request_node_id(request_token: &str) -> Result<String> {
+    let req: JoinRequest = mesh_core::decode_token(JOIN_REQUEST_PREFIX, request_token)
+        .map_err(|e| anyhow!("demande invalide : {e}"))?;
+    let body = mesh_crypto::verify_join_request(&req).map_err(|e| anyhow!("demande invalide : {e}"))?;
+    Ok(body.node_id.to_string())
+}
+
 /// Variable d'environnement des répliques d'autorité : rôles donnés par défaut à un appareil
 /// enrôlé par code (politique propre au réseau, tenue dans le manifeste GitOps ; Contrats v16).
 pub const DEFAULT_ROLES_ENV: &str = "MESH_DEFAULT_ROLES";
