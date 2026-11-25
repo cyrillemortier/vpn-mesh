@@ -16,14 +16,14 @@ Légende : ✅ fait et testé en vrai · 🟢 fait, testé seulement en automati
 
 ## 1. Où on en est
 
-**Dernière version publiée : 0.4.1** (25/11/2026 ; 0.5.0 est étiquetée ; 0.5.1, admission des pods par jeton Kubernetes, est prête dans le code) : autorité répliquée par Raft, nœud de sortie, APK signé avec une clé fixe. La release 0.4.0 a échoué sur macOS (Raft lié à `CoreFoundation`) ; 0.4.1 exclut Raft de macOS.
+**Dernière version publiée : 0.5.3** (25/11/2026) : quorum Raft de 3 votants en mémoire dans k3s, admission des pods par jeton Kubernetes, ancre publique du mesh, mise à jour un pod à la fois. Mesh `homelab` courant : UUID `87a940a0…`.
 
 | Où | Version | État |
 | --- | --- | --- |
-| k3s : autorité `homelab-k3s` + membres `rust-mesh-membre-0/1` | **0.4.1** (Raft à un seul votant, état importé OK le 25/11/2026) | ✅ en service, VIP `192.168.60.207–209` |
-| PC `latitude7330` (Linux, systemd) | 0.4.1 | ✅ |
-| Tablette Core-T4 (Android) | 0.3.2 | ✅ réenrôlée (`10.73.0.10`) |
-| OnePlus LE2113 (Android) | 0.3.2 | ⬜ à réenrôler (application désinstallée le 24/11 à 21:32, identité perdue) |
+| k3s : StatefulSet `rust-mesh-0/1/2` (3 votants Raft en mémoire, `rust-mesh-0` nœud de sortie) | **0.5.3** | ✅ en service, VIP `192.168.60.207–209` ; anciens volumes `state-rust-mesh-membre-0/1` supprimés le 25/11 |
+| PC `latitude7330` (Linux, systemd) | 0.5.x | ✅ `10.73.0.4` |
+| Tablette Core-T4 (Android) | **0.5.3** (installée le 25/11, reconnectée sans réenrôlement) | ✅ `10.73.0.5` |
+| OnePlus LE2113 (Android) | 0.3.2 | ⬜ à réenrôler dans le mesh courant (U3, plus tard) |
 | Windows, macOS | 0.4.1 (release) | 🟢 Windows testé en VM ; macOS jamais testé |
 
 **Validé en conditions réelles le 24/11 :** tablette et téléphone **en 4G seule** enrôlés par `https://mesh.mortier.live`, joignables depuis le PC par le relais WSS (≈ 80 et 190 ms). Aucun port ouvert.
@@ -103,12 +103,11 @@ xychart-beta
 
 | Problème | Effet | Suite |
 | --- | --- | --- |
-| Identités mortes non révoquées | appareils en trop sur les cartes (grisés après 10 min, oubliés après 1 h) | U1 |
 | OnePlus sans identité | hors du mesh | U3 |
 | App Links sur `*.mortier.live` | le lien peut ouvrir un sélecteur au lieu de l'app | vérifier `assetlinks.json` sur chaque nom |
-| Raft à 3 votants et admission par jeton jamais exécutés dans k3s | seul le votant unique tourne (0.4.1) ; risque au passage à 3 pods en mémoire (RBAC `tokenreviews`, DNS headless, NetworkPolicy à valider) | N3, N8 |
 | **Incident k3s du 2026-11-25 02:25** (mise à jour 0.5.1 → 0.5.2) : `Parallel` a relancé 2 pods sur 3 à 3 s d'intervalle, quorum et état en mémoire perdus ; panique `btree/search.rs:121` sur le pod 0 ; le pod 0 relancé a fondé un NOUVEAU mesh, PC et tablette restés sur le mesh mort | **corrigé en 0.5.3** : panique du journal, ancre publique (ConfigMap `rust-mesh-ancre`, plus de fondation silencieuse), `OrderedReady` + `mesh ready` + PDB. Les appareils enrôlés dans le mesh mort doivent se réenrôler dans le mesh courant (une seule fois) | N3 |
 | **0.5.3 déployée le 2026-11-25** : mise à jour progressive validée en vrai (StatefulSet recréé en `OrderedReady` sans supprimer les pods, puis un pod à la fois avec `mesh ready` et `minReadySeconds`) : même mesh (UUID `87a940a0…`), ancre `rust-mesh-ancre` écrite, PC et tablette reconnectés sans réenrôlement | ✅ | — |
+| **Sauvegardes Longhorn supervisées depuis le 25/11** (homelab-k8s `k8s/longhorn-backup/supervision.yaml`) : Prometheus lit les 4 `longhorn-manager` (NetworkPolicy ouverte au port 9500), alertes ntfy `LonghornSauvegardeEnRetard` (> 36 h sur un volume attaché), `LonghornSauvegardeEnErreur`, `LonghornMetriquesAbsentes` | ✅ 25 volumes attachés, plus ancienne sauvegarde 7 h | — |
 | ~~Android : « Sortie choisie (null…) » sans sortie~~ | corrigé en 0.5.0 : le champ JSON `null` était lu comme la chaîne « null » | — |
 | Retour en direct en 4G | les liens restent sur le relais (CGNAT) | observer, diagnostics NAT |
 
