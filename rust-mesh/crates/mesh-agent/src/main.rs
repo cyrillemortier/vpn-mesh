@@ -667,6 +667,7 @@ fn status(endpoint: &str, json: bool) -> Result<()> {
         "starting" => "démarrage",
         "running" => "actif",
         "revoked" => "RÉVOQUÉ par l'autorité",
+        "recovery" => "QUORUM PERDU : récupération nécessaire (aucun nouveau mesh fondé)",
         _ => "erreur",
     };
     println!("Démon : {label}{}", if ds.is_authority { " [autorité]" } else { "" });

@@ -249,6 +249,45 @@ impl Kube for KubeClient {
     }
 }
 
+/// Ancre publique du mesh : ConfigMap `rust-mesh-ancre` (Contrats v15). RBAC requis : `configmaps` get/create/update.
+impl crate::k8s_anchor::AnchorStore for KubeClient {
+    fn get(&self) -> Result<Option<crate::k8s_anchor::Anchor>> {
+        let url = format!("{}/api/v1/namespaces/{}/configmaps/{}", self.base, self.ns, crate::k8s_anchor::ANCHOR_NAME);
+        let mut r = self.agent.get(&url).header("Authorization", &format!("Bearer {}", self.bearer())).call().map_err(|e| anyhow!("{e}"))?;
+        match r.status().as_u16() {
+            404 => Ok(None),
+            200 => {
+                let v = body_json(&mut r)?;
+                let data: std::collections::BTreeMap<String, String> =
+                    v["data"].as_object().map(|o| o.iter().filter_map(|(k, x)| x.as_str().map(|x| (k.clone(), x.to_string()))).collect()).unwrap_or_default();
+                crate::k8s_anchor::Anchor::from_data(&data).map(Some)
+            }
+            s => bail!("lecture de l'ancre : HTTP {s}"),
+        }
+    }
+
+    fn create(&self, a: &crate::k8s_anchor::Anchor) -> Result<bool> {
+        let url = format!("{}/api/v1/namespaces/{}/configmaps", self.base, self.ns);
+        let body = json!({"apiVersion": "v1", "kind": "ConfigMap",
+            "metadata": {"name": crate::k8s_anchor::ANCHOR_NAME, "namespace": self.ns, "labels": {"app": "rust-mesh"}}, "data": a.to_data()});
+        let mut r = self
+            .agent
+            .post(&url)
+            .header("Authorization", &format!("Bearer {}", self.bearer()))
+            .header("Content-Type", "application/json")
+            .send(body.to_string().as_bytes())
+            .map_err(|e| anyhow!("{e}"))?;
+        match r.status().as_u16() {
+            200 | 201 => Ok(true),
+            409 => Ok(false),
+            s => {
+                let _ = body_json(&mut r);
+                bail!("écriture de l'ancre : HTTP {s}")
+            }
+        }
+    }
+}
+
 /// Boucle d'élection (bloquante : à lancer dans `spawn_blocking`). S'arrête quand `stop` passe à vrai ; retire alors le label.
 pub fn run_blocking(kube: &dyn Kube, me: &str, stop: &watch::Receiver<bool>) {
     let mut was = None;

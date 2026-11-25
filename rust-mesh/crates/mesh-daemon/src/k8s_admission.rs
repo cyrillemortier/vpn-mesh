@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use mesh_core::MemberCert;
+
+use crate::k8s_anchor::{ANCHOR_NAME, AnchorFn, AnchorLookup, RECOVERY_MESSAGE};
 use serde_json::{Value, json};
 use tracing::{info, warn};
 
@@ -148,32 +150,52 @@ pub fn join_any(urls: &[String], token: &str, join_request: &str) -> Attempt {
     Attempt::Unavailable(last)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Boot {
-    /// Aucun mesh joignable : le fondateur peut fonder.
+    /// Aucun mesh joignable ET aucune ancre : le fondateur peut fonder (première installation).
     Found,
     /// Un quorum existe : rejoindre, ne jamais fonder.
     Join,
+    /// L'ancre du mesh existe (ou est illisible) mais aucune réplique ne le porte : le quorum est perdu. Ne PAS fonder ; attendre
+    /// qu'une réplique réapparaisse ou qu'un humain supprime l'ancre (récupération volontaire, Contrats v15).
+    Recover(String),
 }
 
-/// Décision du fondateur. Rejoint dès qu'une réplique porte un mesh ; fonde si toutes les autres répondent « sans mesh », ou si
-/// aucune ne porte de mesh à l'issue de `wait` (pods absents : première installation).
-pub fn founder_decision(urls: &[String], wait: Duration, poll: Duration, probe: &dyn Fn(&str) -> PeerState) -> Boot {
+/// Décision du fondateur. Rejoint dès qu'une réplique porte un mesh. Sans ancre : fonde si toutes les autres répondent « sans mesh »,
+/// ou si aucune ne porte de mesh à l'issue de `wait` (pods absents : première installation). Avec une ancre (ou si elle est
+/// illisible, API injoignable) : ne fonde JAMAIS, rend `Recover` à l'issue de `wait` si aucune réplique ne porte de mesh.
+pub fn founder_decision(urls: &[String], wait: Duration, poll: Duration, probe: &dyn Fn(&str) -> PeerState, anchor: &dyn Fn() -> AnchorLookup) -> Boot {
     let deadline = Instant::now() + wait;
     loop {
         let states: Vec<PeerState> = urls.iter().map(|u| probe(u)).collect();
         if states.contains(&PeerState::Mesh) {
             return Boot::Join;
         }
-        if states.iter().all(|s| *s == PeerState::Empty) || Instant::now() >= deadline {
-            return Boot::Found;
+        let expired = Instant::now() >= deadline;
+        match anchor() {
+            AnchorLookup::Absent => {
+                if states.iter().all(|s| *s == PeerState::Empty) || expired {
+                    return Boot::Found;
+                }
+            }
+            AnchorLookup::Present(a) => {
+                if expired {
+                    return Boot::Recover(format!("{RECOVERY_MESSAGE} (ancre {ANCHOR_NAME} : mesh {}, fondé à {})", a.uuid, a.founded_at));
+                }
+            }
+            AnchorLookup::Unknown(e) => {
+                if expired {
+                    return Boot::Recover(format!("{RECOVERY_MESSAGE} (ancre {ANCHOR_NAME} illisible, fondation refusée par prudence : {e})"));
+                }
+            }
         }
         std::thread::sleep(poll);
     }
 }
 
 /// Adhésion par jeton jusqu'au succès ou au premier refus. Les clés du pod sont créées une fois (réutilisées d'une tentative à l'autre).
-pub async fn join_loop(dir: &Path, k: &K8sEnv, urls: Vec<String>, name: &str, port: u16, cancel: &AtomicBool, retry: Duration) -> Result<MemberCert> {
+#[allow(clippy::too_many_arguments)]
+pub async fn join_loop(dir: &Path, k: &K8sEnv, urls: Vec<String>, name: &str, port: u16, cancel: &AtomicBool, retry: Duration, anchor: AnchorFn) -> Result<MemberCert> {
     let mut tries = 0u32;
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -191,6 +213,17 @@ pub async fn join_loop(dir: &Path, k: &K8sEnv, urls: Vec<String>, name: &str, po
                 let bundle: mesh_core::AdmissionBundle = mesh_core::decode_token(mesh_core::ADMISSION_PREFIX, &b).map_err(|e| anyhow::anyhow!("bundle illisible : {e}"))?;
                 if let Some(pin) = &k.authority_pin {
                     mesh_node::check_bundle_authority(&bundle, pin)?;
+                }
+                // Ancre publique (Contrats v15) : jamais adopter un mesh qui n'est pas celui de l'ancre. Ancre illisible : on réessaie.
+                let a2 = anchor.clone();
+                match tokio::task::spawn_blocking(move || a2()).await? {
+                    AnchorLookup::Present(a) => a.check(&bundle.mesh)?,
+                    AnchorLookup::Absent => {}
+                    AnchorLookup::Unknown(m) => {
+                        warn!(motif = %m, "ancre du mesh illisible : adhésion différée");
+                        tokio::time::sleep(retry).await;
+                        continue;
+                    }
                 }
                 let cert = mesh_node::join(dir, &b)?;
                 info!(ip = %cert.mesh_ip, "pod admis par jeton Kubernetes");
@@ -211,6 +244,8 @@ pub async fn join_loop(dir: &Path, k: &K8sEnv, urls: Vec<String>, name: &str, po
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::k8s_anchor::tests::{MemStore, params};
+    use crate::k8s_anchor::{Anchor, AnchorStore};
     use mesh_node::k8s::{K8sPolicy, TokenReview, TokenReviewer};
     use std::sync::Arc;
     use tokio::sync::watch;
@@ -229,6 +264,15 @@ mod tests {
                 None => TokenReview::default(),
             })
         }
+    }
+
+    fn no_anchor() -> AnchorFn {
+        Arc::new(|| AnchorLookup::Absent)
+    }
+
+    fn anchor_of(p: &mesh_core::MeshParams) -> AnchorFn {
+        let a = Anchor::from_params(p, 1);
+        Arc::new(move || AnchorLookup::Present(a.clone()))
     }
 
     fn tmp() -> PathBuf {
@@ -285,23 +329,66 @@ mod tests {
     fn le_fondateur_rejoint_s_il_existe_un_quorum_et_fonde_sinon() {
         let urls = vec!["a".to_string(), "b".to_string()];
         let (w, p) = (Duration::from_millis(50), Duration::from_millis(5));
+        let absent = || AnchorLookup::Absent;
         // Un quorum existe (une réplique porte le mesh) : jamais de nouveau mesh.
-        assert_eq!(founder_decision(&urls, w, p, &|u| if u == "a" { PeerState::Mesh } else { PeerState::Unreachable }), Boot::Join);
-        // Toutes sans mesh : première installation, on fonde tout de suite.
+        assert_eq!(founder_decision(&urls, w, p, &|u| if u == "a" { PeerState::Mesh } else { PeerState::Unreachable }, &absent), Boot::Join);
+        // Toutes sans mesh, pas d'ancre : première installation, on fonde tout de suite.
         let t = Instant::now();
-        assert_eq!(founder_decision(&urls, Duration::from_secs(30), p, &|_| PeerState::Empty), Boot::Found);
+        assert_eq!(founder_decision(&urls, Duration::from_secs(30), p, &|_| PeerState::Empty, &absent), Boot::Found);
         assert!(t.elapsed() < Duration::from_secs(5));
-        // Aucune ne répond : on attend le délai, puis on fonde.
-        assert_eq!(founder_decision(&urls, w, p, &|_| PeerState::Unreachable), Boot::Found);
+        // Aucune ne répond, pas d'ancre : on attend le délai, puis on fonde.
+        assert_eq!(founder_decision(&urls, w, p, &|_| PeerState::Unreachable, &absent), Boot::Found);
         // Une réplique apparaît avec un mesh pendant l'attente.
         let n = std::cell::Cell::new(0);
         assert_eq!(
-            founder_decision(&urls, Duration::from_secs(5), p, &|_| {
-                n.set(n.get() + 1);
-                if n.get() > 6 { PeerState::Mesh } else { PeerState::Unreachable }
-            }),
+            founder_decision(
+                &urls,
+                Duration::from_secs(5),
+                p,
+                &|_| {
+                    n.set(n.get() + 1);
+                    if n.get() > 6 { PeerState::Mesh } else { PeerState::Unreachable }
+                },
+                &absent
+            ),
             Boot::Join
         );
+    }
+
+    #[test]
+    fn le_fondateur_ne_fonde_jamais_quand_l_ancre_existe_sans_replique() {
+        let urls = vec!["a".to_string(), "b".to_string()];
+        let (w, p) = (Duration::from_millis(50), Duration::from_millis(5));
+        let anchor = Anchor::from_params(&params("homelab"), 1_000);
+        let present = || AnchorLookup::Present(anchor.clone());
+        // Incident du 2026-11-25 : deux pods sur trois perdus, aucune réplique ne porte le mesh, l'ancre existe : récupération.
+        for s in [PeerState::Unreachable, PeerState::Empty] {
+            match founder_decision(&urls, w, p, &|_| s, &present) {
+                Boot::Recover(m) => assert!(m.contains("quorum perdu : récupération nécessaire") && m.contains(&anchor.uuid), "{m}"),
+                autre => panic!("fondation ou adhésion avec une ancre et sans réplique : {autre:?}"),
+            }
+        }
+        // Ancre illisible (API Kubernetes en panne) : dans le doute, ne pas fonder.
+        let unknown = || AnchorLookup::Unknown("API hors service".into());
+        assert!(matches!(founder_decision(&urls, w, p, &|_| PeerState::Unreachable, &unknown), Boot::Recover(m) if m.contains("API hors service")));
+        // Une réplique du mesh réapparaît : on la rejoint (la conformité à l'ancre est vérifiée à l'admission).
+        assert_eq!(founder_decision(&urls, w, p, &|u| if u == "b" { PeerState::Mesh } else { PeerState::Unreachable }, &present), Boot::Join);
+        // Ancre supprimée volontairement : récupération par fondation d'un nouveau mesh.
+        assert_eq!(founder_decision(&urls, w, p, &|_| PeerState::Unreachable, &|| AnchorLookup::Absent), Boot::Found);
+    }
+
+    #[test]
+    fn sans_ancre_le_fondateur_fonde_puis_le_leader_ecrit_l_ancre() {
+        let store = MemStore::default();
+        let urls = vec!["a".to_string()];
+        let lookup = || crate::k8s_anchor::lookup(&store);
+        assert_eq!(founder_decision(&urls, Duration::from_millis(20), Duration::from_millis(5), &|_| PeerState::Empty, &lookup), Boot::Found);
+        let mesh = params("homelab");
+        assert!(store.get().unwrap().is_none());
+        crate::k8s_anchor::ensure(&store, &mesh, 7).unwrap();
+        assert_eq!(store.get().unwrap().unwrap().mesh_id, mesh.mesh_id.to_string());
+        // Au redémarrage suivant, même sans réplique, le fondateur ne refonde plus.
+        assert!(matches!(founder_decision(&urls, Duration::from_millis(20), Duration::from_millis(5), &|_| PeerState::Unreachable, &lookup), Boot::Recover(_)));
     }
 
     #[tokio::test]
@@ -312,14 +399,14 @@ mod tests {
         assert_eq!(tokio::task::spawn_blocking(|| probe("http://127.0.0.1:1")).await.unwrap(), PeerState::Unreachable);
         // Le fondateur relancé (sans état) voit le mesh de la réplique : il rejoint au lieu de fonder.
         let urls = vec![url.clone()];
-        let boot = tokio::task::spawn_blocking(move || founder_decision(&urls, Duration::from_secs(2), Duration::from_millis(10), &probe)).await.unwrap();
+        let boot = tokio::task::spawn_blocking(move || founder_decision(&urls, Duration::from_secs(2), Duration::from_millis(10), &probe, &|| AnchorLookup::Absent)).await.unwrap();
         assert_eq!(boot, Boot::Join);
 
         let tokf = tmp().join("token");
         std::fs::write(&tokf, "pod:rust-mesh-0\n").unwrap();
         let d0 = tmp();
         let cancel = AtomicBool::new(false);
-        let cert = join_loop(&d0, &env(tokf.clone()), vec![url.clone()], "rust-mesh-0", 51820, &cancel, Duration::from_millis(50)).await.unwrap();
+        let cert = join_loop(&d0, &env(tokf.clone()), vec![url.clone()], "rust-mesh-0", 51820, &cancel, Duration::from_millis(50), no_anchor()).await.unwrap();
         assert!(cert.roles.iter().any(|r| r == "authority"));
         assert_eq!(cert.name, "rust-mesh-0");
         // Même IP que l'ancienne identité du fondateur (remplacée par le nom de pod vérifié).
@@ -329,11 +416,11 @@ mod tests {
 
         // Jeton refusé (autre pod, pas dans la liste) : refus immédiat, sans nouvelle tentative.
         std::fs::write(&tokf, "pod:intrus").unwrap();
-        let e = join_loop(&tmp(), &env(tokf.clone()), vec![url.clone()], "intrus", 51820, &cancel, Duration::from_millis(50)).await.unwrap_err();
+        let e = join_loop(&tmp(), &env(tokf.clone()), vec![url.clone()], "intrus", 51820, &cancel, Duration::from_millis(50), no_anchor()).await.unwrap_err();
         assert!(format!("{e:#}").contains("admission refusée"), "{e:#}");
         // Jeton absent : échec immédiat.
         std::fs::remove_file(&tokf).unwrap();
-        assert!(join_loop(&tmp(), &env(tokf), vec![url], "rust-mesh-1", 51820, &cancel, Duration::from_millis(50)).await.is_err());
+        assert!(join_loop(&tmp(), &env(tokf), vec![url], "rust-mesh-1", 51820, &cancel, Duration::from_millis(50), no_anchor()).await.is_err());
     }
 
     #[tokio::test]
@@ -347,8 +434,44 @@ mod tests {
             c2.store(true, Ordering::Relaxed);
         });
         let d = tmp();
-        let e = join_loop(&d, &env(tokf), vec!["http://127.0.0.1:1".into()], "rust-mesh-1", 51820, &cancel, Duration::from_millis(50)).await.unwrap_err();
+        let e = join_loop(&d, &env(tokf), vec!["http://127.0.0.1:1".into()], "rust-mesh-1", 51820, &cancel, Duration::from_millis(50), no_anchor()).await.unwrap_err();
         assert!(format!("{e:#}").contains("annulée"));
         assert!(!d.join("mesh.toml").exists(), "rien d'adopté sans admission");
+    }
+
+    #[tokio::test]
+    async fn un_pod_refuse_un_mesh_qui_ne_correspond_pas_a_l_ancre() {
+        let (url, adir, _tx) = replica().await;
+        let tokf = tmp().join("token");
+        std::fs::write(&tokf, "pod:rust-mesh-1").unwrap();
+        let cancel = AtomicBool::new(false);
+        // Ancre d'un AUTRE mesh (le quorum d'avant l'incident) : le pod refuse, n'adopte rien.
+        let d = tmp();
+        let e = join_loop(&d, &env(tokf.clone()), vec![url.clone()], "rust-mesh-1", 51820, &cancel, Duration::from_millis(50), anchor_of(&params("homelab"))).await.unwrap_err();
+        assert!(format!("{e:#}").contains("ne correspond pas à l'ancre"), "{e:#}");
+        assert!(!d.join("mesh.toml").exists(), "aucun mesh adopté malgré le refus");
+        // Ancre de CE mesh : adhésion normale.
+        let mesh = mesh_node::load(&adir).unwrap().mesh;
+        let d = tmp();
+        let cert = join_loop(&d, &env(tokf.clone()), vec![url.clone()], "rust-mesh-1", 51820, &cancel, Duration::from_millis(50), anchor_of(&mesh)).await.unwrap();
+        assert_eq!(cert.name, "rust-mesh-1");
+        // Même identifiant mais clé d'autorité différente : refusé aussi.
+        let mut forged = Anchor::from_params(&mesh, 1);
+        forged.authority_key = "00".repeat(32);
+        let forged: AnchorFn = Arc::new(move || AnchorLookup::Present(forged.clone()));
+        let e = join_loop(&tmp(), &env(tokf.clone()), vec![url.clone()], "rust-mesh-1", 51820, &cancel, Duration::from_millis(50), forged).await.unwrap_err();
+        assert!(format!("{e:#}").contains("ne correspond pas à l'ancre"), "{e:#}");
+        // Ancre illisible : l'adhésion est différée (réessai), jamais acceptée à l'aveugle.
+        let c2 = Arc::new(AtomicBool::new(false));
+        let c3 = c2.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            c3.store(true, Ordering::Relaxed);
+        });
+        let d = tmp();
+        let unknown: AnchorFn = Arc::new(|| AnchorLookup::Unknown("API hors service".into()));
+        let e = join_loop(&d, &env(tokf), vec![url], "rust-mesh-1", 51820, &c2, Duration::from_millis(50), unknown).await.unwrap_err();
+        assert!(format!("{e:#}").contains("annulée"), "{e:#}");
+        assert!(!d.join("mesh.toml").exists());
     }
 }

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub mod k8s_admission;
+pub mod k8s_anchor;
 pub mod k8s_leader;
 
 use anyhow::{Context, Result, bail};
@@ -27,6 +28,9 @@ struct RaftHandle;
 #[cfg(target_os = "macos")]
 impl RaftHandle {
     async fn shutdown(&self) {}
+    fn is_leader(&self) -> bool {
+        false
+    }
 }
 
 pub struct DaemonOptions {
@@ -170,6 +174,8 @@ struct Inner {
     joining: Option<Arc<JoinTask>>,
     /// Dernière erreur d'adhésion (affichée tant qu'aucun mesh n'est rejoint).
     join_error: Option<String>,
+    /// Quorum perdu (Contrats v15) : l'ancre du mesh existe mais aucune réplique ne le porte ; le fondateur attend au lieu de fonder.
+    recovery: Option<String>,
 }
 
 /// Adhésion en ligne exécutée en arrière-plan : le device flow OIDC peut durer plusieurs minutes.
@@ -281,6 +287,8 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
         let pending_auth = joining.as_ref().and_then(|j| j.pending.lock().unwrap_or_else(|e| e.into_inner()).clone());
         let (state, err) = if joining.is_some() {
             ("joining", None)
+        } else if !has_mesh(&self.dir) && inner.recovery.is_some() {
+            ("recovery", inner.recovery.clone())
         } else if !has_mesh(&self.dir) {
             ("needs-join", inner.join_error.clone())
         } else {
@@ -296,7 +304,7 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
             (St::Running, Some(e)) => Some(e.status.borrow().clone()),
             _ => None,
         };
-        DaemonStatus { state: state.into(), pending_auth, error: err, is_authority, mesh }
+        DaemonStatus { state: state.into(), pending_auth, error: err, is_authority, mesh, raft: None }
     }
 
     /// Prépare TUN/UDP/routes puis lance le moteur. L'appelant tient `cmd`.
@@ -581,10 +589,109 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
             let peers = me.env.raft.as_ref().map(|r| r.peers.clone()).unwrap_or_default();
             let urls = k.entry_urls(&name, &peers);
             let port = me.env.listen_port.unwrap_or(DEFAULT_PORT);
-            let res = k8s_admission::join_loop(&me.dir, &k, urls, &name, port, &t.cancel, std::time::Duration::from_secs(3)).await;
+            let res = k8s_admission::join_loop(&me.dir, &k, urls, &name, port, &t.cancel, std::time::Duration::from_secs(3), kube_anchor_fn()).await;
             me.finish_join(t, res).await;
         });
         Ok(task)
+    }
+
+    /// Fonde un nouveau mesh d'après `MESH_INIT_*` (jamais appelée quand une ancre existe sans réplique : voir `founder_decision`).
+    fn found_mesh(&self, name: &str, port: u16) -> Result<()> {
+        let mesh_name = self.env.init_mesh_name.clone().context("MESH_INIT_MESH_NAME absent")?;
+        let cidr = self.env.init_cidr.unwrap_or_else(|| "10.73.0.0/16".parse().expect("cidr"));
+        let c = mesh_node::init_mesh(
+            &self.dir,
+            &mesh_node::InitOptions { mesh_name: mesh_name.clone(), cidr, node_name: name.to_string(), listen_port: port, routes: self.env.init_routes.clone() },
+        )?;
+        info!("mesh « {mesh_name} » créé, IP {}", c.mesh_ip);
+        Ok(())
+    }
+
+    /// Quorum perdu (Contrats v15) : tant que l'ancre existe sans réplique portant le mesh, ne rien fonder. Réessaie : une réplique
+    /// qui réapparaît avec le mesh est REJOINTE ; si l'ancre est supprimée volontairement, le fondateur fonde un nouveau mesh.
+    async fn recovery_loop(self: Arc<Self>, k: k8s_admission::K8sEnv, name: String, port: u16) {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            if has_mesh(&self.dir) {
+                self.inner.lock().await.recovery = None;
+                return;
+            }
+            let peers = self.env.raft.as_ref().map(|r| r.peers.clone()).unwrap_or_default();
+            let urls = k.entry_urls(&name, &peers);
+            let boot = tokio::task::spawn_blocking(move || {
+                let anchor = kube_anchor_fn();
+                k8s_admission::founder_decision(&urls, std::time::Duration::ZERO, std::time::Duration::from_secs(1), &k8s_admission::probe, &*anchor)
+            })
+            .await;
+            match boot {
+                Ok(k8s_admission::Boot::Join) => {
+                    info!("une réplique du mesh est de retour : adhésion par jeton");
+                    self.inner.lock().await.recovery = None;
+                    if let Err(e) = self.begin_k8s_join(k.clone(), name.clone()).await {
+                        error!(error = %e, "admission Kubernetes");
+                        self.inner.lock().await.st = St::Error(format!("join : {e:#}"));
+                    }
+                    return;
+                }
+                Ok(k8s_admission::Boot::Found) => {
+                    warn!("ancre du mesh supprimée : récupération volontaire, fondation d'un NOUVEAU mesh (tous les appareils devront se réenrôler)");
+                    self.inner.lock().await.recovery = None;
+                    let _g = self.cmd.lock().await;
+                    match self.found_mesh(&name, port) {
+                        Ok(()) => {
+                            write_want_up(&self.dir, self.env.auto_up != Some(false));
+                            if self.env.auto_up != Some(false)
+                                && let Err(e) = self.start().await
+                            {
+                                error!(error = %e, "démarrage du mesh");
+                            }
+                        }
+                        Err(e) => self.inner.lock().await.st = St::Error(format!("init : {e:#}")),
+                    }
+                    return;
+                }
+                Ok(k8s_admission::Boot::Recover(m)) => {
+                    let mut inner = self.inner.lock().await;
+                    if inner.recovery.as_deref() != Some(m.as_str()) {
+                        warn!("{m}");
+                    }
+                    inner.recovery = Some(m);
+                }
+                Err(e) => warn!(error = %e, "récupération : tâche interrompue"),
+            }
+        }
+    }
+
+    /// Le leader Raft inscrit l'ancre publique du mesh (ConfigMap) ; une ancre divergente est signalée, jamais écrasée.
+    async fn anchor_loop(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
+        let mut last_err = String::new();
+        while !*stop.borrow() {
+            let leader = self.raft.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|r| r.is_leader());
+            if leader && let Ok(n) = mesh_node::load(&self.dir) {
+                let mesh = n.mesh.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    let kube = k8s_leader::KubeClient::from_env("")?;
+                    k8s_anchor::ensure(&kube, &mesh, mesh_core::now_secs())
+                })
+                .await;
+                match res {
+                    Ok(Ok(k8s_anchor::Ensure::Created)) => info!("ancre publique du mesh écrite (ConfigMap {})", k8s_anchor::ANCHOR_NAME),
+                    Ok(Ok(k8s_anchor::Ensure::Unchanged)) => last_err.clear(),
+                    Ok(Err(e)) => {
+                        let m = format!("{e:#}");
+                        if m != last_err {
+                            error!(erreur = %m, "ancre publique du mesh");
+                            last_err = m;
+                        }
+                    }
+                    Err(e) => warn!(error = %e, "ancre : tâche interrompue"),
+                }
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                _ = stop.changed() => {}
+            }
+        }
     }
 
     async fn begin_join(self: &Arc<Self>, invite: String, name: Option<String>) -> Result<Arc<JoinTask>> {
@@ -924,7 +1031,7 @@ pub async fn run(opts: DaemonOptions, mut shutdown: watch::Receiver<bool>) -> Re
     let d = Arc::new(Daemon {
         dir: dir.clone(),
         env: env.clone(),
-        inner: Mutex::new(Inner { st: St::Stopped, engine: None, generation: 0, joining: None, join_error: None }),
+        inner: Mutex::new(Inner { st: St::Stopped, engine: None, generation: 0, joining: None, join_error: None, recovery: None }),
         cmd: Mutex::new(()),
         portal: std::sync::Mutex::new(None),
         relay_hub: std::sync::Mutex::new(None),
@@ -969,24 +1076,32 @@ pub async fn run(opts: DaemonOptions, mut shutdown: watch::Receiver<bool>) -> Re
             let may_found = env.init_node.as_deref().is_none_or(|n| n == name) && (env.init_node.is_none() || env.invite.is_none());
             // Contrats v14 : admission par jeton Kubernetes. Un pod sans état rejoint ; le fondateur ne fonde que si aucune
             // réplique ne porte un mesh (jamais de second mesh quand le quorum survit à son redémarrage).
+            let mut recover: Option<(k8s_admission::K8sEnv, String)> = None;
             let k8s_join = match env.k8s.clone().filter(|_| env.invite.is_none()) {
                 None => None,
                 Some(k) => {
                     let peers = env.raft.as_ref().map(|r| r.peers.clone()).unwrap_or_default();
-                    let join = if may_found && env.init_mesh_name.is_some() {
+                    if may_found && env.init_mesh_name.is_some() {
                         let urls = k.entry_urls(&name, &peers);
                         let wait = std::time::Duration::from_secs(k.founder_wait);
-                        info!(replicas = urls.len(), "fondateur : recherche d'un quorum existant avant de fonder");
+                        info!(replicas = urls.len(), "fondateur : recherche d'un quorum existant et de l'ancre du mesh avant de fonder");
                         let boot = tokio::task::spawn_blocking(move || {
-                            k8s_admission::founder_decision(&urls, wait, std::time::Duration::from_secs(1), &k8s_admission::probe)
+                            let anchor = kube_anchor_fn();
+                            k8s_admission::founder_decision(&urls, wait, std::time::Duration::from_secs(1), &k8s_admission::probe, &*anchor)
                         })
                         .await
-                        .unwrap_or(k8s_admission::Boot::Found);
-                        boot == k8s_admission::Boot::Join
+                        .unwrap_or_else(|e| k8s_admission::Boot::Recover(format!("{}: {e}", k8s_anchor::RECOVERY_MESSAGE)));
+                        match boot {
+                            k8s_admission::Boot::Join => Some(k),
+                            k8s_admission::Boot::Found => None,
+                            k8s_admission::Boot::Recover(m) => {
+                                recover = Some((k, m));
+                                None
+                            }
+                        }
                     } else {
-                        true
-                    };
-                    join.then_some(k)
+                        Some(k)
+                    }
                 }
             };
             if let Some(k) = k8s_join {
@@ -996,16 +1111,14 @@ pub async fn run(opts: DaemonOptions, mut shutdown: watch::Receiver<bool>) -> Re
                     error!(error = %e, "admission Kubernetes");
                     d.inner.lock().await.st = St::Error(format!("join : {e:#}"));
                 }
-            } else if let Some(mesh_name) = env.init_mesh_name.as_ref().filter(|_| may_found) {
-                let cidr = env.init_cidr.unwrap_or_else(|| "10.73.0.0/16".parse().expect("cidr"));
-                match mesh_node::init_mesh(
-                    &dir,
-                    &mesh_node::InitOptions { mesh_name: mesh_name.clone(), cidr, node_name: name, listen_port: port, routes: env.init_routes.clone() },
-                ) {
-                    Ok(c) => {
-                        info!("mesh « {mesh_name} » créé, IP {}", c.mesh_ip);
-                        want_up = env.auto_up != Some(false);
-                    }
+            } else if let Some((k, msg)) = recover {
+                // Quorum perdu : on ne fonde PAS. Le démon reste en état « recovery » (visible, non prêt) et réessaie.
+                error!("{msg}");
+                d.inner.lock().await.recovery = Some(msg);
+                tokio::spawn(d.clone().recovery_loop(k, name.clone(), port));
+            } else if env.init_mesh_name.is_some() && may_found {
+                match d.found_mesh(&name, port) {
+                    Ok(()) => want_up = env.auto_up != Some(false),
                     Err(e) => d.inner.lock().await.st = St::Error(format!("init : {e:#}")),
                 }
             } else if let Some(inv) = &env.invite {
@@ -1080,6 +1193,9 @@ pub async fn run(opts: DaemonOptions, mut shutdown: watch::Receiver<bool>) -> Re
     // Admission Kubernetes (Contrats v14) : serveur réservé au cluster, actif dès le démarrage (il répond « sans mesh » tant que ce
     // pod n'en a pas, ce qui permet au fondateur de distinguer une première installation d'un quorum existant).
     let (k8s_stop_tx, k8s_stop_rx) = watch::channel(false);
+    if env.k8s.is_some() {
+        tokio::spawn(d.clone().anchor_loop(k8s_stop_rx.clone()));
+    }
     if let Some(k) = env.k8s.clone() {
         let peers = env.raft.as_ref().map(|r| r.peers.clone()).unwrap_or_default();
         match (k.namespace.clone(), peers.is_empty()) {
@@ -1128,6 +1244,14 @@ pub async fn run(opts: DaemonOptions, mut shutdown: watch::Receiver<bool>) -> Re
     d.stop().await;
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ipc).await;
     res
+}
+
+/// Lecture de l'ancre publique du mesh (ConfigMap) ; `Unknown` si l'API Kubernetes est inaccessible : dans le doute, ne rien fonder.
+fn kube_anchor_fn() -> k8s_anchor::AnchorFn {
+    Arc::new(|| match k8s_leader::KubeClient::from_env("") {
+        Ok(kube) => k8s_anchor::lookup(&kube),
+        Err(e) => k8s_anchor::AnchorLookup::Unknown(format!("{e:#}")),
+    })
 }
 
 /// Pont entre le relais WSS de ce nœud et le moteur.

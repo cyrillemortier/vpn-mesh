@@ -147,7 +147,8 @@ impl Response {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DaemonStatus {
-    /// "needs-join" | "joining" | "stopped" | "starting" | "running" | "revoked" | "error"
+    /// "needs-join" | "joining" | "recovery" | "stopped" | "starting" | "running" | "revoked" | "error"
+    /// (`recovery` : quorum perdu, une ancre publique existe mais aucune réplique ne porte le mesh : récupération nécessaire).
     /// (`joining` : adhésion en cours, éventuellement en attente d'authentification — voir `pending_auth`).
     pub state: String,
     /// Présent en état `joining` quand l'humain doit s'authentifier.
@@ -158,6 +159,63 @@ pub struct DaemonStatus {
     pub is_authority: bool,
     #[serde(default)]
     pub mesh: Option<mesh_dataplane::Status>,
+    /// Position de cette réplique dans le quorum Raft (absent hors autorité répliquée), Contrats v15.
+    #[serde(default)]
+    pub raft: Option<RaftInfo>,
+}
+
+/// Position d'une réplique d'autorité dans le quorum Raft : de quoi décider si le pod est « prêt » (`mesh ready`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RaftInfo {
+    /// Cette réplique est votante dans le membership qu'elle connaît.
+    pub voter: bool,
+    pub leader: bool,
+    /// Un leader est connu (cette réplique ou une autre).
+    pub leader_known: bool,
+    /// Dernier index appliqué à la machine à états.
+    pub last_applied: Option<u64>,
+    /// Dernier index du journal reçu du leader (ou écrit par lui).
+    pub last_log: Option<u64>,
+    pub voters: usize,
+}
+
+impl RaftInfo {
+    /// `None` si la réplique est prête : leader, ou votante ayant appliqué tout le journal reçu du leader.
+    /// Sinon la raison, affichée par `mesh ready`. Une réplique relancée (vide) n'est pas votante tant que le leader ne l'a pas
+    /// admise, puis n'est prête qu'une fois l'instantané installé et le journal rattrapé : le pod suivant d'une mise à jour
+    /// progressive n'est donc arrêté qu'après le retour du précédent dans le quorum.
+    pub fn not_ready_reason(&self) -> Option<String> {
+        if self.leader {
+            return None;
+        }
+        if !self.voter {
+            return Some("pas encore votant du quorum Raft".into());
+        }
+        if !self.leader_known {
+            return Some("aucun leader connu (élection en cours ou quorum perdu)".into());
+        }
+        match (self.last_applied, self.last_log) {
+            (None, _) => Some("état de l'autorité pas encore reçu du leader".into()),
+            (Some(a), Some(l)) if a < l => Some(format!("rattrapage du leader en cours (appliqué {a} sur {l})")),
+            _ => None,
+        }
+    }
+}
+
+impl DaemonStatus {
+    /// `Ok` si le démon est actif et, pour une réplique d'autorité Raft, à jour dans le quorum ; sinon la raison.
+    pub fn readiness(&self) -> std::result::Result<(), String> {
+        if self.state != "running" {
+            return Err(match &self.error {
+                Some(e) => format!("démon « {} » : {e}", self.state),
+                None => format!("démon « {} »", self.state),
+            });
+        }
+        match self.raft.as_ref().and_then(RaftInfo::not_ready_reason) {
+            Some(r) => Err(r),
+            None => Ok(()),
+        }
+    }
 }
 
 pub fn default_endpoint() -> String {
@@ -397,5 +455,36 @@ mod tests {
         let r: Request = serde_json::from_str(r#"{"cmd":"revoke","target":"bob"}"#).unwrap();
         assert_eq!(r, Request::Revoke { target: "bob".into(), reason: None });
         assert_eq!(serde_json::to_string(&Request::Nodes).unwrap(), r#"{"cmd":"nodes"}"#);
+    }
+}
+
+#[cfg(test)]
+mod ready_tests {
+    use super::*;
+
+    fn info(voter: bool, leader: bool, known: bool, applied: Option<u64>, log: Option<u64>) -> RaftInfo {
+        RaftInfo { voter, leader, leader_known: known, last_applied: applied, last_log: log, voters: 3 }
+    }
+
+    #[test]
+    fn pret_seulement_une_fois_rattrape() {
+        // Le leader est prêt.
+        assert!(info(true, true, true, Some(5), Some(5)).not_ready_reason().is_none());
+        // Réplique relancée vide : pas votante, puis votante sans état, puis en rattrapage, puis prête.
+        assert!(info(false, false, true, None, None).not_ready_reason().unwrap().contains("votant"));
+        assert!(info(true, false, false, Some(3), Some(3)).not_ready_reason().unwrap().contains("leader"));
+        assert!(info(true, false, true, None, None).not_ready_reason().unwrap().contains("pas encore reçu"));
+        assert!(info(true, false, true, Some(3), Some(9)).not_ready_reason().unwrap().contains("rattrapage"));
+        assert!(info(true, false, true, Some(9), Some(9)).not_ready_reason().is_none());
+    }
+
+    #[test]
+    fn la_disponibilite_suit_l_etat_du_demon_et_du_quorum() {
+        let run = |raft| DaemonStatus { state: "running".into(), raft, ..Default::default() };
+        assert!(run(None).readiness().is_ok(), "hors Raft : prêt dès que le démon tourne");
+        assert!(run(Some(info(true, false, true, Some(1), Some(4)))).readiness().is_err());
+        assert!(run(Some(info(true, false, true, Some(4), Some(4)))).readiness().is_ok());
+        let rec = DaemonStatus { state: "recovery".into(), error: Some("quorum perdu : récupération nécessaire".into()), ..Default::default() };
+        assert!(rec.readiness().unwrap_err().contains("quorum perdu"));
     }
 }
