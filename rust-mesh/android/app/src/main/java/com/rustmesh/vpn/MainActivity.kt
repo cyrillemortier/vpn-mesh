@@ -39,6 +39,8 @@ class MainActivity : Activity() {
     private lateinit var scanButton: Button
     private lateinit var inviteButton: Button
     private var dialog: AlertDialog? = null
+    private lateinit var bleButton: Button
+    private var bleScanner: BlePairing.Scanner? = null
     private lateinit var peersBox: LinearLayout
     private lateinit var card: LinearLayout
     private lateinit var settingsButton: Button
@@ -112,6 +114,11 @@ class MainActivity : Activity() {
             setOnClickListener { scanQr() }
         }
         root.addView(scanButton, LinearLayout.LayoutParams(-1, -2))
+        bleButton = Button(this).apply {
+            text = "Rejoindre par Bluetooth"
+            setOnClickListener { bleJoin() }
+        }
+        root.addView(bleButton, LinearLayout.LayoutParams(-1, -2))
         // Visible si le VPN est actif et que le certificat local porte le droit d'inviter.
         inviteButton = Button(this).apply {
             text = "Inviter un appareil"
@@ -231,13 +238,47 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        bleScanner?.cancel()
         io.shutdown()
         super.onDestroy()
     }
 
     private fun defaultName() = Build.MODEL ?: "android"
 
-    private fun showJoinDialog(prefill: String?) {
+    /** Appairage Bluetooth (contrats v19) : cherche un appareil qui invite à proximité et lit son lien. */
+    private fun bleJoin() {
+        if (bleScanner != null) return
+        if (!BlePairing.ensurePermissions(this, REQ_BLE)) return
+        bleButton.isEnabled = false
+        bleButton.text = "Recherche Bluetooth…"
+        val sc = BlePairing.Scanner(this, onLink = { link ->
+            bleDone()
+            showJoinDialog(link, BlePairing.checkCode(link))
+        }, onError = { err ->
+            bleDone()
+            toast(err)
+        })
+        bleScanner = sc
+        sc.start()
+    }
+
+    private fun bleDone() {
+        bleScanner = null
+        bleButton.isEnabled = true
+        bleButton.text = "Rejoindre par Bluetooth"
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQ_BLE) return
+        if (grantResults.isNotEmpty() && grantResults.all { it == android.content.pm.PackageManager.PERMISSION_GRANTED }) {
+            bleJoin()
+        } else {
+            toast("Autorisation Bluetooth refusée : rejoignez par QR code ou par lien")
+        }
+    }
+
+    private fun showJoinDialog(prefill: String?, check: String? = null) {
         dialog?.dismiss()
         val pad = dp(16)
         val box = LinearLayout(this).apply {
@@ -259,6 +300,7 @@ class MainActivity : Activity() {
         box.addView(name)
         dialog = AlertDialog.Builder(this)
             .setTitle("Rejoindre le mesh")
+            .apply { if (check != null) setMessage("Reçu par Bluetooth. Code de vérification : $check\nIl doit être identique sur l'appareil qui invite ; sinon, annulez.") }
             .setView(box)
             .setNegativeButton("Annuler", null)
             .setPositiveButton("Rejoindre") { _, _ ->
@@ -428,6 +470,7 @@ class MainActivity : Activity() {
         toggle.text = if (running) "Déconnecter" else "Connecter"
         joinButton.visibility = if (running) View.GONE else View.VISIBLE
         scanButton.visibility = if (running) View.GONE else View.VISIBLE
+        bleButton.visibility = if (running) View.GONE else View.VISIBLE
         inviteButton.visibility = if (running && st.optBoolean("can_invite")) View.VISIBLE else View.GONE
 
         val snap = TrafficMonitor.snapshot(this)
@@ -687,5 +730,6 @@ class MainActivity : Activity() {
 
     companion object {
         const val REQ_VPN = 100
+        const val REQ_BLE = 42
     }
 }

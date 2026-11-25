@@ -10,6 +10,8 @@ Versions [semver](https://semver.org/lang/fr/) : un tag `vX.Y.Z` publie la relea
 
 ## Non publié
 
+- **Appairage Bluetooth LE sur Android** (L7, contrats v19) : sur l'écran « Inviter un appareil », « Partager par Bluetooth » annonce le lien d'invitation ; sur le nouvel appareil, « Rejoindre par Bluetooth » le trouve et ouvre la fenêtre « Rejoindre le mesh » préremplie. Un code de vérification à 4 chiffres s'affiche des deux côtés. Annonce sans nom d'appareil, arrêtée à la première lecture ou au bout de 2 min.
+
 ## 0.6.3 — 2026-11-25
 
 - **Correctif : un lien d'invitation ouvert dans le navigateur Android n'ouvrait pas l'application** : l'App Link `*.mortier.live` ne peut pas être vérifié (Android vérifie le domaine parent `mortier.live` pour un joker, et il ne répond pas), le lien restait dans le navigateur et le bouton « Ouvrir dans l'app » pointait sur la même page. Sur Android, le bouton passe maintenant par une URL `intent://join?url=…` (schéma `rustmesh`, fragment `#ak=` encodé), avec repli vers la page des releases si l'app n'est pas installée. Testé sur la tablette : la fenêtre « Rejoindre le mesh » s'ouvre avec le lien complet.

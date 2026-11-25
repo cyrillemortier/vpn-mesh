@@ -24,6 +24,7 @@
 | [v16](#contrats-v16-rôles-par-défaut-du-réseau-et-renouvellement-android-055056) | rôles par défaut du réseau (`MESH_DEFAULT_ROLES`), renouvellement du certificat Android à chaque démarrage | 0.5.5, 0.5.6 |
 | [v17](#contrats-v17-console-dadministration-réservée-au-réseau-local-060) | console d'administration réservée au réseau local (`MESH_CONSOLE_ADDR`) | 0.6.0 |
 | [v18](#contrats-v18-réessai-denrôlement-idempotent-063) | réessai d'enrôlement idempotent (réponse perdue) | 0.6.3 |
+| [v19](#contrats-v19-appairage-bluetooth-le-android-064) | appairage Bluetooth LE (Android) | 0.6.4 |
 
 
 Ce document fige les API publiques entre crates pour permettre un développement
@@ -1146,3 +1147,13 @@ Dès qu'un mesh existe, le **leader Raft** écrit (création seule, jamais d'éc
 - **Admission** : un réessai repasse par l'admission normale (`admit_portal`) ; l'IPAM rend la même adresse au même `node_id`, un nouveau certificat (numéro de série suivant) est émis. Un échec d'admission sur un réessai ne rembourse rien.
 - **API Rust** (mesh-web) : `CodeStore::may_redeem`, `redeem_for(code, node, now)`, `refund_for(id, node)` ; `redeem` / `refund` gardés (sans appareil). mesh-node : `join_request_node_id(token) -> Result<String>`.
 - **Mise à jour progressive** : pendant qu'une réplique ancienne applique encore le journal Raft, un réessai y décrémente le code ; sans effet sur l'admission (décidée par le meneur), seul le compteur d'usages de cette réplique diffère jusqu'à sa mise à jour.
+
+# Contrats v19 : appairage Bluetooth LE (Android, 0.6.4)
+
+- **But** : remettre le lien d'enrôlement d'un appareil à l'autre sans QR ni message : l'un invite, l'autre scanne, et la fenêtre « Rejoindre le mesh » s'ouvre.
+- **Service GATT** `7f3a1c52-4b8e-4d61-9a2f-6d0e5b1c8a01`, caractéristique `…8a02` en lecture : le lien d'enrôlement complet (`https://…/j/<code>#ak=…[&lan=…|&pub=…][&sp=…]`, UTF-8, ≤ 1024 octets, lecture longue par décalage).
+- **Annonce** (écran « Inviter un appareil », bouton « Partager par Bluetooth ») : UUID du service seul, **sans nom d'appareil** ; connectable ; arrêt après la première lecture complète (le code est à usage unique), au bout de 120 s, à l'expiration du code ou à la fermeture de l'écran.
+- **Recherche** (écran principal, VPN arrêté, bouton « Rejoindre par Bluetooth ») : filtre sur l'UUID du service, premier appareil trouvé, MTU 517, lecture de la caractéristique, 30 s maximum. La réponse doit avoir la forme d'un lien d'enrôlement avec `#ak=` ; elle préremplit la fenêtre de jonction, que l'utilisateur confirme.
+- **Code de vérification** : 4 chiffres = (3 premiers octets du SHA-256 du lien) mod 10000, affichés des deux côtés. Différents : un autre appareil a répondu (annonce usurpée), l'utilisateur annule. L'autorité reste vérifiée à l'enrôlement par l'empreinte `ak`.
+- **Limites acceptées** : la lecture GATT n'est pas chiffrée ; un appareil à portée pendant l'annonce peut lire le code. Atténuation : annonce à la demande, courte, arrêtée à la première lecture, code à usage unique, et l'invitant voit le résultat (« lien transmis ») et peut révoquer en fermant l'écran.
+- **Permissions** : Android 12+ `BLUETOOTH_SCAN` (`neverForLocation`), `BLUETOOTH_CONNECT`, `BLUETOOTH_ADVERTISE` ; Android ≤ 11 `ACCESS_FINE_LOCATION` (exigée par le système pour scanner), `BLUETOOTH`, `BLUETOOTH_ADMIN`. Bluetooth LE facultatif (`required=false`).

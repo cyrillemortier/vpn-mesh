@@ -30,6 +30,10 @@ import java.util.concurrent.Executors
  * l'app n'est pas exclue de son propre VPN : aucun `addDisallowedApplication`).
  */
 class InviteActivity : Activity() {
+    private companion object {
+        const val REQ_BLE = 43
+    }
+
     private val handler = Handler(Looper.getMainLooper())
     private val io = Executors.newSingleThreadExecutor()
     private lateinit var info: TextView
@@ -42,6 +46,8 @@ class InviteActivity : Activity() {
     private var authorityIp = ""
     private var relayOn = false
     private var closed = false
+    private lateinit var ble: Button
+    private var advertiser: BlePairing.Advertiser? = null
 
     private val tick = object : Runnable {
         override fun run() {
@@ -95,6 +101,12 @@ class InviteActivity : Activity() {
             setOnClickListener { shareLink() }
         }
         root.addView(share, LinearLayout.LayoutParams(-1, -2))
+        ble = Button(this).apply {
+            text = "Partager par Bluetooth"
+            isEnabled = false
+            setOnClickListener { bleShare() }
+        }
+        root.addView(ble, LinearLayout.LayoutParams(-1, -2))
         root.addView(Button(this).apply {
             text = "Fermer"
             setOnClickListener { finish() }
@@ -149,6 +161,7 @@ class InviteActivity : Activity() {
             link = url
             info.text = "Scannez ce QR avec l'application rust-mesh du nouvel appareil (usage unique).\n$lanNote"
             share.isEnabled = true
+            ble.isEnabled = true
             handler.post(tick)
         }
     }
@@ -172,6 +185,36 @@ class InviteActivity : Activity() {
         }.getOrNull()
     }
 
+    /** Annonce Bluetooth LE du lien (contrats v19) : l'autre appareil choisit « Rejoindre par Bluetooth ». */
+    private fun bleShare() {
+        val l = link ?: return
+        if (advertiser != null) {
+            advertiser?.stop()
+            return
+        }
+        if (!BlePairing.ensurePermissions(this, REQ_BLE)) return
+        val adv = BlePairing.Advertiser(this, l, onEvent = { msg ->
+            runOnUiThread { info.text = msg + "\nCode de vérification : " + BlePairing.checkCode(l) }
+        }, onDone = {
+            runOnUiThread {
+                advertiser = null
+                ble.text = "Partager par Bluetooth"
+            }
+        })
+        advertiser = adv
+        ble.text = "Arrêter l'annonce Bluetooth (code ${BlePairing.checkCode(l)})"
+        adv.start()
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_BLE && grantResults.isNotEmpty() && grantResults.all { it == android.content.pm.PackageManager.PERMISSION_GRANTED }) {
+            bleShare()
+        } else if (requestCode == REQ_BLE) {
+            info.text = "Autorisation Bluetooth refusée : utilisez le QR code ou le lien."
+        }
+    }
+
     private fun shareLink() {
         val l = link ?: return
         val send = Intent(Intent.ACTION_SEND).apply {
@@ -184,6 +227,8 @@ class InviteActivity : Activity() {
 
     private fun expire() {
         link = null
+        advertiser?.stop()
+        ble.isEnabled = false
         countdown.text = "Code expiré"
         share.isEnabled = false
         info.text = "Le code a expiré : fermez et recommencez."
@@ -207,6 +252,7 @@ class InviteActivity : Activity() {
 
     override fun onDestroy() {
         closed = true
+        advertiser?.stop()
         handler.removeCallbacksAndMessages(null)
         cleanup()
         io.shutdown()
