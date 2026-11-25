@@ -1250,8 +1250,8 @@ pub fn set_exit_offer(dir: &Path, on: bool, dns: Option<Option<std::net::IpAddr>
 /// `authority::submit` (`AuthCmd::SetRole`) : répliquée par Raft, appliquée localement sur une autorité unique. Pour le nœud
 /// local (autorité qui s'accorde un rôle), le certificat local est ré-émis tout de suite (redémarrage du démon pour l'appliquer).
 pub fn set_role(dir: &Path, target: &str, role: &str, grant: bool) -> Result<NodeRecord> {
-    if !matches!(role, "exit" | "invite") {
-        bail!("rôle « {role} » non géré par `grant` (rôles : exit, invite)");
+    if !matches!(role, "exit" | "invite" | "authority") {
+        bail!("rôle « {role} » non géré par `grant` (rôles : exit, invite, authority)");
     }
     let (mesh, identity) = authority_identity(dir)?;
     let cfg: NodeConfig = read_toml(&dir.join(NODE_FILE))?;
@@ -1310,8 +1310,8 @@ struct RoleInfo {
 
 /// Cœur déterministe de `AuthCmd::SetRole` : met à jour les rôles de l'enregistrement IPAM (source des renouvellements).
 fn set_role_core(dir: &Path, target: &str, role: &str, grant: bool) -> Result<Vec<u8>> {
-    if !matches!(role, "exit" | "invite") {
-        bail!("rôle « {role} » non géré par `grant` (rôles : exit, invite)");
+    if !matches!(role, "exit" | "invite" | "authority") {
+        bail!("rôle « {role} » non géré par `grant` (rôles : exit, invite, authority)");
     }
     let (mesh, _identity) = authority_identity(dir)?;
     let mut ipam = load_ipam(dir)?;

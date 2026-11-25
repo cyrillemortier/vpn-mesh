@@ -370,3 +370,38 @@ async fn contexte_signe_suit_les_admissions_et_les_revocations() {
     let (_, foreign) = mesh_node::load_context(&other).unwrap();
     assert!(mesh_node::save_context(&dev, &foreign).is_err(), "contexte d'un autre mesh accepté");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn promotion_d_un_membre_en_votant_par_le_quorum() {
+    // Un seul votant (le fondateur) ; un membre ordinaire rejoint SANS le rôle authority.
+    let a = tmp_replica().await;
+    let b = tmp();
+    enroll(&a, &b, "membre", &[]);
+    let peers = Arc::new(Mutex::new(Vec::new()));
+    let ra = RaftAuthority::start(settings_in(mesh_raft::Storage::Memory, &a, free_port(), None, 1, true, peers.clone())).await.unwrap();
+    wait("leader", 15, || ra.is_leader()).await;
+    let port_b = free_port();
+    let nb = mesh_node::load(&b).unwrap();
+    *peers.lock().unwrap() = vec![PeerAddr { node_id: nb.config.node_id, addr: format!("127.0.0.1:{port_b}") }];
+    // Tant qu'il n'est pas promu, il n'est pas votant (même annoncé par la découverte : son certificat n'a pas le rôle,
+    // donc le transport Raft l'authentifie mal et il n'a pas d'état).
+    assert_eq!(ra.voters().len(), 1);
+    // Promotion décidée par le quorum : écriture répliquée `SetRole authority`, puis renouvellement du certificat du membre.
+    let a2 = a.clone();
+    let rec = tokio::task::spawn_blocking(move || mesh_node::set_role(&a2, "membre", "authority", true)).await.unwrap().unwrap();
+    assert!(rec.roles.iter().any(|r| r == "authority"));
+    let (a3, cert) = (a.clone(), nb.cert_body.clone());
+    let renewed = tokio::task::spawn_blocking(move || mesh_node::renew_cert(&a3, &cert)).await.unwrap().unwrap();
+    mesh_dataplane::Persist::save_cert(&mesh_node::NodeStore::new(b.clone()), &renewed).unwrap();
+    // Le membre renouvelé démarre sa réplique ; le leader l'ajoute (apprenant puis votant) et lui envoie l'état.
+    let rb = RaftAuthority::start(settings_in(mesh_raft::Storage::Memory, &b, port_b, None, 2, false, peers.clone())).await.unwrap();
+    wait("deux votants", 40, || ra.voters().len() == 2 && rb.voters().len() == 2).await;
+    wait("état reçu par la réplique promue", 30, || ipam_has(&b, "membre")).await;
+    // Il peut ensuite recevoir des écritures transmises au leader.
+    let d = b.clone();
+    let cert = tokio::task::spawn_blocking(move || portal_enroll(&d, "via-promu")).await.unwrap().unwrap();
+    assert_eq!(cert.name, "via-promu");
+    wait("réplication", 20, || ipam_has(&a, "via-promu")).await;
+    rb.shutdown().await;
+    ra.shutdown().await;
+}

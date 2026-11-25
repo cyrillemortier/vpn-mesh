@@ -126,11 +126,12 @@ enum Cmd {
         reason: Option<String>,
     },
     /// Accorde un rôle à un nœud (autorité, via le démon) : `mesh grant <nœud> exit` autorise ce nœud à offrir une sortie
-    /// Internet. Pris en compte au prochain renouvellement du certificat (`mesh renew` sur ce nœud pour le hâter).
+    /// Internet ; `mesh grant <nœud> authority` promeut un membre en votant du quorum (le leader l'ajoute dès qu'il est en ligne).
+    /// Pris en compte au prochain renouvellement du certificat (`mesh renew` sur ce nœud pour le hâter).
     Grant {
         /// node_id (complet ou préfixe d'au moins 4 caractères) ou nom du nœud
         target: String,
-        /// Rôle : `exit` ou `invite`
+        /// Rôle : `exit`, `invite` ou `authority`
         role: String,
         /// Retire le rôle au lieu de l'accorder
         #[arg(long)]

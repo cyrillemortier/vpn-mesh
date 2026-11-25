@@ -372,6 +372,27 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
             self.start_raft(&node, &rc, cert.mesh_ip, status_rx.clone()).await?;
         }
 
+        // Membre ordinaire d'un mesh à quorum Raft (`MESH_RAFT`) : en attente de promotion. Dès que le certificat renouvelé
+        // porte le rôle `authority` (`mesh grant <nœud> authority`), le moteur redémarre et la réplique Raft démarre.
+        if self.env.raft.is_some() && !cert.roles.iter().any(|r| r == "authority") {
+            let (me, tx) = (self.clone(), cmd_tx.clone());
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+                    if !me.is_running().await {
+                        return;
+                    }
+                    if mesh_node::load(&me.dir).is_ok_and(|n| n.cert_body.roles.iter().any(|r| r == "authority")) {
+                        info!("rôle `authority` reçu : redémarrage du moteur pour rejoindre le quorum Raft");
+                        let _ = me.restart.send(());
+                        return;
+                    }
+                    // Demande périodique de renouvellement : la promotion arrive avec le prochain certificat.
+                    let _ = tx.send(mesh_dataplane::EngineCmd::RenewNow);
+                }
+            });
+        }
+
         // Page de statut sur l'IP mesh (lecture seule, clients du mesh uniquement), liée au moteur.
         let (web_tx, web_rx) = watch::channel(false);
         if !self.env.web_off {

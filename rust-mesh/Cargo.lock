@@ -1541,6 +1541,7 @@ dependencies = [
  "anyhow",
  "mesh-core",
  "mesh-crypto",
+ "mesh-dataplane",
  "mesh-node",
  "mesh-proto",
  "mesh-web",
