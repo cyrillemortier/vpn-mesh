@@ -6,7 +6,7 @@
 | --- | --- |
 | Ce qui a changé, version par version | [CHANGELOG.md](CHANGELOG.md) |
 | Les décisions d'architecture | ADR [infra-0037](https://archi.priv.mortier.live/) (rust-mesh), infra-0038 (portail et relais par le tunnel), infra-0039 (réplicas, FROST, nom public par mesh) |
-| Les protocoles et formats (v1 à v12) | [rust-mesh/docs/CONTRACTS.md](rust-mesh/docs/CONTRACTS.md) |
+| Les protocoles et formats (v1 à v15) | [rust-mesh/docs/CONTRACTS.md](rust-mesh/docs/CONTRACTS.md) |
 | Le journal technique (choix, tests, mesures) | [rust-mesh/PROGRESS.md](rust-mesh/PROGRESS.md) |
 | Toute la documentation | [rust-mesh/docs/README.md](rust-mesh/docs/README.md) |
 
@@ -16,14 +16,14 @@ Légende : ✅ fait et testé en vrai · 🟢 fait, testé seulement en automati
 
 ## 1. Où on en est
 
-**Dernière version publiée : 0.5.3** (25/11/2026) : quorum Raft de 3 votants en mémoire dans k3s, admission des pods par jeton Kubernetes, ancre publique du mesh, mise à jour un pod à la fois. Mesh `homelab` courant : UUID `87a940a0…`.
+**Dernière version publiée : 0.5.4** (25/11/2026) : invitation depuis un pod d'autorité remplacé corrigée ; quorum Raft de 3 votants en mémoire dans k3s, admission des pods par jeton Kubernetes, ancre publique du mesh, mise à jour un pod à la fois. Mesh `homelab` courant : UUID `87a940a0…`.
 
 | Où | Version | État |
 | --- | --- | --- |
-| k3s : StatefulSet `rust-mesh-0/1/2` (3 votants Raft en mémoire, `rust-mesh-0` nœud de sortie) | **0.5.3** | ✅ en service, VIP `192.168.60.207–209` ; anciens volumes `state-rust-mesh-membre-0/1` supprimés le 25/11 |
+| k3s : StatefulSet `rust-mesh-0/1/2` (3 votants Raft en mémoire, `rust-mesh-0` nœud de sortie) | **0.5.4** (mise à jour progressive, mesh conservé) | ✅ en service, VIP `192.168.60.207–209` ; anciens volumes `state-rust-mesh-membre-0/1` supprimés le 25/11 |
 | PC `latitude7330` (Linux, systemd) | 0.5.x | ✅ `10.73.0.4` |
-| Tablette Core-T4 (Android) | **0.5.3** (installée le 25/11, reconnectée sans réenrôlement) | ✅ `10.73.0.5` |
-| OnePlus LE2113 (Android) | 0.3.2 | ⬜ à réenrôler dans le mesh courant (U3, plus tard) |
+| Tablette Core-T4 (Android) | **0.5.4** (installée le 25/11, reconnectée sans réenrôlement) | ✅ `10.73.0.5` |
+| OnePlus LE2113 (Android) | **0.5.4** installée | ⬜ à réenrôler dans le mesh courant (U3) : téléphone verrouillé puis débranché au moment de l'invitation |
 | Windows, macOS | 0.4.1 (release) | 🟢 Windows testé en VM ; macOS jamais testé |
 
 **Validé en conditions réelles le 24/11 :** tablette et téléphone **en 4G seule** enrôlés par `https://mesh.mortier.live`, joignables depuis le PC par le relais WSS (≈ 80 et 190 ms). Aucun port ouvert.
@@ -41,7 +41,7 @@ Légende : ✅ fait et testé en vrai · 🟢 fait, testé seulement en automati
 | Résilience (Raft, FROST) | `██████░░░░` 60 % | 🟢 | Raft 3 réplicas **en mémoire** (option disque chiffré), promotion des votants par le quorum, contexte du mesh signé porté par chaque appareil, FROST 2 sur 3 et parts de secours en bibliothèque (tests automatisés seulement ; à 1 votant, Raft tourne en k3s) | déploiement à 3 votants, FROST branché à la signature de l'autorité (la clé complète est encore dans l'instantané), DKG par le mesh, `mesh frost backup-share`, `mesh recover`, rafraîchissement des parts |
 | Routage | `███████░░░` 70 % | ✅ | sous-réseau `192.168.60.0/24` ✅ ; nœud de sortie ✅ Linux et ✅ Android (testés le 25/11 par `homelab-k3s`) | DNS mesh, IPv6, Windows/macOS |
 | Clients | `███████░░░` 70 % | ✅ | Linux, Android (testé en 4G), k3s/Docker ; Windows en VM | macOS réel, optimisation Android en veille |
-| Livraison | `█████████░` 90 % | ✅ | CI parallèle (z640 + gmktec), releases 4 OS, image Harbor, ArgoCD | secret de signature APK à créer |
+| Livraison | `██████████` 100 % | ✅ | CI parallèle (z640 + gmktec), releases 4 OS, image Harbor, ArgoCD, APK signé par le keystore de Vaultwarden | — |
 | Capacités (fichiers, écran, SSH) | `░░░░░░░░░░` 0 % | ⬜ | conçues (ADR infra-0039) | tout |
 | Fédération de meshes | `░░░░░░░░░░` 0 % | ⬜ | conçue (pont ou migration) | tout |
 
@@ -63,8 +63,8 @@ xychart-beta
 | # | Action | Pourquoi | Comment |
 | :---: | --- | --- | --- |
 | U1 | ✅ Révoquer les identités mortes | fait le 25/11/2026 : 5 identités révoquées (`908812f3`, `1e0028d6`, `065f83e2`, `ea8651ed`, `97ff8a9a`) | — |
-| U2 | Créer le secret Gitea `ANDROID_KEYSTORE_B64` | APK de CI installables par-dessus l'app, App Links vérifiés | `base64 -w0 rust-mesh/.cache/android-build/home/.android/debug.keystore; echo` (empreinte vérifiée : `22:FD:18…:20:48`) → Gitea `admin/homelab-vpn` → Settings → Actions → Secrets |
-| U3 | Déverrouiller le OnePlus | le réenrôler (nouveau code) | — |
+| U2 | ✅ Secret `ANDROID_KEYSTORE_B64` | rangé dans Vaultwarden, synchronisé vers Gitea (`sync-targets`) | — |
+| U3 | Brancher le OnePlus **déverrouillé** (ou l'inviter depuis la tablette par QR) | le réenrôler dans le mesh courant (APK 0.5.4 déjà installé) | — |
 | U4 | ✅ Décidé : quorum Raft **en mémoire** + contexte de membres signé porté par chaque appareil + FROST avec parts de secours sur les appareils du propriétaire | travail 0.5.0 | voir § 3.2 |
 | U5 | ❌ Supprimé par U4 | plus de clé d'état, plus d'invitation `authority` : promotion des votants par le quorum | — |
 | U6 | ✅ Clos | le propriétaire a désinstallé l'application lui-même | — |
@@ -108,6 +108,8 @@ xychart-beta
 | **Incident k3s du 2026-11-25 02:25** (mise à jour 0.5.1 → 0.5.2) : `Parallel` a relancé 2 pods sur 3 à 3 s d'intervalle, quorum et état en mémoire perdus ; panique `btree/search.rs:121` sur le pod 0 ; le pod 0 relancé a fondé un NOUVEAU mesh, PC et tablette restés sur le mesh mort | **corrigé en 0.5.3** : panique du journal, ancre publique (ConfigMap `rust-mesh-ancre`, plus de fondation silencieuse), `OrderedReady` + `mesh ready` + PDB. Les appareils enrôlés dans le mesh mort doivent se réenrôler dans le mesh courant (une seule fois) | N3 |
 | **0.5.3 déployée le 2026-11-25** : mise à jour progressive validée en vrai (StatefulSet recréé en `OrderedReady` sans supprimer les pods, puis un pod à la fois avec `mesh ready` et `minReadySeconds`) : même mesh (UUID `87a940a0…`), ancre `rust-mesh-ancre` écrite, PC et tablette reconnectés sans réenrôlement | ✅ | — |
 | **Sauvegardes Longhorn supervisées depuis le 25/11** (homelab-k8s `k8s/longhorn-backup/supervision.yaml`) : Prometheus lit les 4 `longhorn-manager` (NetworkPolicy ouverte au port 9500), alertes ntfy `LonghornSauvegardeEnRetard` (> 36 h sur un volume attaché), `LonghornSauvegardeEnErreur`, `LonghornMetriquesAbsentes` | ✅ 25 volumes attachés, plus ancienne sauvegarde 7 h | — |
+| ~~`mesh invite` refusé dans les pods (403 « nœud révoqué »)~~ | corrigé en 0.5.4 : l'identité non révoquée d'une IP mesh est retenue (pod remplacé = ancienne identité révoquée, même IP) | — |
+| ~~ArgoCD `rust-mesh` toujours « OutOfSync »~~ | corrigé le 25/11 : `rollingUpdate.maxUnavailable` retiré du manifeste (effacé par l'API sans la feature gate `MaxUnavailableStatefulSet`) | — |
 | ~~Android : « Sortie choisie (null…) » sans sortie~~ | corrigé en 0.5.0 : le champ JSON `null` était lu comme la chaîne « null » | — |
 | Retour en direct en 4G | les liens restent sur le relais (CGNAT) | observer, diagnostics NAT |
 
@@ -149,5 +151,8 @@ xychart-beta
 | 0.4.1 | 25/11 | correctif : Raft exclu de macOS, release complète |
 | 0.5.0 | 25/11 (code) | quorum en mémoire, contexte du mesh signé, promotion des votants, FROST en bibliothèque, rechargement du certificat ; déploiement à 3 votants à faire |
 | 0.5.1 | 25/11 (code) | admission des pods du StatefulSet par jeton de compte de service Kubernetes (sans secret stocké), remplacement d'identité par nom de pod, fondateur qui rejoint un quorum existant, manifeste `docker/k8s/rust-mesh.yaml` |
+| 0.5.2 | 25/11 | relais et portail identiques sur chaque réplique, `mesh invite` dans le pod fondateur |
+| 0.5.3 | 25/11 | ancre publique du mesh, `mesh ready`, mise à jour un pod à la fois, panique du journal Raft corrigée |
+| 0.5.4 | 25/11 | invitation depuis un pod d'autorité remplacé |
 | 0.6 | à venir | FROST branché à l'autorité, parts de secours, rotation de la clé du mesh |
 | 0.7+ | à venir | capacités (fichiers, SSH, écran), fédération |

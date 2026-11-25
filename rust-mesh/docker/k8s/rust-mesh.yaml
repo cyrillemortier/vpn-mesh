@@ -164,10 +164,11 @@ spec:
   # Contrats v15 : UN pod à la fois, au démarrage comme à la mise à jour. En Parallel, deux pods redémarrés à quelques secondes
   # d'intervalle (incident du 2026-11-25) font perdre 2 votants sur 3, donc le quorum et tout l'état en mémoire.
   podManagementPolicy: OrderedReady
+  # Un pod à la fois : comportement par défaut de RollingUpdate. `rollingUpdate.maxUnavailable`
+  # n'est pas écrit : sans la feature gate MaxUnavailableStatefulSet (k3s 1.36), l'API l'efface
+  # et ArgoCD reste « OutOfSync ».
   updateStrategy:
     type: RollingUpdate
-    rollingUpdate:
-      maxUnavailable: 1
   # Le pod suivant n'est remplacé que 20 s après que le précédent est PRÊT (`mesh ready` : votant ayant rattrapé le leader).
   minReadySeconds: 20
   selector:
