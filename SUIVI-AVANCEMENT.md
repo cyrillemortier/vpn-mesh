@@ -5,7 +5,7 @@
 | Pour… | Voir |
 | --- | --- |
 | Ce qui a changé, version par version | [CHANGELOG.md](CHANGELOG.md) |
-| Les décisions d'architecture | ADR [infra-0037](https://archi.priv.mortier.live/) (rust-mesh), infra-0038 (portail et relais par le tunnel), infra-0039 (réplicas, FROST, nom public par mesh) |
+| Les décisions d'architecture | ADR [infra-0037](https://archi.priv.mortier.live/) (rust-mesh), infra-0038 (portail et relais par le tunnel), infra-0039 (réplicas, FROST, nom public par mesh), infra-0040 (fédération, Keycloak optionnel) |
 | Les protocoles et formats (v1 à v18) | [rust-mesh/docs/CONTRACTS.md](rust-mesh/docs/CONTRACTS.md) |
 | Le journal technique (choix, tests, mesures) | [rust-mesh/PROGRESS.md](rust-mesh/PROGRESS.md) |
 | Toute la documentation | [rust-mesh/docs/README.md](rust-mesh/docs/README.md) |
@@ -43,7 +43,7 @@ Légende : ✅ fait et testé en vrai · 🟢 fait, testé seulement en automati
 | Clients | `███████░░░` 70 % | ✅ | Linux, Android (testé en 4G), k3s/Docker ; Windows en VM | macOS réel, optimisation Android en veille |
 | Livraison | `██████████` 100 % | ✅ | CI parallèle (z640 + gmktec), releases 4 OS, image Harbor, ArgoCD, APK signé par le keystore de Vaultwarden | — |
 | Capacités (fichiers, écran, SSH) | `░░░░░░░░░░` 0 % | ⬜ | conçues (ADR infra-0039) | tout |
-| Fédération de meshes | `░░░░░░░░░░` 0 % | ⬜ | conçue (pont ou migration) | tout |
+| Fédération de meshes | `░░░░░░░░░░` 0 % | ⬜ | décidée (ADR infra-0040 : multi-mesh, accord signé, Keycloak optionnel) | tout |
 
 ```mermaid
 %%{init: {"theme": "neutral"}}%%
@@ -90,7 +90,7 @@ xychart-beta
 | :---: | --- | :---: |
 | L1 | FROST 2 sur 3 **branché** à la signature de l'autorité (la clé complète n'existe nulle part ; bibliothèque, DKG, parts de secours déjà livrés en 0.5.0) : signer avant de proposer la commande Raft, DKG par le mesh, `mesh frost backup-share`, `mesh recover --with-shares`, rafraîchissement des parts ; puis rotation de la clé du mesh `homelab` | 0.7 |
 | L2 | Capacités par nœud (F0) : transfert de fichiers et exploration de dossiers (F1), SSH par certificats courts (F3), partage d'écran (F4) | 0.8+ |
-| L3 | Fédération : pont entre deux meshes, campagne de migration, plage d'adresses tirée au hasard | 0.8+ (ADR à valider) |
+| L3 | Fédération ([infra-0040](https://archi.priv.mortier.live/), acceptée le 25/11) : F1 multi-mesh sur l'appareil et plage tirée au hasard, F2 accord signé par les deux autorités + onglet Fédérations de la console, F3 confiance croisée filtrée, F4 sorties partagées, F5 flux par accord, F6 mode Keycloak (optionnel par mesh, jamais indispensable), F7 migration | 0.8+ |
 | L4 | Royaume Keycloak dédié : protège l'ajout d'un membre (S1 : liaison jeton/demande, S2 : UI Android du device flow) | — |
 | L5 | PKI interne step-ca (CA Devices, CA SSH) qui ancre la clé de l'autorité ; HTTPS des navigateurs reste public. Note : [pki-interne.md](rust-mesh/docs/pki-interne.md) | — |
 | L6 | Mesh créé depuis l'application mobile (un votant, réglages du mesh dans l'app) | — |
