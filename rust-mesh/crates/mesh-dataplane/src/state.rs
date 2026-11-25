@@ -468,16 +468,24 @@ impl State {
         }
     }
 
-    /// Pair par lequel passer pour joindre `dest` : porteur appris, sinon pair qui annonce `dest` dans son Hello.
+    /// Pair joignable par un vrai chemin UDP (pas l'adresse virtuelle d'un relais : une trame envoyée à un socket
+    /// virtuel reboucle dans le moteur et se perd).
+    fn direct_peer(&self, id: &NodeId) -> bool {
+        self.peers.get(id).and_then(|p| p.endpoint()).is_some_and(|e| !self.relay_addrs.contains_key(&e))
+    }
+
+    /// Pair par lequel passer pour joindre `dest` (Contrats v26) : d'abord un pair qui annonce `dest` parmi les
+    /// clients de son relais WSS (annonce rafraîchie à chaque Hello, donc suit un client qui change de réplique),
+    /// sinon le porteur appris d'une trame reçue. Le porteur doit être joignable en direct.
     fn carrier_for(&self, dest: &NodeId) -> Option<NodeId> {
         let now = Instant::now();
-        if let Some((c, t)) = self.carriers.get(dest)
-            && now.saturating_duration_since(*t) < CARRIER_TTL
-            && self.peers.contains_key(c)
-        {
-            return Some(*c);
+        if let Some(c) = self.peers.values().find(|p| p.relay_clients.contains(dest) && self.direct_peer(&p.node_id)).map(|p| p.node_id) {
+            return Some(c);
         }
-        self.peers.values().find(|p| p.relay_clients.contains(dest) && p.endpoint().is_some()).map(|p| p.node_id)
+        match self.carriers.get(dest) {
+            Some((c, t)) if now.saturating_duration_since(*t) < CARRIER_TTL && self.direct_peer(c) => Some(*c),
+            _ => None,
+        }
     }
 
     /// Envoie une trame `src -> dest` portée par le pair `carrier` (UDP du mesh, enveloppe signée).
@@ -500,12 +508,15 @@ impl State {
     /// Paquet écrit par ce nœud vers l'adresse virtuelle de `dest` : choisit le transport.
     pub fn route_out<I: PacketIo>(&mut self, dest: NodeId, data: &[u8], io: &mut I) {
         let me = self.node_id;
-        let sent = if io.relay_hub_deliver(dest, me, data) || io.relay_wss(dest, data) {
+        // Ordre (Contrats v26) : client accroché à CE relais, puis réplique qui détient le client (lien direct entre
+        // répliques, même LAN), puis relais WSS distant. Un relais WSS derrière un répartiteur de charge peut
+        // aboutir sur une réplique qui n'a pas le destinataire : il passe donc après le porteur connu.
+        let sent = if io.relay_hub_deliver(dest, me, data) {
             true
         } else if let Some(c) = self.carrier_for(&dest) {
-            self.send_relay_frame(c, me, dest, data, io)
+            self.send_relay_frame(c, me, dest, data, io) || io.relay_wss(dest, data)
         } else {
-            false
+            io.relay_wss(dest, data)
         };
         if sent && self.relay_tx_logged.insert(dest) {
             info!(peer = %dest.short(), "premier paquet envoyé par le relais");
@@ -516,9 +527,10 @@ impl State {
     pub fn forward_from_client<I: PacketIo>(&mut self, src: NodeId, dest: NodeId, payload: &[u8], io: &mut I) {
         if dest == self.node_id || dest == RELAY_ANY {
             io.relay_inject(src, payload);
-        } else if self.peers.get(&dest).is_some_and(|p| p.endpoint().is_some()) {
+        } else if self.direct_peer(&dest) {
             self.send_relay_frame(dest, src, dest, payload, io);
-        } else if let Some(c) = self.peers.values().find(|p| p.relay_clients.contains(&dest) && p.endpoint().is_some()).map(|p| p.node_id) {
+        } else if let Some(c) = self.carrier_for(&dest) {
+            // Destinataire accroché au relais d'une AUTRE réplique : un seul saut, par le lien direct entre répliques.
             self.send_relay_frame(c, src, dest, payload, io);
         }
     }
@@ -2718,6 +2730,124 @@ mod tests {
         assert_eq!(c.st.peers[&a_id].endpoint(), Some(rep));
         // l'autorité voit le nouveau nœud
         assert!(a.st.peers.contains_key(&c.id), "l'autorité connaît C");
+    }
+
+    /// Trois répliques d'autorité (A = rust-mesh-0, P1, P2), un client C accroché au relais WSS de P2 seulement
+    /// (Contrats v26). A doit faire son handshake avec C et échanger des paquets, dans les deux sens ; `a_wss` simule
+    /// une réplique dont le propre client WSS aboutit (via le répartiteur) sur le relais d'une AUTRE réplique (P1).
+    fn trois_repliques(a_wss: bool) {
+        let authority = DeviceIdentity::from_seed(SEED);
+        let mesh = MeshParams {
+            version: 1,
+            mesh_id: MeshId([1; 16]),
+            name: "t".into(),
+            epoch: 1,
+            address_space: "10.73.0.0/16".parse().unwrap(),
+            authority_key: authority.public(),
+            created_at: 0,
+        };
+        let (a, a_cert) = mk_rnode(&authority, &mesh, 1, None);
+        let (p1, _) = mk_rnode(&authority, &mesh, 2, None);
+        let (p2, _) = mk_rnode(&authority, &mesh, 3, None);
+        let (mut c, _) = mk_rnode(&authority, &mesh, 4, Some(a_cert));
+        let mut pods = [a, p1, p2];
+        let mut out = vec![0u8; 65536];
+        // Les répliques se connaissent (UDP direct, même LAN).
+        for i in 0..3 {
+            let h = pods[i].st.build_hello(false, None).unwrap();
+            for j in 0..3 {
+                if i != j {
+                    let src = pods[i].addr;
+                    let n = &mut pods[j];
+                    n.st.on_udp(src, &h, &mut out, &mut n.io);
+                }
+            }
+        }
+        for pod in pods.iter_mut() {
+            pod.st.set_relay_up(true);
+        }
+        pods[2].io.hub.insert(c.id);
+        pods[2].st.set_my_relay_clients(vec![c.id]);
+        if a_wss {
+            pods[0].io.wss_up = true;
+        }
+        c.st.set_relay_up(true);
+        c.io.wss_up = true;
+        let a_id = pods[0].id;
+        c.shim(a_id);
+        for _ in 0..16 {
+            for pod in pods.iter_mut() {
+                pod.st.on_timer(&mut out, &mut pod.io);
+                pod.st.on_hello_tick(&mut pod.io);
+            }
+            c.st.on_timer(&mut out, &mut c.io);
+            c.st.on_hello_tick(&mut c.io);
+            for _ in 0..6 {
+                // pods : UDP entre répliques, adresses virtuelles, paquets injectés, WSS client, remise au client
+                for i in 0..3 {
+                    let mut udp = Vec::new();
+                    for (dst, d) in std::mem::take(&mut pods[i].io.udp) {
+                        if let Some(j) = pods.iter().position(|x| x.addr == dst) {
+                            udp.push((j, d));
+                        } else if let Some(id) = pods[i].st.relay_addrs.get(&dst).copied() {
+                            let pod = &mut pods[i];
+                            pod.st.route_out(id, &d, &mut pod.io);
+                        }
+                    }
+                    let src = pods[i].addr;
+                    for (j, d) in udp {
+                        { let n = &mut pods[j]; n.st.on_udp(src, &d, &mut out, &mut n.io); }
+                    }
+                    for (s, d) in std::mem::take(&mut pods[i].io.inject) {
+                        let n = &mut pods[i];
+                        let sa = n.shim(s);
+                        n.st.on_udp(sa, &d, &mut out, &mut n.io);
+                    }
+                    // WSS de la réplique : aboutit sur P1 (réplique sans le client C)
+                    let wss = std::mem::take(&mut pods[i].io.wss);
+                    let me = pods[i].id;
+                    for (dest, d) in wss {
+                        let n = &mut pods[1];
+                        n.st.forward_from_client(me, dest, &d, &mut n.io);
+                    }
+                    for (_dest, src, d) in std::mem::take(&mut pods[i].io.hub_out) {
+                        let sa = c.shim(src);
+                        c.st.on_udp(sa, &d, &mut out, &mut c.io);
+                    }
+                }
+                // client : adresses virtuelles -> WSS -> relais de P2
+                for (dst, d) in std::mem::take(&mut c.io.udp) {
+                    if let Some(id) = c.st.relay_addrs.get(&dst).copied() {
+                        c.st.route_out(id, &d, &mut c.io);
+                    }
+                }
+                for (dest, d) in std::mem::take(&mut c.io.wss) {
+                    let cid = c.id;
+                    if pods[2].io.hub.contains(&dest) {
+                        continue;
+                    }
+                    let n = &mut pods[2];
+                    n.st.forward_from_client(cid, dest, &d, &mut n.io);
+                }
+            }
+        }
+        let cid = c.id;
+        let s = pods[0].st.status();
+        let pc = s.peers.iter().find(|x| x.node_id == cid.to_string()).expect("C dans le statut de A");
+        assert_eq!(pc.state, "connected", "A doit établir le handshake avec C accroché à P2 : {pc:?}");
+        let sc = c.st.status();
+        let ca = sc.peers.iter().find(|x| x.node_id == a_id.to_string()).expect("A dans le statut de C");
+        assert_eq!(ca.state, "connected", "{ca:?}");
+    }
+
+    #[test]
+    fn replique_joint_un_client_accroche_a_une_autre_replique() {
+        trois_repliques(false);
+    }
+
+    #[test]
+    fn replique_dont_le_wss_aboutit_sur_une_autre_replique_joint_le_client() {
+        trois_repliques(true);
     }
 
     /// Sans certificat d'autorité (enrôlé par une autorité 0.3.0) : amorçage par RELAY_ANY puis hints.

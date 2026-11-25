@@ -10,6 +10,8 @@ Versions [semver](https://semver.org/lang/fr/) : un tag `vX.Y.Z` publie la relea
 
 ## Non publié
 
+- **Relais entre répliques** (Contrats v26) : un appareil accroché au relais WSS d'une réplique d'autorité est de nouveau joignable depuis les autres répliques (handshake, sortie Internet, route du homelab depuis la 4G) : le porteur qui détient le client passe avant le relais WSS distant.
+
 ## 0.7.1 — 2026-11-25
 
 - **Correctif : une réplique d'autorité redémarrant son moteur fondait un second cluster Raft** (incident du 2026-11-25, mise à jour 0.7.0) : après avoir reçu la clé d'autorité par Raft, `rust-mesh-0` redémarre son moteur ; son magasin Raft en mémoire étant vide et la clé présente, il créait un cluster à un votant, perturbait le leader et n'était plus votant (sonde « pas encore votant », pod retiré des services). Une réplique ne fonde plus jamais un cluster après un premier démarrage Raft dans le même processus (`joined_quorum`, code inclus dans le commit ac79208b). Relais WSS provisoirement servi par `rust-mesh-0` seul dans homelab-k8s (sortie et homelab joignables depuis la 4G), même si la sonde échoue.
