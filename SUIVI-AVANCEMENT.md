@@ -20,8 +20,8 @@ Légende : ✅ fait et testé en vrai · 🟢 fait, testé seulement en automati
 
 | Où | Version | État |
 | --- | --- | --- |
-| k3s : autorité `homelab-k3s` + membres `rust-mesh-membre-0/1` | 0.3.2 → **0.4.1 en cours** (Raft à un seul votant) | ✅ en service, VIP `192.168.60.207–209` |
-| PC `latitude7330` (Linux, systemd) | 0.3.2 | ✅ |
+| k3s : autorité `homelab-k3s` + membres `rust-mesh-membre-0/1` | **0.4.1** (Raft à un seul votant, état importé OK le 25/11/2026) | ✅ en service, VIP `192.168.60.207–209` |
+| PC `latitude7330` (Linux, systemd) | 0.4.1 | ✅ |
 | Tablette Core-T4 (Android) | 0.3.2 | ✅ réenrôlée (`10.73.0.10`) |
 | OnePlus LE2113 (Android) | 0.3.2 | ⬜ à réenrôler (application désinstallée le 24/11 à 21:32, identité perdue) |
 | Windows, macOS | 0.4.1 (release) | 🟢 Windows testé en VM ; macOS jamais testé |
@@ -62,12 +62,12 @@ xychart-beta
 
 | # | Action | Pourquoi | Comment |
 | :---: | --- | --- | --- |
-| U1 | Révoquer les identités mortes | elles apparaissent sur les cartes ; l'outil de Claude est bloqué pour `mesh revoke` | `for n in 908812f3 1e0028d6 065f83e2 ea8651ed 97ff8a9a; do sudo k3s kubectl -n rust-mesh exec deploy/rust-mesh -- mesh revoke $n; done` |
-| U2 | Créer le secret Gitea `ANDROID_KEYSTORE_B64` | APK de CI installables par-dessus l'app, App Links vérifiés | `base64 -w0 ~/.android/debug.keystore` → Gitea `admin/homelab-vpn` → Settings → Actions → Secrets |
+| U1 | ✅ Révoquer les identités mortes | fait le 25/11/2026 : 5 identités révoquées (`908812f3`, `1e0028d6`, `065f83e2`, `ea8651ed`, `97ff8a9a`) | — |
+| U2 | Créer le secret Gitea `ANDROID_KEYSTORE_B64` | APK de CI installables par-dessus l'app, App Links vérifiés | `base64 -w0 rust-mesh/.cache/android-build/home/.android/debug.keystore; echo` (empreinte vérifiée : `22:FD:18…:20:48`) → Gitea `admin/homelab-vpn` → Settings → Actions → Secrets |
 | U3 | Déverrouiller le OnePlus | le réenrôler (nouveau code) | — |
-| U4 | Choisir : état Raft **en mémoire** (sans volume) ou sur disque ; lieu de l'instantané de secours (Gitea ou Vaultwarden) | conditionne 0.5.0 | voir § 3.2 |
-| U5 | Créer dans Vaultwarden la clé d'état `rust-mesh-state-key` et l'invitation `authority` des votants 2 et 3 | déploiement à 3 votants | procédure : [docker/README.md](rust-mesh/docker/README.md) « Déployer un mesh » |
-| U6 | Dire si la désinstallation du 24/11 à 21:32 venait de toi | sinon, un agent a touché les appareils malgré la consigne | — |
+| U4 | ✅ Décidé : quorum Raft **en mémoire** + contexte de membres signé porté par chaque appareil + FROST avec parts de secours sur les appareils du propriétaire | travail 0.5.0 | voir § 3.2 |
+| U5 | ❌ Supprimé par U4 | plus de clé d'état, plus d'invitation `authority` : promotion des votants par le quorum | — |
+| U6 | ✅ Clos | le propriétaire a désinstallé l'application lui-même | — |
 
 ### 3.2 Prochaine version (0.5.0)
 
