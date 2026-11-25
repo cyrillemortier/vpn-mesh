@@ -108,6 +108,7 @@ xychart-beta
 | App Links sur `*.mortier.live` | le lien peut ouvrir un sélecteur au lieu de l'app | vérifier `assetlinks.json` sur chaque nom |
 | Raft à 3 votants et admission par jeton jamais exécutés dans k3s | seul le votant unique tourne (0.4.1) ; risque au passage à 3 pods en mémoire (RBAC `tokenreviews`, DNS headless, NetworkPolicy à valider) | N3, N8 |
 | **Incident k3s du 2026-11-25 02:25** (mise à jour 0.5.1 → 0.5.2) : `Parallel` a relancé 2 pods sur 3 à 3 s d'intervalle, quorum et état en mémoire perdus ; panique `btree/search.rs:121` sur le pod 0 ; le pod 0 relancé a fondé un NOUVEAU mesh, PC et tablette restés sur le mesh mort | **corrigé en 0.5.3** : panique du journal, ancre publique (ConfigMap `rust-mesh-ancre`, plus de fondation silencieuse), `OrderedReady` + `mesh ready` + PDB. Les appareils enrôlés dans le mesh mort doivent se réenrôler dans le mesh courant (une seule fois) | N3 |
+| **0.5.3 déployée le 2026-11-25** : mise à jour progressive validée en vrai (StatefulSet recréé en `OrderedReady` sans supprimer les pods, puis un pod à la fois avec `mesh ready` et `minReadySeconds`) : même mesh (UUID `87a940a0…`), ancre `rust-mesh-ancre` écrite, PC et tablette reconnectés sans réenrôlement | ✅ | — |
 | ~~Android : « Sortie choisie (null…) » sans sortie~~ | corrigé en 0.5.0 : le champ JSON `null` était lu comme la chaîne « null » | — |
 | Retour en direct en 4G | les liens restent sur le relais (CGNAT) | observer, diagnostics NAT |
 
