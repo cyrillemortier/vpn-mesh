@@ -80,6 +80,16 @@ class MeshVpnService : VpnService() {
             val (net, len) = routes.getString(i).split("/").let { it[0] to it[1].toInt() }
             builder.addRoute(net, len)
         }
+        // IPv6 du mesh (Contrats v21) : adresse /64 du nœud et route du /48 (les paquets IPv6 du mesh vont dans le tunnel).
+        // Un échec n'est pas fatal : le mesh continue en IPv4 seul.
+        cfg.optJSONObject("ipv6")?.let { v6 ->
+            try {
+                builder.addAddress(v6.getString("address"), v6.getInt("prefix"))
+                builder.addRoute(v6.getString("network"), v6.getInt("routePrefix"))
+            } catch (e: IllegalArgumentException) {
+                Log.w(TAG, "IPv6 du mesh non configuré : ${e.message}")
+            }
+        }
         val exit = cfg.optJSONObject("exit")
         val exitOn = exit != null && routeOn
         // DNS du mesh (Contrats v20) : le DNS du VPN reçoit TOUTES les requêtes ; le moteur répond au suffixe du mesh et

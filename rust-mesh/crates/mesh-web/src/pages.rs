@@ -61,7 +61,7 @@ const ul=document.createElement('ul');for(const e of es){const q=by.get(e.a==sel
 li.textContent=(q?q.name+(q.ip?' ('+q.ip+')':''):'?')+' · '+(e.path=='lan'?'LAN':e.path=='internet'?'Internet':e.path=='relay'?'Relais':'chemin inconnu')+(e.rtt_ms!=null?' · '+e.rtt_ms+' ms':'')+(e.source=='local'?'':' · annoncé par un pair');ul.appendChild(li)}d.appendChild(ul)}
 async function tick(){try{const s=await(await fetch('/api/status',{cache:'no-store'})).json(),now=Date.now()/1000;
 $('t').textContent='Nœud '+s.node_name+' — '+s.mesh_name;
-$('sub').textContent='IP mesh '+(s.mesh_ip||'—')+' · port UDP '+s.listen_port+' · '+s.peers.filter(p=>!p.offline).length+' pair(s) joignable(s)'+(s.peers.some(p=>p.offline)?' · '+s.peers.filter(p=>p.offline).length+' hors ligne':'')+(s.cert_expires_at?' · certificat expire le '+new Date(s.cert_expires_at*1000).toLocaleDateString():'');
+$('sub').textContent='IP mesh '+(s.mesh_ip||'—')+(s.mesh_ip6?' · IPv6 '+s.mesh_ip6:'')+' · port UDP '+s.listen_port+' · '+s.peers.filter(p=>!p.offline).length+' pair(s) joignable(s)'+(s.peers.some(p=>p.offline)?' · '+s.peers.filter(p=>p.offline).length+' hors ligne':'')+(s.cert_expires_at?' · certificat expire le '+new Date(s.cert_expires_at*1000).toLocaleDateString():'');
 const tb=$('peers');tb.replaceChildren();
 for(const p of s.peers){const o=prev[p.node_id];let dr=null,du=null;if(o&&now>o.t){dr=(p.rx_bytes-o.rx)/(now-o.t);du=(p.tx_bytes-o.tx)/(now-o.t);if(dr<0||du<0){dr=du=null}}
 prev[p.node_id]={t:now,rx:p.rx_bytes,tx:p.tx_bytes};

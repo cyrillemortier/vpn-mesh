@@ -92,6 +92,9 @@ pub struct NodeConfig {
     /// Suffixe des noms du mesh imposé sur cet appareil (sinon celui du mesh, sinon `<nom-du-mesh>.mesh`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns_suffix: Option<String>,
+    /// IPv6 dans le mesh (Contrats v21) : adresse ULA déduite du `mesh_id` et de l'IPv4, défaut oui. `false` : IPv4 seul.
+    #[serde(default = "default_true")]
+    pub ipv6: bool,
 }
 
 fn default_true() -> bool {
@@ -267,6 +270,7 @@ fn ensure_node_config(dir: &Path, name: &str, port: u16) -> Result<NodeConfig> {
             exit_dns: None,
             dns: true,
             dns_suffix: None,
+            ipv6: true,
         }
     };
     write_toml(&path, &cfg)?;
@@ -1660,7 +1664,13 @@ impl LoadedNode {
             exit: self.exit_selection(),
             exit_route_assumed: false,
             dns: self.dns_config(),
+            ipv6: self.config.ipv6,
         }
+    }
+
+    /// Adresse IPv6 de ce nœud dans le mesh (Contrats v21) ; `None` si `ipv6 = false` dans `node.toml`.
+    pub fn mesh_ip6(&self) -> Option<std::net::Ipv6Addr> {
+        self.config.ipv6.then(|| mesh_core::ipv6::mesh_ip6(&self.mesh.mesh_id, self.cert_body.mesh_ip))
     }
 
     /// DNS du mesh pour ce démarrage (Contrats v20) : actif si l'appareil (`node.toml` `dns`) ET le mesh (contexte signé,
@@ -2862,5 +2872,27 @@ mod tests {
         std::fs::write(b.join(NODE_FILE), legacy).unwrap();
         assert!(load(&b).unwrap().dns_config().enabled);
     }
-}
 
+    #[test]
+    fn option_ipv6_et_adresse_du_noeud() {
+        let (a, b) = (tmp(), tmp());
+        init(&a, "Mon Mesh");
+        let req = create_join_request(&b, "tel", 51820).unwrap();
+        let (_, tok) = admit(&a, &req, &AdmitOptions::default()).unwrap();
+        join(&b, &tok).unwrap();
+        // défaut : actif ; l'adresse se déduit du mesh_id et de l'IPv4 du certificat
+        let n = load(&b).unwrap();
+        assert!(n.config.ipv6 && n.engine_config(None).ipv6);
+        assert_eq!(n.mesh_ip6(), Some(mesh_core::ipv6::mesh_ip6(&n.mesh.mesh_id, n.cert_body.mesh_ip)));
+        // `ipv6 = false` : IPv4 seul
+        update_node_config(&b, |c| c.ipv6 = false).unwrap();
+        let n = load(&b).unwrap();
+        assert!(!n.engine_config(None).ipv6);
+        assert_eq!(n.mesh_ip6(), None);
+        // un node.toml ancien (sans le champ) : IPv6 actif
+        let text = std::fs::read_to_string(b.join(NODE_FILE)).unwrap();
+        let legacy: String = text.lines().filter(|l| !l.starts_with("ipv6")).map(|l| format!("{l}\n")).collect();
+        std::fs::write(b.join(NODE_FILE), legacy).unwrap();
+        assert!(load(&b).unwrap().config.ipv6);
+    }
+}

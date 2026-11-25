@@ -459,6 +459,7 @@ class MainActivity : Activity() {
         if (running && st.has("mesh_name")) {
             sb.append("Réseau : ${st.optString("mesh_name")}\n")
             sb.append("Mon IP : ${st.optString("mesh_ip", "-")}\n")
+            st.optString("mesh_ip6", "").takeIf { it.isNotEmpty() && it != "null" }?.let { sb.append("IPv6 : $it\n") }
             sb.append("Pairs : $n")
             if (off > 0) sb.append(" (+ $off hors ligne)")
             exitLabel(st)?.let { sb.append("\nSortie : $it") }

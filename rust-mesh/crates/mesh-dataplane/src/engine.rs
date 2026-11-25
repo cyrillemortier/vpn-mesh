@@ -121,7 +121,7 @@ impl Engine {
         let mut state = State::new(cfg, routes, port, crate::local_endpoints(port))?;
         let (dns_back_tx, mut dns_back_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         state.set_dns_back(dns_back_tx);
-        let dns_ip = state.dns_ip();
+        let dns_targets = state.dns_targets();
 
         // Relais (Contrats v8) : sockets virtuels par nœud, client WSS éventuel.
         let (shim_out_tx, mut shim_out_rx) = mpsc::channel::<(mesh_core::NodeId, Vec<u8>)>(2048);
@@ -148,7 +148,7 @@ impl Engine {
         let (ev_tx, mut ev_rx) = mpsc::channel::<Event>(4096);
         #[cfg(target_os = "linux")]
         let mut pump = if tun.tcp_gso() && !*shutdown.borrow() {
-            match crate::pump::linux::Pump::start(tun.clone(), udp.clone(), state.publish(), ev_tx.clone(), dns_ip) {
+            match crate::pump::linux::Pump::start(tun.clone(), udp.clone(), state.publish(), ev_tx.clone(), dns_targets) {
                 Ok(p) => Some(p),
                 Err(e) => return Err(anyhow::anyhow!("démarrage des threads de données : {e}")),
             }

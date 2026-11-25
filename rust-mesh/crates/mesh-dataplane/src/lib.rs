@@ -61,6 +61,8 @@ pub struct EngineConfig {
     pub authority_signer: Option<Arc<mesh_crypto::DeviceIdentity>>,
     /// DNS du mesh (Contrats v20) : résolveur intégré sur l'adresse magique, décidé par `mesh-node` (défaut : désactivé).
     pub dns: DnsConfig,
+    /// IPv6 dans le mesh (Contrats v21) : routage des paquets IPv6 vers les adresses déduites des pairs, AAAA du DNS. `false` : IPv4 seul.
+    pub ipv6: bool,
 }
 
 pub enum EngineCmd {

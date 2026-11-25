@@ -17,6 +17,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 pub use ipnet;
 
 pub mod dns;
+pub mod ipv6;
 pub use dns::DnsPolicy;
 
 #[derive(Debug, thiserror::Error)]

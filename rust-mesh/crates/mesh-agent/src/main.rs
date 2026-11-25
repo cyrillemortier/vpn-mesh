@@ -761,10 +761,7 @@ fn status(endpoint: &str, json: bool) -> Result<()> {
         println!("UUID : {}  (hôte public : {}.<domaine>)", st.mesh_uuid, st.mesh_uuid);
     }
     println!("Nœud : {} ({})", st.node_name, st.node_id.chars().take(8).collect::<String>());
-    match st.mesh_ip {
-        Some(ip) => println!("IP   : {ip}"),
-        None => println!("IP   : -"),
-    }
+    print!("{}", format_ip_lines(&st));
     println!("Port : {}", st.listen_port);
     println!("Contexte du mesh : v{} (liste de révocation v{})", st.ctx_version, st.crl_version);
     if let Some(sel) = st.exit_nodes.iter().find(|n| n.selected) {
@@ -787,7 +784,7 @@ fn status(endpoint: &str, json: bool) -> Result<()> {
         println!("Aucun pair.");
         return Ok(());
     }
-    println!("{:<16} {:<15} {:<22} {:<12} {:<16} {:>10} {:>10}", "PAIR", "IP MESH", "ENDPOINT", "ÉTAT", "HANDSHAKE", "RX", "TX");
+    println!("{:<16} {:<15} {:<22} {:<12} {:<16} {:>10} {:>10}  IPV6", "PAIR", "IP MESH", "ENDPOINT", "ÉTAT", "HANDSHAKE", "RX", "TX");
     for p in &st.peers {
         let ip = p.mesh_ip.map(|i| i.to_string()).unwrap_or_else(|| "-".into());
         let ep = match (p.endpoint, p.path.as_str()) {
@@ -797,9 +794,22 @@ fn status(endpoint: &str, json: bool) -> Result<()> {
         };
         let hs = p.last_handshake_secs.map(human_age).unwrap_or_else(|| "jamais".into());
         let state = if p.offline { "hors ligne" } else { p.state.as_str() };
-        println!("{:<16} {:<15} {:<22} {:<12} {:<16} {:>10} {:>10}", p.name, ip, ep, state, hs, human_bytes(p.rx_bytes), human_bytes(p.tx_bytes));
+        let ip6 = p.mesh_ip6.map(|i| i.to_string()).unwrap_or_else(|| "-".into());
+        println!("{:<16} {:<15} {:<22} {:<12} {:<16} {:>10} {:>10}  {}", p.name, ip, ep, state, hs, human_bytes(p.rx_bytes), human_bytes(p.tx_bytes), ip6);
     }
     Ok(())
+}
+
+/// Lignes `IP` et `IPv6` de `mesh status` (Contrats v21) ; la ligne IPv6 n'apparaît que si l'IPv6 est actif.
+fn format_ip_lines(st: &mesh_dataplane::Status) -> String {
+    let mut t = match st.mesh_ip {
+        Some(ip) => format!("IP   : {ip}\n"),
+        None => "IP   : -\n".to_string(),
+    };
+    if let Some(ip6) = st.mesh_ip6 {
+        t.push_str(&format!("IPv6 : {ip6}\n"));
+    }
+    t
 }
 
 fn daemon(dir: PathBuf, endpoint: String) -> Result<()> {
@@ -868,6 +878,14 @@ mod tests {
         let l: Vec<&str> = t.lines().collect();
         assert!(l[1].starts_with("* paris") && l[1].contains("en ligne") && l[1].contains("relais") && l[1].contains("42 ms") && l[1].contains("1.1.1.1"), "{t}");
         assert!(l[2].starts_with("  tokyo") && l[2].contains("hors ligne"), "{t}");
+    }
+
+    #[test]
+    fn statut_ipv6() {
+        let mut st = mesh_dataplane::Status { mesh_ip: Some("10.73.0.5".parse().unwrap()), ..Default::default() };
+        assert_eq!(format_ip_lines(&st), "IP   : 10.73.0.5\n", "IPv6 coupé : pas de ligne IPv6");
+        st.mesh_ip6 = Some("fd12:3456:789a::a49:5".parse().unwrap());
+        assert_eq!(format_ip_lines(&st), "IP   : 10.73.0.5\nIPv6 : fd12:3456:789a::a49:5\n");
     }
 
     #[test]

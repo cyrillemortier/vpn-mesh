@@ -2,14 +2,14 @@
 //! Les E/S passent par le trait `PacketIo` : testable sans TUN ni socket.
 
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use boringtun::noise::handshake::parse_handshake_anon;
 use boringtun::noise::rate_limiter::RateLimiter;
 use boringtun::noise::{Packet, Tunn, TunnResult};
-use ipnet::Ipv4Net;
+use ipnet::{Ipv4Net, Ipv6Net};
 use mesh_core::{MemberCert, MeshParams, NodeId, RevocationList, SignedCert, SignedRevocationList};
 use mesh_crypto::DeviceIdentity;
 use mesh_crypto::x25519::{PublicKey, StaticSecret};
@@ -144,6 +144,8 @@ pub struct State {
     renew_now: bool,
     /// DNS du mesh (Contrats v20).
     dns: crate::DnsConfig,
+    /// Préfixe ULA /48 du mesh quand l'IPv6 est actif (Contrats v21) ; `None` : IPv4 seul.
+    ip6: Option<Ipv6Net>,
     /// Réponses DNS relayées (tâches asynchrones), à réécrire dans la TUN par le moteur.
     dns_back: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
     /// Membres du dernier contexte du mesh adopté (noms connus même sans pair établi).
@@ -210,6 +212,15 @@ const WG_INIT_LIMIT_PER_SEC: u64 = 50;
 const RENEW_BACKOFF_MIN: u64 = 5;
 const RENEW_BACKOFF_MAX: u64 = 300;
 
+/// Paquet IP de réponse DNS, dans la famille de la requête.
+fn reply_packet(server: IpAddr, client: IpAddr, sport: u16, payload: &[u8]) -> Vec<u8> {
+    match (server, client) {
+        (IpAddr::V4(s), IpAddr::V4(c)) => crate::dns::build_reply_packet(s, c, sport, payload),
+        (IpAddr::V6(s), IpAddr::V6(c)) => crate::dns::build_reply_packet6(s, c, sport, payload),
+        _ => Vec::new(), // jamais : la famille du client est celle du serveur
+    }
+}
+
 fn is_cookie_reply(d: &[u8]) -> bool {
     d.len() == 64 && d[0] == 3
 }
@@ -238,6 +249,7 @@ impl State {
         let wg_public = PublicKey::from(&wg_secret);
         let authority_cert = cfg.authority_cert;
         let signer = cfg.authority_signer.clone().unwrap_or_else(|| cfg.identity.clone());
+        let ip6 = cfg.ipv6.then(|| mesh_core::ipv6::mesh_prefix(&cfg.mesh.mesh_id));
         let mut st = Self {
             mesh: cfg.mesh,
             node_id: cfg.node_id,
@@ -303,6 +315,7 @@ impl State {
             exit_applied: None,
             renew_now: false,
             dns: cfg.dns,
+            ip6,
             dns_back: None,
             ctx_members: Vec::new(),
         };
@@ -567,16 +580,25 @@ impl State {
     // ------------------------------------------------------------------ TUN
 
     pub fn on_tun<I: PacketIo>(&mut self, pkt: &[u8], out: &mut [u8], io: &mut I) {
-        if pkt.len() < 20 || pkt[0] >> 4 != 4 {
-            return; // IPv6 ignoré (phase 1)
-        }
-        // DNS du mesh (Contrats v20) : intercepté avant la table de routage (la route par défaut d'une sortie l'avalerait).
-        if self.dns.active_ip().is_some_and(|ip| crate::dns::is_dns_packet(pkt, ip)) {
+        let dst: IpAddr = match pkt.first().map(|b| b >> 4) {
+            Some(4) if pkt.len() >= 20 => Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]).into(),
+            // IPv6 (Contrats v21) : en-tête fixe de 40 octets, destination aux octets 24..40.
+            Some(6) if pkt.len() >= 40 && self.ip6.is_some() => {
+                let d: [u8; 16] = pkt[24..40].try_into().expect("16 octets");
+                Ipv6Addr::from(d).into()
+            }
+            _ => return, // IPv6 coupé, ou paquet invalide
+        };
+        // DNS du mesh (Contrats v20, v21) : intercepté avant la table de routage (la route par défaut d'une sortie l'avalerait).
+        if self.dns_targets().is_dns(pkt) {
             self.on_dns(pkt, io);
             return;
         }
-        let dst = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
-        let Some(id) = self.table.lookup(dst) else {
+        let found = match dst {
+            IpAddr::V4(d) => self.table.lookup(d),
+            IpAddr::V6(d) => self.table.lookup6(d),
+        };
+        let Some(id) = found else {
             debug!(%dst, "pas de route");
             return;
         };
@@ -603,21 +625,28 @@ impl State {
         self.dns_back = Some(tx);
     }
 
-    /// Adresse du résolveur à intercepter dans les threads de données (`None` : DNS inactif).
-    pub fn dns_ip(&self) -> Option<Ipv4Addr> {
-        self.dns.active_ip()
+    /// Résolveurs à intercepter dans les threads de données : l'adresse magique IPv4 et, IPv6 actif, `<préfixe>::53`.
+    pub fn dns_targets(&self) -> crate::dns::DnsTargets {
+        let v4 = self.dns.active_ip();
+        let v6 = self.dns.enabled.then(|| self.ip6.as_ref().map(mesh_core::ipv6::dns_ip6)).flatten();
+        crate::dns::DnsTargets { v4, v6 }
+    }
+
+    /// IPv6 d'un nœud du mesh (`None` : IPv6 coupé).
+    fn ip6_of(&self, ip4: Ipv4Addr) -> Option<Ipv6Addr> {
+        self.ip6.as_ref().map(|p| mesh_core::ipv6::node_ip6(p, ip4))
     }
 
     /// Noms connus : soi-même, les pairs et le contexte du mesh, hors révoqués.
     pub fn dns_zone(&self) -> crate::dns::Zone {
         use crate::dns::ZoneEntry;
-        let mut v = vec![ZoneEntry { node_id: self.node_id, name: self.own.name.clone(), ip: self.own.mesh_ip, serial: self.own.serial }];
-        v.extend(self.peers.values().map(|p| ZoneEntry { node_id: p.node_id, name: p.cert.name.clone(), ip: p.cert.mesh_ip, serial: p.cert.serial }));
+        let mut v = vec![ZoneEntry { node_id: self.node_id, name: self.own.name.clone(), ip: self.own.mesh_ip, ip6: self.ip6_of(self.own.mesh_ip), serial: self.own.serial }];
+        v.extend(self.peers.values().map(|p| ZoneEntry { node_id: p.node_id, name: p.cert.name.clone(), ip: p.cert.mesh_ip, ip6: self.ip6_of(p.cert.mesh_ip), serial: p.cert.serial }));
         v.extend(
             self.ctx_members
                 .iter()
                 .filter(|m| !self.crl.is_revoked(&m.node_id))
-                .map(|m| ZoneEntry { node_id: m.node_id, name: m.name.clone(), ip: m.mesh_ip, serial: m.serial }),
+                .map(|m| ZoneEntry { node_id: m.node_id, name: m.name.clone(), ip: m.mesh_ip, ip6: self.ip6_of(m.mesh_ip), serial: m.serial }),
         );
         crate::dns::Zone::build(&self.dns.suffix, v)
     }
@@ -651,18 +680,31 @@ impl State {
     /// Paquet UDP vers le résolveur du mesh : répond depuis la zone, ou relaie (hors suffixe, si autorisé : Android, ou
     /// sortie Internet avec DNS, dont la configuration système n'envoie alors tout qu'à ce résolveur).
     pub fn on_dns<I: PacketIo>(&mut self, pkt: &[u8], io: &mut I) {
-        let Some(dns_ip) = self.dns.active_ip() else { return };
-        let Some(q) = crate::dns::intercept(pkt, dns_ip) else { return };
+        let t = self.dns_targets();
+        // Requête reçue en IPv4 ou en IPv6 (Contrats v21) : la réponse repart dans la même famille.
+        let (server, client, sport, payload): (IpAddr, IpAddr, u16, Vec<u8>) = match pkt.first().map(|b| b >> 4) {
+            Some(4) => {
+                let Some(ip) = t.v4 else { return };
+                let Some(q) = crate::dns::intercept(pkt, ip) else { return };
+                (ip.into(), q.src.into(), q.sport, q.payload)
+            }
+            Some(6) => {
+                let Some(ip) = t.v6 else { return };
+                let Some(q) = crate::dns::intercept6(pkt, ip) else { return };
+                (ip.into(), q.src.into(), q.sport, q.payload)
+            }
+            _ => return,
+        };
         let relay = self.dns.relay || self.exit_dns().is_some();
-        match crate::dns::answer(&self.dns_zone(), &q.payload, relay) {
-            crate::dns::Resolution::Reply(r) => io.tun(&crate::dns::build_reply_packet(dns_ip, q.src, q.sport, &r)),
+        match crate::dns::answer(&self.dns_zone(), &payload, relay) {
+            crate::dns::Resolution::Reply(r) => io.tun(&reply_packet(server, client, sport, &r)),
             crate::dns::Resolution::Ignore => {}
             crate::dns::Resolution::Forward => {
                 let Some(back) = self.dns_back.clone() else { return };
                 let (ups, protect) = self.dns_upstreams();
                 tokio::spawn(async move {
-                    if let Some(r) = crate::dns::forward(&ups, &q.payload, protect).await {
-                        let _ = back.send(crate::dns::build_reply_packet(dns_ip, q.src, q.sport, &r));
+                    if let Some(r) = crate::dns::forward(&ups, &payload, protect).await {
+                        let _ = back.send(reply_packet(server, client, sport, &r));
                     }
                 });
             }
@@ -729,6 +771,7 @@ impl State {
                 return;
             }
         };
+        let peer_ip6 = self.peers.get(&id).and_then(|p| self.ip6_of(p.cert.mesh_ip));
         let Some(peer) = self.peers.get_mut(&id) else { return };
         let ip = src.ip();
         let mut authed = false;
@@ -764,8 +807,15 @@ impl State {
                     }
                     break;
                 }
-                TunnResult::WriteToTunnelV6(..) => {
+                TunnResult::WriteToTunnelV6(pkt, sip) => {
                     authed = true;
+                    // Anti-usurpation IPv6 (Contrats v21) : la seule source admise est l'IPv6 déduite du certificat du pair
+                    // (les routes annoncées restent IPv4) ; IPv6 coupé : paquet ignoré.
+                    if peer_ip6 == Some(sip) {
+                        io.tun(pkt);
+                    } else {
+                        debug!(peer = %id.short(), %sip, "source IPv6 usurpée, paquet rejeté");
+                    }
                     break;
                 }
             }
@@ -1412,11 +1462,13 @@ impl State {
                 entries.push((*n, p.node_id));
             }
         }
-        self.table = RouteTable::from_entries(entries);
+        let v6: Vec<(Ipv6Addr, NodeId)> =
+            self.peers.values().filter_map(|p| self.ip6_of(p.cert.mesh_ip).map(|a| (a, p.node_id))).collect();
+        self.table = RouteTable::from_entries(entries).with_v6(v6);
         let mut dp = Vec::new();
         let mut idx = Vec::new();
         for p in self.peers.values() {
-            dp.push(DataPeer { id: p.node_id, shared: p.shared.clone(), allowed: p.allowed.clone() });
+            dp.push(DataPeer { id: p.node_id, shared: p.shared.clone(), allowed: p.allowed.clone(), ip6: self.ip6_of(p.cert.mesh_ip) });
             idx.push(p.index);
         }
         self.publish.set(DataTable::new(dp, idx, self.table.iter()));
@@ -1678,6 +1730,7 @@ impl State {
                     node_id: p.node_id.to_string(),
                     name: p.cert.name.clone(),
                     mesh_ip: Some(p.cert.mesh_ip),
+                    mesh_ip6: self.ip6_of(p.cert.mesh_ip),
                     endpoint: p.endpoint().filter(|e| !self.relay_addrs.contains_key(e)),
                     path: self.path_of(p.endpoint()).to_string(),
                     state: state.to_string(),
@@ -1706,6 +1759,7 @@ impl State {
             node_id: self.node_id.to_string(),
             node_name: self.own.name.clone(),
             mesh_ip: Some(self.own.mesh_ip),
+            mesh_ip6: self.ip6_of(self.own.mesh_ip),
             listen_port: self.listen_port,
             observed_endpoints: self.observed.clone(),
             local_endpoints: self.local_eps.clone(),
@@ -1738,6 +1792,7 @@ impl State {
             dns_enabled: self.dns.active_ip().is_some(),
             dns_suffix: if self.dns.active_ip().is_some() { self.dns.suffix.clone() } else { String::new() },
             dns_ip: self.dns.active_ip(),
+            dns_ip6: self.dns_targets().v6,
         }
     }
 
@@ -1935,7 +1990,7 @@ mod tests {
                 internal_cidrs: vec![],
                 relay_out: None,
                 exit_offer: None,
-                exit: Default::default(), exit_route_assumed: false, dns: Default::default(),
+                exit: Default::default(), exit_route_assumed: false, dns: Default::default(), ipv6: true,
                 authority_signer: None,
             };
             let st = State::new(cfg, Arc::new(NoRoutes), port, vec![addr]).unwrap();
@@ -2016,6 +2071,137 @@ mod tests {
         // des deux côtés (initiateur et répondeur).
         assert!(s.peers[0].last_handshake_secs.is_some(), "A : last_handshake_secs absent");
         assert!(b.st.status().peers[0].last_handshake_secs.is_some(), "B : last_handshake_secs absent");
+    }
+
+    fn ipv6(src: Ipv6Addr, dst: Ipv6Addr) -> Vec<u8> {
+        let mut p = vec![0u8; 48];
+        p[0] = 0x60;
+        p[4..6].copy_from_slice(&8u16.to_be_bytes());
+        p[6] = 17;
+        p[7] = 64;
+        p[8..24].copy_from_slice(&src.octets());
+        p[24..40].copy_from_slice(&dst.octets());
+        p
+    }
+
+    /// Deux nœuds au handshake établi.
+    fn connected_pair() -> (Node, Node) {
+        let (mut a, mut b) = mk_nodes();
+        let hello = a.st.build_hello(false, None).unwrap();
+        a.io.udp.push((b.addr, hello));
+        pump(&mut a, &mut b);
+        (a, b)
+    }
+
+    #[test]
+    fn ipv6_paquet_route_vers_le_bon_pair() {
+        let (mut a, mut b) = connected_pair();
+        let (ia, ib) = (a.st.ip6_of(Ipv4Addr::new(10, 73, 0, 1)).unwrap(), a.st.ip6_of(Ipv4Addr::new(10, 73, 0, 2)).unwrap());
+        assert_eq!(ia, mesh_core::ipv6::mesh_ip6(&a.st.mesh.mesh_id, Ipv4Addr::new(10, 73, 0, 1)));
+        let mut out = vec![0u8; 65536];
+        let pkt = ipv6(ia, ib);
+        a.st.on_tun(&pkt, &mut out, &mut a.io);
+        pump(&mut a, &mut b);
+        assert_eq!(b.io.tun, vec![pkt], "le paquet IPv6 arrive intact chez le bon pair");
+        // et dans l'autre sens
+        let back = ipv6(ib, ia);
+        b.st.on_tun(&back, &mut out, &mut b.io);
+        pump(&mut a, &mut b);
+        assert_eq!(a.io.tun, vec![back]);
+        // adresse du mesh sans pair, hors mesh, ou IPv6 tronqué : rien ne part
+        a.io.udp.clear();
+        let inconnu = a.st.ip6_of(Ipv4Addr::new(10, 73, 0, 99)).unwrap();
+        a.st.on_tun(&ipv6(ia, inconnu), &mut out, &mut a.io);
+        a.st.on_tun(&ipv6(ia, "2001:db8::1".parse().unwrap()), &mut out, &mut a.io);
+        a.st.on_tun(&ipv6(ia, ib)[..30], &mut out, &mut a.io);
+        assert!(a.io.udp.is_empty());
+        // le statut porte l'IPv6 de soi et des pairs
+        let s = a.st.status();
+        assert_eq!(s.mesh_ip6, Some(ia));
+        assert_eq!(s.peers[0].mesh_ip6, Some(ib));
+    }
+
+    #[test]
+    fn ipv6_source_usurpee_refusee() {
+        let (mut a, mut b) = connected_pair();
+        let (ia, ib) = (a.st.ip6_of(Ipv4Addr::new(10, 73, 0, 1)).unwrap(), a.st.ip6_of(Ipv4Addr::new(10, 73, 0, 2)).unwrap());
+        let mut out = vec![0u8; 65536];
+        // A emet avec la source d'un autre nœud du mesh, d'une adresse hors mesh, et de l'IPv6 de B lui-même
+        for src in [a.st.ip6_of(Ipv4Addr::new(10, 73, 0, 7)).unwrap(), "2001:db8::1".parse().unwrap(), ib] {
+            a.st.on_tun(&ipv6(src, ib), &mut out, &mut a.io);
+            pump(&mut a, &mut b);
+        }
+        assert!(b.io.tun.is_empty(), "aucune source usurpée n'atteint la TUN de B");
+        // une source valide passe toujours
+        a.st.on_tun(&ipv6(ia, ib), &mut out, &mut a.io);
+        pump(&mut a, &mut b);
+        assert_eq!(b.io.tun.len(), 1);
+    }
+
+    #[test]
+    fn ipv6_coupe_reste_en_ipv4_seul() {
+        let (mut a, mut b) = connected_pair();
+        let (ia, ib) = (a.st.ip6_of(Ipv4Addr::new(10, 73, 0, 1)).unwrap(), a.st.ip6_of(Ipv4Addr::new(10, 73, 0, 2)).unwrap());
+        let mut out = vec![0u8; 65536];
+        // B coupe l'IPv6 : il refuse les paquets IPv6 reçus (source valide) mais garde l'IPv4
+        b.st.ip6 = None;
+        a.st.on_tun(&ipv6(ia, ib), &mut out, &mut a.io);
+        pump(&mut a, &mut b);
+        assert!(b.io.tun.is_empty());
+        let v4 = ipv4(Ipv4Addr::new(10, 73, 0, 1), Ipv4Addr::new(10, 73, 0, 2));
+        a.st.on_tun(&v4, &mut out, &mut a.io);
+        pump(&mut a, &mut b);
+        assert_eq!(b.io.tun, vec![v4]);
+        // A coupe aussi : plus rien d'IPv6 à émettre, statut sans adresse
+        a.st.ip6 = None;
+        a.io.udp.clear();
+        a.st.on_tun(&ipv6(ia, ib), &mut out, &mut a.io);
+        assert!(a.io.udp.is_empty());
+        assert_eq!(a.st.status().mesh_ip6, None);
+        assert_eq!(a.st.status().dns_ip6, None);
+    }
+
+    #[test]
+    fn dns_aaaa_en_ipv6_sur_la_tun() {
+        let (mut a, _b, _auth, mesh) = mk_full(None);
+        let dns_ip = mesh_core::dns::dns_ip(&mesh.address_space).unwrap();
+        a.st.dns = crate::DnsConfig { enabled: true, ip: Some(dns_ip), suffix: "t.mesh".into(), ..Default::default() };
+        let dns6 = mesh_core::ipv6::dns_ip6(a.st.ip6.as_ref().unwrap());
+        assert_eq!(a.st.status().dns_ip6, Some(dns6));
+        let me = a.st.ip6_of(Ipv4Addr::new(10, 73, 0, 1)).unwrap();
+        // requête AAAA du nœud lui-même, reçue en IPv6 sur l'adresse magique `<préfixe>::53`
+        let mut q = vec![0xAB, 0xCD, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        for l in ["N1", "t", "mesh"] {
+            q.push(l.len() as u8);
+            q.extend_from_slice(l.as_bytes());
+        }
+        q.extend_from_slice(&[0, 0, 28, 0, 1]);
+        let mut pkt = crate::dns::build_reply_packet6(me, dns6, 53, &q);
+        pkt[40..42].copy_from_slice(&40002u16.to_be_bytes());
+        let mut out = vec![0u8; 2048];
+        a.st.on_tun(&pkt, &mut out, &mut a.io);
+        assert!(a.io.udp.is_empty(), "rien ne part vers un pair");
+        assert_eq!(a.io.tun.len(), 1);
+        let r = &a.io.tun[0];
+        assert_eq!(r[0] >> 4, 6, "réponse en IPv6");
+        assert_eq!(&r[8..24], &dns6.octets());
+        assert_eq!(&r[24..40], &me.octets());
+        assert_eq!(&r[42..44], &40002u16.to_be_bytes());
+        assert_eq!(&r[r.len() - 16..], &me.octets(), "AAAA : l'IPv6 du nœud");
+        // la même requête A reçue en IPv6 donne l'IPv4
+        let mut qa = q.clone();
+        let n = qa.len();
+        qa[n - 4..n - 2].copy_from_slice(&1u16.to_be_bytes());
+        let mut pkt = crate::dns::build_reply_packet6(me, dns6, 53, &qa);
+        pkt[40..42].copy_from_slice(&40003u16.to_be_bytes());
+        a.io.tun.clear();
+        a.st.on_tun(&pkt, &mut out, &mut a.io);
+        assert_eq!(&a.io.tun[0][a.io.tun[0].len() - 4..], &[10, 73, 0, 1]);
+        // DNS ou IPv6 coupé : plus d'interception
+        a.io.tun.clear();
+        a.st.ip6 = None;
+        a.st.on_tun(&pkt, &mut out, &mut a.io);
+        assert!(a.io.tun.is_empty() && a.io.udp.is_empty());
     }
 
     struct RecPersist(std::sync::Mutex<Vec<String>>);
@@ -2210,7 +2396,7 @@ mod tests {
             announce_relay_url: None,
             authority_cert,
             internal_cidrs: vec![],
-            relay_out: None, exit_offer: None, exit: Default::default(), exit_route_assumed: false, dns: Default::default(),
+            relay_out: None, exit_offer: None, exit: Default::default(), exit_route_assumed: false, dns: Default::default(), ipv6: true,
             authority_signer: None,
         };
         let st = State::new(cfg, Arc::new(NoRoutes), 1000, vec![addr]).unwrap();
@@ -2668,7 +2854,7 @@ mod tests {
             mesh: mesh.clone(), node_id: nid, identity: Arc::new(id), wg,
             cert: mesh_crypto::sign_cert(&auth, &cert).unwrap(), seeds: vec![], persistent_keepalive: 0,
             status_file: None, admission: None, revocations: Some(crl(&auth, &mesh, 1, &[nid])),
-            persist: None, commands: None, relay_url: None, announce_relay_url: None, authority_cert: None, internal_cidrs: vec![], relay_out: None, authority_signer: None, exit_offer: None, exit: Default::default(), exit_route_assumed: false, dns: Default::default(),
+            persist: None, commands: None, relay_url: None, announce_relay_url: None, authority_cert: None, internal_cidrs: vec![], relay_out: None, authority_signer: None, exit_offer: None, exit: Default::default(), exit_route_assumed: false, dns: Default::default(), ipv6: true,
         };
         let st = State::new(cfg, Arc::new(NoRoutes), 1, vec![]).unwrap();
         assert_eq!(st.self_revoked(), Some("test"));

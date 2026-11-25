@@ -1,7 +1,7 @@
 //! Chemin rapide Linux : voir `pump/mod.rs`.
 
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,7 +34,7 @@ impl Pump {
         udp: Arc<UdpSocket>,
         publish: Arc<Publish>,
         ev: mpsc::Sender<Event>,
-        dns_ip: Option<Ipv4Addr>,
+        dns: crate::dns::DnsTargets,
     ) -> io::Result<Pump> {
         let fd = udp.as_raw_fd();
         let no_gso = std::env::var_os("RUST_MESH_NO_GSO").is_some();
@@ -50,7 +50,7 @@ impl Pump {
             handles.push(
                 std::thread::Builder::new()
                     .name("mesh-tx".into())
-                    .spawn(move || tx_loop(&tun, &udp, publish, &ev, &stop, slot, gso, dns_ip))?,
+                    .spawn(move || tx_loop(&tun, &udp, publish, &ev, &stop, slot, gso, dns))?,
             );
         }
         {
@@ -87,7 +87,7 @@ fn tx_loop(
     stop: &AtomicBool,
     slot: usize,
     gso: bool,
-    dns_ip: Option<Ipv4Addr>,
+    dns: crate::dns::DnsTargets,
 ) {
     let sync = std::ops::Deref::deref(tun);
     let mut reader = Reader::new(publish);
@@ -122,16 +122,29 @@ fn tx_loop(
             let mut cur: Option<(usize, std::sync::MutexGuard<'_, Tunn>, Option<SocketAddr>)> = None;
             for i in 0..n {
                 let pkt = &bufs[i][..sizes[i]];
-                if pkt.len() < 20 || pkt[0] >> 4 != 4 {
-                    continue; // IPv6 ignoré (phase 1)
-                }
-                let dst = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
-                // DNS du mesh (Contrats v20) : transmis au thread de contrôle avant la table (la route par défaut d'une sortie l'avalerait).
-                if dns_ip == Some(dst) && crate::dns::is_dns_packet(pkt, dst) {
-                    let _ = ev.try_send(Event::Dns(pkt.to_vec()));
-                    continue;
-                }
-                let Some(pi) = table.lookup(dst) else { continue };
+                // IPv4 et IPv6 (Contrats v21) par le même chemin : seule la recherche de la destination diffère.
+                let pi = match pkt.first().map(|b| b >> 4) {
+                    Some(4) if pkt.len() >= 20 => {
+                        let dst = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
+                        // DNS du mesh (Contrats v20) : transmis au thread de contrôle avant la table (la route par défaut d'une sortie l'avalerait).
+                        if dns.v4 == Some(dst) && crate::dns::is_dns_packet(pkt, dst) {
+                            let _ = ev.try_send(Event::Dns(pkt.to_vec()));
+                            continue;
+                        }
+                        table.lookup(dst)
+                    }
+                    Some(6) if pkt.len() >= 40 => {
+                        let d: [u8; 16] = pkt[24..40].try_into().expect("16 octets");
+                        let dst = Ipv6Addr::from(d);
+                        if dns.v6 == Some(dst) && crate::dns::is_dns_packet6(pkt, dst) {
+                            let _ = ev.try_send(Event::Dns(pkt.to_vec()));
+                            continue;
+                        }
+                        table.lookup6(dst)
+                    }
+                    _ => continue,
+                };
+                let Some(pi) = pi else { continue };
                 if cur.as_ref().map(|c| c.0) != Some(pi) {
                     drop(cur.take());
                     let sh = &table.peers[pi].shared;
@@ -245,7 +258,16 @@ impl Rx<'_> {
                         self.k += 1;
                     }
                 }
-                TunnResult::WriteToTunnelV6(..) | TunnResult::Done => authed = Some(pi),
+                TunnResult::WriteToTunnelV6(p, sip) => {
+                    authed = Some(pi);
+                    // Anti-usurpation IPv6 (Contrats v21) : seule source admise, l'IPv6 déduite du certificat du pair.
+                    if table.peers[pi].ip6 == Some(sip) {
+                        let m = p.len();
+                        self.outs[kk].truncate(OFF + m);
+                        self.k += 1;
+                    }
+                }
+                TunnResult::Done => authed = Some(pi),
                 TunnResult::WriteToNetwork(x) => {
                     authed = Some(pi);
                     let _ = self.udp.try_send_to(x, src);

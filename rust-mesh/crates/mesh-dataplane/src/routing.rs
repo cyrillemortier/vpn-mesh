@@ -1,6 +1,7 @@
 //! Table de routage (plus long préfixe) et allowed IPs.
 
-use std::net::Ipv4Addr;
+use std::collections::HashMap;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use ipnet::Ipv4Net;
 use mesh_core::{MemberCert, NodeId};
@@ -23,6 +24,8 @@ pub fn ip_allowed(allowed: &[Ipv4Net], ip: Ipv4Addr) -> bool {
 #[derive(Default, Debug, Clone)]
 pub struct RouteTable {
     entries: Vec<(Ipv4Net, NodeId)>,
+    /// IPv6 du mesh (Contrats v21) : une adresse (/128) par pair, déduite de son IPv4 ; pas de route IPv6 annoncée.
+    v6: HashMap<Ipv6Addr, NodeId>,
 }
 
 impl RouteTable {
@@ -33,7 +36,17 @@ impl RouteTable {
                 .then(a.1.cmp(&b.1))
                 .then(a.0.cmp(&b.0))
         });
-        Self { entries }
+        Self { entries, v6: HashMap::new() }
+    }
+
+    /// Ajoute les adresses IPv6 des pairs.
+    pub fn with_v6(mut self, v6: impl IntoIterator<Item = (Ipv6Addr, NodeId)>) -> Self {
+        self.v6 = v6.into_iter().collect();
+        self
+    }
+
+    pub fn lookup6(&self, ip: Ipv6Addr) -> Option<NodeId> {
+        self.v6.get(&ip).copied()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (Ipv4Net, NodeId)> + '_ {
@@ -81,6 +94,17 @@ mod tests {
         assert_eq!(t.lookup("192.168.2.5".parse().unwrap()), Some(a));
         assert_eq!(t.lookup("10.73.0.2".parse().unwrap()), Some(a));
         assert_eq!(t.lookup("8.8.8.8".parse().unwrap()), None);
+    }
+
+    #[test]
+    fn route_ipv6_par_adresse() {
+        let (a, b) = (NodeId([1; 16]), NodeId([2; 16]));
+        let (ia, ib): (Ipv6Addr, Ipv6Addr) = ("fd00::a49:2".parse().unwrap(), "fd00::a49:3".parse().unwrap());
+        let t = RouteTable::default().with_v6([(ia, a), (ib, b)]);
+        assert_eq!(t.lookup6(ia), Some(a));
+        assert_eq!(t.lookup6(ib), Some(b));
+        assert_eq!(t.lookup6("fd00::a49:4".parse().unwrap()), None);
+        assert_eq!(t.lookup6("2001:db8::1".parse().unwrap()), None, "pas de route par défaut IPv6");
     }
 
     #[test]

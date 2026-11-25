@@ -6,7 +6,7 @@
 | --- | --- |
 | Ce qui a changé, version par version | [CHANGELOG.md](CHANGELOG.md) |
 | Les décisions d'architecture | ADR [infra-0037](https://archi.priv.mortier.live/) (rust-mesh), infra-0038 (portail et relais par le tunnel), infra-0039 (réplicas, FROST, nom public par mesh), infra-0040 (fédération, Keycloak optionnel) |
-| Les protocoles et formats (v1 à v20) | [rust-mesh/docs/CONTRACTS.md](rust-mesh/docs/CONTRACTS.md) |
+| Les protocoles et formats (v1 à v21) | [rust-mesh/docs/CONTRACTS.md](rust-mesh/docs/CONTRACTS.md) |
 | Le journal technique (choix, tests, mesures) | [rust-mesh/PROGRESS.md](rust-mesh/PROGRESS.md) |
 | Toute la documentation | [rust-mesh/docs/README.md](rust-mesh/docs/README.md) |
 
@@ -96,7 +96,8 @@ xychart-beta
 | L6 | Mesh créé depuis l'application mobile (un votant, réglages du mesh dans l'app) | — |
 | L7 | Enrôlement par Bluetooth LE (Android) : l'invitant annonce le lien, le nouvel appareil scanne et rejoint, code de vérification à 4 chiffres (contrats v19) | 🟡 code (0.6.4), essai entre deux appareils à faire |
 | L8 | DNS mesh (`<nom>.<suffixe>`, résolveur dans le moteur, activable par mesh et par appareil, contrats v20) | 🟡 code (0.7.0), essai sur appareils à faire |
-| L9 | IPv6 par le nœud de sortie, nœud de sortie Windows/macOS | — |
+| L9 | IPv6 dans le mesh (adresse ULA déduite du `mesh_id`, routage, AAAA, interface sur chaque OS, contrats v21) | 🟡 code (0.7.0), essai sur appareils à faire |
+| L9 (suite) | IPv6 vers Internet par le nœud de sortie (NAT66), nœud de sortie Windows/macOS | — |
 | L9 | Data plane multi-cœurs (P1.3, ≥ 5 Gbit/s), lots Windows/macOS/Android | — |
 | L10 | Durcissement : fuzzing du protocole, tests de partition, SBOM, binaires signés, macOS testé sur un vrai Mac | — |
 

@@ -1,11 +1,11 @@
 //! DNS du mesh (Contrats v20) : résolveur intégré au moteur, sans socket au port 53.
 //!
-//! Le moteur reconnaît sur la TUN les paquets UDP/IPv4 à destination de l'adresse « magique » (`mesh_core::dns::dns_ip`) port 53,
+//! Le moteur reconnaît sur la TUN les paquets UDP/IPv4 (et UDP/IPv6, Contrats v21) à destination de l'adresse « magique » (`mesh_core::dns::dns_ip`) port 53,
 //! construit la réponse et la réécrit dans la TUN (même code sur Linux, Windows, macOS et Android).
 //! Ce module est de la logique pure (encodage DNS, paquets IP/UDP), sans E/S, sauf [`forward`] (relais Android).
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use mesh_core::NodeId;
@@ -18,6 +18,7 @@ pub const FORWARD_TIMEOUT: Duration = Duration::from_secs(3);
 pub const FALLBACK_UPSTREAM: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
 
 const TYPE_A: u16 = 1;
+const TYPE_AAAA: u16 = 28;
 const TYPE_ANY: u16 = 255;
 const CLASS_IN: u16 = 1;
 const RCODE_NXDOMAIN: u8 = 3;
@@ -53,6 +54,8 @@ pub struct ZoneEntry {
     pub node_id: NodeId,
     pub name: String,
     pub ip: Ipv4Addr,
+    /// IPv6 du nœud dans le mesh (Contrats v21) ; `None` : IPv6 coupé, les AAAA restent vides.
+    pub ip6: Option<Ipv6Addr>,
     pub serial: u64,
 }
 
@@ -60,7 +63,7 @@ pub struct ZoneEntry {
 #[derive(Clone, Debug, Default)]
 pub struct Zone {
     pub suffix: String,
-    names: HashMap<String, Ipv4Addr>,
+    names: HashMap<String, (Ipv4Addr, Option<Ipv6Addr>)>,
 }
 
 impl Zone {
@@ -88,11 +91,16 @@ impl Zone {
                 }
             }
         }
-        Self { suffix: suffix.to_string(), names: best.into_iter().map(|(k, v)| (k, v.ip)).collect() }
+        Self { suffix: suffix.to_string(), names: best.into_iter().map(|(k, v)| (k, (v.ip, v.ip6))).collect() }
     }
 
     pub fn lookup(&self, fqdn: &str) -> Option<Ipv4Addr> {
-        self.names.get(fqdn).copied()
+        self.names.get(fqdn).map(|n| n.0)
+    }
+
+    /// IPv6 du nom (`None` : nom inconnu ou IPv6 coupé).
+    pub fn lookup6(&self, fqdn: &str) -> Option<Ipv6Addr> {
+        self.names.get(fqdn).and_then(|n| n.1)
     }
 
     pub fn len(&self) -> usize {
@@ -171,7 +179,7 @@ pub fn parse_query(msg: &[u8]) -> Option<Question> {
 }
 
 /// Encode une réponse : en-tête, la question recopiée, au plus un enregistrement A.
-fn encode_reply(msg: &[u8], q: &Question, rcode: u8, a: Option<Ipv4Addr>, authoritative: bool) -> Vec<u8> {
+fn encode_reply(msg: &[u8], q: &Question, rcode: u8, rdata: Option<IpAddr>, authoritative: bool) -> Vec<u8> {
     let opcode = q.flags & 0x7800;
     let rd = q.flags & 0x0100;
     let aa = if authoritative { 0x0400 } else { 0 };
@@ -180,16 +188,20 @@ fn encode_reply(msg: &[u8], q: &Question, rcode: u8, a: Option<Ipv4Addr>, author
     out.extend_from_slice(&q.id.to_be_bytes());
     out.extend_from_slice(&flags.to_be_bytes());
     out.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
-    out.extend_from_slice(&u16::from(a.is_some()).to_be_bytes()); // ANCOUNT
+    out.extend_from_slice(&u16::from(rdata.is_some()).to_be_bytes()); // ANCOUNT
     out.extend_from_slice(&[0; 4]); // NSCOUNT, ARCOUNT
     out.extend_from_slice(&msg[12..q.end]);
-    if let Some(ip) = a {
+    if let Some(ip) = rdata {
+        let (ty, raw): (u16, Vec<u8>) = match ip {
+            IpAddr::V4(a) => (TYPE_A, a.octets().to_vec()),
+            IpAddr::V6(a) => (TYPE_AAAA, a.octets().to_vec()),
+        };
         out.extend_from_slice(&[0xC0, 0x0C]); // nom : pointeur vers la question
-        out.extend_from_slice(&TYPE_A.to_be_bytes());
+        out.extend_from_slice(&ty.to_be_bytes());
         out.extend_from_slice(&CLASS_IN.to_be_bytes());
         out.extend_from_slice(&TTL_SECS.to_be_bytes());
-        out.extend_from_slice(&4u16.to_be_bytes());
-        out.extend_from_slice(&ip.octets());
+        out.extend_from_slice(&(raw.len() as u16).to_be_bytes());
+        out.extend_from_slice(&raw);
     }
     out
 }
@@ -219,8 +231,9 @@ pub fn answer(zone: &Zone, msg: &[u8], relay: bool) -> Resolution {
     }
     let reply = match zone.lookup(&q.name) {
         None => encode_reply(msg, &q, RCODE_NXDOMAIN, None, true),
-        // IPv6 viendra plus tard : AAAA (et tout autre type) = réponse vide NOERROR, le nom existe.
-        Some(ip) if q.qtype == TYPE_A || q.qtype == TYPE_ANY => encode_reply(msg, &q, 0, Some(ip), true),
+        Some(ip) if q.qtype == TYPE_A || q.qtype == TYPE_ANY => encode_reply(msg, &q, 0, Some(ip.into()), true),
+        // AAAA (Contrats v21) : l'IPv6 du nœud ; sans IPv6 (coupé), et pour tout autre type : réponse vide NOERROR, le nom existe.
+        Some(_) if q.qtype == TYPE_AAAA => encode_reply(msg, &q, 0, zone.lookup6(&q.name).map(IpAddr::V6), true),
         Some(_) => encode_reply(msg, &q, 0, None, true),
     };
     Resolution::Reply(reply)
@@ -271,6 +284,99 @@ fn parse_udp(pkt: &[u8], dns_ip: Ipv4Addr) -> Option<(Ipv4Addr, u16, &[u8])> {
         return None;
     }
     Some((Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]), u16::from_be_bytes([udp[0], udp[1]]), &udp[8..ulen]))
+}
+
+/// Résolveur(s) à intercepter sur la TUN : adresse magique IPv4 et, si l'IPv6 est actif, `<préfixe>::53` (Contrats v21).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DnsTargets {
+    pub v4: Option<Ipv4Addr>,
+    pub v6: Option<Ipv6Addr>,
+}
+
+impl DnsTargets {
+    /// Le paquet IP (v4 ou v6) est-il une requête UDP vers un des résolveurs ? (test rapide, sans copie)
+    pub fn is_dns(&self, pkt: &[u8]) -> bool {
+        match pkt.first().map(|b| b >> 4) {
+            Some(4) => self.v4.is_some_and(|ip| is_dns_packet(pkt, ip)),
+            Some(6) => self.v6.is_some_and(|ip| is_dns_packet6(pkt, ip)),
+            _ => false,
+        }
+    }
+
+    /// Aucun résolveur actif.
+    pub fn is_empty(&self) -> bool {
+        self.v4.is_none() && self.v6.is_none()
+    }
+}
+
+/// Requête UDP/IPv6 interceptée sur la TUN (Contrats v21).
+#[derive(Debug, PartialEq, Eq)]
+pub struct UdpQuery6 {
+    pub src: Ipv6Addr,
+    pub sport: u16,
+    pub payload: Vec<u8>,
+}
+
+/// Le paquet est-il un UDP/IPv6 vers `dns_ip` port 53 ?
+pub fn is_dns_packet6(pkt: &[u8], dns_ip: Ipv6Addr) -> bool {
+    parse_udp6(pkt, dns_ip).is_some()
+}
+
+/// UDP/IPv6 sans en-tête d'extension (le prochain en-tête est UDP) ; les autres paquets ne sont pas interceptés.
+fn parse_udp6(pkt: &[u8], dns_ip: Ipv6Addr) -> Option<(Ipv6Addr, u16, &[u8])> {
+    if pkt.len() < 48 || pkt[0] >> 4 != 6 || pkt[6] != 17 {
+        return None;
+    }
+    let dst: [u8; 16] = pkt[24..40].try_into().ok()?;
+    if Ipv6Addr::from(dst) != dns_ip {
+        return None;
+    }
+    let plen = usize::from(u16::from_be_bytes([pkt[4], pkt[5]]));
+    if plen < 8 || 40 + plen > pkt.len() {
+        return None;
+    }
+    let udp = &pkt[40..40 + plen];
+    if u16::from_be_bytes([udp[2], udp[3]]) != 53 {
+        return None;
+    }
+    let ulen = usize::from(u16::from_be_bytes([udp[4], udp[5]]));
+    if ulen < 8 || ulen > udp.len() {
+        return None;
+    }
+    let src: [u8; 16] = pkt[8..24].try_into().ok()?;
+    Some((Ipv6Addr::from(src), u16::from_be_bytes([udp[0], udp[1]]), &udp[8..ulen]))
+}
+
+/// Extrait la requête DNS d'un paquet UDP/IPv6 vers `dns_ip:53`.
+pub fn intercept6(pkt: &[u8], dns_ip: Ipv6Addr) -> Option<UdpQuery6> {
+    let (src, sport, payload) = parse_udp6(pkt, dns_ip)?;
+    Some(UdpQuery6 { src, sport, payload: payload.to_vec() })
+}
+
+/// Paquet IPv6/UDP de réponse `dns_ip:53 -> dst:dport`, somme UDP calculée avec la pseudo-en-tête IPv6 (obligatoire en IPv6).
+pub fn build_reply_packet6(dns_ip: Ipv6Addr, dst: Ipv6Addr, dport: u16, payload: &[u8]) -> Vec<u8> {
+    let ulen = 8 + payload.len();
+    let mut p = Vec::with_capacity(40 + ulen);
+    p.extend_from_slice(&[0x60, 0, 0, 0]);
+    p.extend_from_slice(&(ulen as u16).to_be_bytes());
+    p.extend_from_slice(&[17, 64]); // prochain en-tête UDP, limite de sauts
+    p.extend_from_slice(&dns_ip.octets());
+    p.extend_from_slice(&dst.octets());
+    p.extend_from_slice(&53u16.to_be_bytes());
+    p.extend_from_slice(&dport.to_be_bytes());
+    p.extend_from_slice(&(ulen as u16).to_be_bytes());
+    p.extend_from_slice(&[0, 0]);
+    p.extend_from_slice(payload);
+    let mut s = csum_add(0, &dns_ip.octets());
+    s = csum_add(s, &dst.octets());
+    s += ulen as u32 + 17; // longueur UDP (32 bits) et prochain en-tête
+    s = csum_add(s, &p[40..]);
+    let mut u = csum_fold(s);
+    if u == 0 {
+        u = 0xFFFF;
+    }
+    p[46..48].copy_from_slice(&u.to_be_bytes());
+    p
 }
 
 /// Extrait la requête DNS d'un paquet UDP/IPv4 vers `dns_ip:53`.
@@ -372,7 +478,7 @@ mod tests {
     const DNS_IP: Ipv4Addr = Ipv4Addr::new(10, 73, 255, 254);
 
     fn entry(n: u8, name: &str, ip: &str, serial: u64) -> ZoneEntry {
-        ZoneEntry { node_id: NodeId([n; 16]), name: name.into(), ip: ip.parse().unwrap(), serial }
+        ZoneEntry { node_id: NodeId([n; 16]), name: name.into(), ip: ip.parse().unwrap(), ip6: Some(mesh_core::ipv6::mesh_ip6(&mesh_core::MeshId([9; 16]), ip.parse().unwrap())), serial }
     }
 
     fn zone() -> Zone {
@@ -427,9 +533,28 @@ mod tests {
     }
 
     #[test]
+    fn reponse_aaaa() {
+        let r = reply(answer(&zone(), &query("Latitude7330.Homelab.Mesh", 28), false));
+        assert_eq!((rcode(&r), ancount(&r)), (0, 1));
+        let want = mesh_core::ipv6::mesh_ip6(&mesh_core::MeshId([9; 16]), Ipv4Addr::new(10, 73, 0, 2));
+        let n = r.len();
+        assert_eq!(&r[n - 16..], &want.octets());
+        assert_eq!(&r[n - 18..n - 16], &[0, 16], "RDLENGTH 16");
+        assert_eq!(&r[n - 26..n - 24], &[0, 28], "TYPE AAAA");
+        // la requête A du même nom reste en IPv4
+        let a = reply(answer(&zone(), &query("latitude7330.homelab.mesh", 1), false));
+        assert_eq!(&a[a.len() - 4..], &[10, 73, 0, 2]);
+    }
+
+    #[test]
     fn aaaa_vide_noerror() {
-        let r = reply(answer(&zone(), &query("latitude7330.homelab.mesh", 28), false));
+        // IPv6 coupé : le nom existe, la réponse AAAA est vide
+        let mut e = entry(1, "Latitude7330", "10.73.0.2", 5);
+        e.ip6 = None;
+        let z = Zone::build("homelab.mesh", vec![e]);
+        let r = reply(answer(&z, &query("latitude7330.homelab.mesh", 28), false));
         assert_eq!((rcode(&r), ancount(&r)), (0, 0));
+        assert_eq!(z.lookup6("latitude7330.homelab.mesh"), None);
         // un nom inconnu reste NXDOMAIN quel que soit le type
         let r = reply(answer(&zone(), &query("inconnu.homelab.mesh", 28), false));
         assert_eq!(rcode(&r), 3);
@@ -553,6 +678,45 @@ mod tests {
             let _ = intercept(&pkt[..cut], DNS_IP);
         }
         assert!(intercept(&[0x60; 40], DNS_IP).is_none(), "IPv6");
+    }
+
+    #[test]
+    fn interception_et_reponse_ipv6() {
+        let p = mesh_core::ipv6::mesh_prefix(&mesh_core::MeshId([9; 16]));
+        let dns6 = mesh_core::ipv6::dns_ip6(&p);
+        let client = mesh_core::ipv6::node_ip6(&p, Ipv4Addr::new(10, 73, 0, 2));
+        let q = query("latitude7330.homelab.mesh", 28);
+        let mut pkt = build_reply_packet6(client, dns6, 53, &q);
+        pkt[40..42].copy_from_slice(&40000u16.to_be_bytes());
+        let t = DnsTargets { v4: Some(DNS_IP), v6: Some(dns6) };
+        assert!(t.is_dns(&pkt) && is_dns_packet6(&pkt, dns6));
+        assert!(!DnsTargets { v4: Some(DNS_IP), v6: None }.is_dns(&pkt), "IPv6 coupé : pas d'interception");
+        let uq = intercept6(&pkt, dns6).expect("interceptée");
+        assert_eq!((uq.src, uq.sport), (client, 40000));
+        assert_eq!(uq.payload, q);
+        let r = reply(answer(&zone(), &uq.payload, false));
+        let out = build_reply_packet6(dns6, uq.src, uq.sport, &r);
+        // somme UDP : pseudo-en-tête IPv6 (source, destination, longueur 32 bits, prochain en-tête)
+        let ulen = u32::from(u16::from_be_bytes([out[4], out[5]]));
+        let mut s = csum_add(0, &out[8..40]);
+        s += ulen + 17;
+        s = csum_add(s, &out[40..]);
+        assert_eq!(csum_fold(s), 0, "somme UDP IPv6");
+        assert_eq!(&out[8..24], &dns6.octets());
+        assert_eq!(&out[24..40], &client.octets());
+        assert_eq!(&out[40..42], &53u16.to_be_bytes());
+        assert_eq!(&out[48..], &r[..]);
+        assert_eq!(ancount(&r), 1, "AAAA répondue");
+        // autres destinations, ports, protocoles, troncatures : jamais de panique, pas d'interception
+        let other = build_reply_packet6(client, mesh_core::ipv6::node_ip6(&p, Ipv4Addr::new(10, 73, 0, 3)), 53, &q);
+        assert!(intercept6(&other, dns6).is_none());
+        let mut tcp = pkt.clone();
+        tcp[6] = 6;
+        assert!(intercept6(&tcp, dns6).is_none());
+        for cut in 0..pkt.len() {
+            let _ = intercept6(&pkt[..cut], dns6);
+        }
+        assert!(intercept6(&ip_packet(DNS_IP, 53, &q), dns6).is_none(), "IPv4");
     }
 
     #[test]

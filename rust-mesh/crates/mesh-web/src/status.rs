@@ -1,7 +1,7 @@
 //! Page de statut du nœud (lecture seule), servie sur l'IP mesh : `GET /`, `GET /api/status`.
 //! Seuls les clients dont l'IP source appartient au CIDR du mesh sont acceptés (403 sinon).
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use axum::extract::{ConnectInfo, Request, State};
@@ -30,6 +30,8 @@ pub struct PeerDto {
     pub node_id: String,
     pub name: String,
     pub mesh_ip: Option<Ipv4Addr>,
+    /// IPv6 du pair dans le mesh (Contrats v21).
+    pub mesh_ip6: Option<Ipv6Addr>,
     pub endpoint: Option<String>,
     /// `lan`, `internet` ou `inconnu`.
     pub path: String,
@@ -51,6 +53,8 @@ pub struct StatusDto {
     pub node_id: String,
     pub node_name: String,
     pub mesh_ip: Option<Ipv4Addr>,
+    /// IPv6 de ce nœud dans le mesh (Contrats v21) ; absente si l'IPv6 est coupé.
+    pub mesh_ip6: Option<Ipv6Addr>,
     pub listen_port: u16,
     pub updated_at: u64,
     pub crl_version: u64,
@@ -79,6 +83,7 @@ pub fn to_dto(s: &Status) -> StatusDto {
         node_id: s.node_id.clone(),
         node_name: s.node_name.clone(),
         mesh_ip: s.mesh_ip,
+        mesh_ip6: s.mesh_ip6,
         listen_port: s.listen_port,
         updated_at: s.updated_at,
         crl_version: s.crl_version,
@@ -100,6 +105,7 @@ pub fn to_dto(s: &Status) -> StatusDto {
                 node_id: p.node_id.clone(),
                 name: p.name.clone(),
                 mesh_ip: p.mesh_ip,
+                mesh_ip6: p.mesh_ip6,
                 endpoint: p.endpoint.map(|e| e.to_string()),
                 path: if p.path.is_empty() { path_kind(p.endpoint).to_string() } else { p.path.clone() },
                 state: p.state.clone(),

@@ -10,6 +10,7 @@ use ipnet::Ipv4Net;
 use mesh_dataplane::{ExitRouting, RouteSink};
 
 pub mod dns;
+pub mod ipv6;
 pub use dns::MeshDns;
 
 #[cfg(target_os = "android")]

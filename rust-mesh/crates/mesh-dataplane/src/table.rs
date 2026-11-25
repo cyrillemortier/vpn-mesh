@@ -3,7 +3,7 @@
 //! allowed IPs, index) ; les threads de données le relisent une fois par lot (compteur de version).
 
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -16,6 +16,8 @@ pub struct DataPeer {
     pub id: NodeId,
     pub shared: Arc<Shared>,
     pub allowed: Vec<Ipv4Net>,
+    /// IPv6 du pair dans le mesh (Contrats v21) : seule source IPv6 acceptée de ce pair ; `None` si l'IPv6 est coupé.
+    pub ip6: Option<Ipv6Addr>,
 }
 
 #[derive(Default)]
@@ -24,6 +26,8 @@ pub struct DataTable {
     /// (préfixe, index dans `peers`), plus long préfixe d'abord.
     routes: Vec<(Ipv4Net, usize)>,
     by_index: HashMap<u32, usize>,
+    /// IPv6 du mesh -> index dans `peers`.
+    v6: HashMap<Ipv6Addr, usize>,
 }
 
 impl DataTable {
@@ -35,11 +39,16 @@ impl DataTable {
         let by_id: HashMap<NodeId, usize> = peers.iter().enumerate().map(|(i, p)| (p.id, i)).collect();
         let routes = routes.filter_map(|(n, id)| by_id.get(&id).map(|i| (n, *i))).collect();
         let by_index = indices.into_iter().enumerate().map(|(i, x)| (x, i)).collect();
-        Self { peers, routes, by_index }
+        let v6 = peers.iter().enumerate().filter_map(|(i, p)| p.ip6.map(|a| (a, i))).collect();
+        Self { peers, routes, by_index, v6 }
     }
 
     pub fn lookup(&self, dst: Ipv4Addr) -> Option<usize> {
         self.routes.iter().find(|(n, _)| n.contains(&dst)).map(|(_, i)| *i)
+    }
+
+    pub fn lookup6(&self, dst: Ipv6Addr) -> Option<usize> {
+        self.v6.get(&dst).copied()
     }
 
     pub fn by_index(&self, idx: u32) -> Option<usize> {

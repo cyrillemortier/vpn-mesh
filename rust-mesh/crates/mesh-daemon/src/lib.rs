@@ -353,6 +353,18 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
         let ifname = tun.name().context("nom de l'interface")?;
         let if_index = tun.if_index().unwrap_or(0);
         info!("interface {ifname}, IP {}", cert.mesh_ip);
+        // IPv6 du mesh (Contrats v21) : adresse ULA /64 sur l'interface ; IPv6 désactivé sur la machine ou commande en échec :
+        // avertissement et IPv4 seul (le moteur ne route alors pas l'IPv6).
+        let ipv6_ok = match node.mesh_ip6() {
+            Some(a) => {
+                let ok = mesh_platform::ipv6::configure(&ifname, if_index, a);
+                if ok {
+                    info!("IPv6 {a}/{}", mesh_platform::ipv6::PREFIX_LEN);
+                }
+                ok
+            }
+            None => false,
+        };
         let std_udp = mesh_platform::bind_udp(node.config.listen_port)
             .with_context(|| format!("ouverture du port UDP {}", node.config.listen_port))?;
         let udp = tokio::net::UdpSocket::from_std(std_udp)?;
@@ -373,6 +385,7 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
             Some(mesh_platform::enable_subnet_router(&ifname, node.mesh.address_space, &cert.routes, exit_offer.is_some())?)
         };
         let mut cfg = node.engine_config(Some(mesh_node::status_file(&self.dir)));
+        cfg.ipv6 = ipv6_ok;
         cfg.exit_offer = exit_offer.clone();
         if cfg.exit.node.is_some() && !mesh_platform::exit_supported() {
             warn!("sortie Internet choisie mais non prise en charge sur cet OS : ignorée");

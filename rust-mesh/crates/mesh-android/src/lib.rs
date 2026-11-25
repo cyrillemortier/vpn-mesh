@@ -90,6 +90,20 @@ pub fn apply_dns(dns: &mut mesh_dataplane::DnsConfig, dns_on: bool, upstream: &s
     dns.upstream = upstream.split(',').filter_map(|s| s.trim().parse().ok()).collect();
 }
 
+/// Bloc `ipv6` du JSON de configuration (Contrats v21) : adresse du nœud (`addAddress(address, prefix)` en /64) et route du
+/// /48 du mesh (`addRoute(network, routePrefix)`). `None` : IPv6 coupé (`ipv6 = false` dans `node.toml`), IPv4 seul.
+pub fn ipv6_json(enabled: bool, mesh_id: &mesh_core::MeshId, mesh_ip: std::net::Ipv4Addr) -> Option<serde_json::Value> {
+    enabled.then(|| {
+        let prefix = mesh_core::ipv6::mesh_prefix(mesh_id);
+        serde_json::json!({
+            "address": mesh_core::ipv6::node_ip6(&prefix, mesh_ip).to_string(),
+            "prefix": 64,
+            "network": prefix.network().to_string(),
+            "routePrefix": prefix.prefix_len(),
+        })
+    })
+}
+
 fn op_config(dir: &Path) -> anyhow::Result<String> {
     let node = mesh_node::load(dir)?;
     let space = node.mesh.address_space;
@@ -104,6 +118,9 @@ fn op_config(dir: &Path) -> anyhow::Result<String> {
         v["exit"] = x;
     }
     v["meshDns"] = mesh_dns_json(&node.dns_config());
+    if let Some(x) = ipv6_json(node.config.ipv6, &node.mesh.mesh_id, node.cert_body.mesh_ip) {
+        v["ipv6"] = x;
+    }
     Ok(v.to_string())
 }
 
@@ -950,6 +967,20 @@ mod tests {
         let v = exit_json(&mesh_dataplane::ExitSelection { allow_lan: false, ..sel }, &[space]).unwrap();
         assert!(v["exclude"].as_array().unwrap().is_empty() && v["complement"].as_array().unwrap().is_empty());
         assert_eq!(v["dns"][0], "1.1.1.1");
+    }
+
+    #[test]
+    fn config_ipv6() {
+        let id = mesh_core::MeshId([4; 16]);
+        let ip: std::net::Ipv4Addr = "10.73.0.5".parse().unwrap();
+        let v = ipv6_json(true, &id, ip).unwrap();
+        let addr: std::net::Ipv6Addr = v["address"].as_str().unwrap().parse().unwrap();
+        let prefix = mesh_core::ipv6::mesh_prefix(&id);
+        assert_eq!(addr, mesh_core::ipv6::node_ip6(&prefix, ip));
+        assert_eq!((v["prefix"].as_u64(), v["routePrefix"].as_u64()), (Some(64), Some(48)));
+        let net: std::net::Ipv6Addr = v["network"].as_str().unwrap().parse().unwrap();
+        assert_eq!(net, prefix.network(), "adresse de réseau (bits d'hôte à zéro) : exigé par addRoute");
+        assert!(ipv6_json(false, &id, ip).is_none(), "IPv6 coupé : IPv4 seul");
     }
 
     #[test]

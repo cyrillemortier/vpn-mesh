@@ -1,6 +1,6 @@
 //! Types de statut et écriture atomique.
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 
 use ipnet::Ipv4Net;
@@ -15,6 +15,9 @@ pub struct Status {
     pub node_id: String,
     pub node_name: String,
     pub mesh_ip: Option<Ipv4Addr>,
+    /// IPv6 de CE nœud dans le mesh (Contrats v21) ; absent : IPv6 coupé (`ipv6 = false`).
+    #[serde(default)]
+    pub mesh_ip6: Option<Ipv6Addr>,
     pub listen_port: u16,
     pub observed_endpoints: Vec<SocketAddr>,
     pub local_endpoints: Vec<SocketAddr>,
@@ -66,6 +69,9 @@ pub struct Status {
     pub dns_suffix: String,
     #[serde(default)]
     pub dns_ip: Option<Ipv4Addr>,
+    /// Adresse IPv6 du résolveur (`<préfixe>::53`, Contrats v21) ; absente si le DNS ou l'IPv6 est coupé.
+    #[serde(default)]
+    pub dns_ip6: Option<Ipv6Addr>,
 }
 
 /// Un nœud de sortie dans la liste (`mesh exit list`, `/api/status`, page web, Android).
@@ -124,6 +130,9 @@ pub struct PeerStatus {
     pub node_id: String,
     pub name: String,
     pub mesh_ip: Option<Ipv4Addr>,
+    /// IPv6 du pair dans le mesh, déduite de son IPv4 (Contrats v21).
+    #[serde(default)]
+    pub mesh_ip6: Option<Ipv6Addr>,
     pub endpoint: Option<SocketAddr>,
     pub state: String,
     pub last_handshake_secs: Option<u64>,
