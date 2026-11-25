@@ -306,6 +306,21 @@ async fn ws_route(State(hub): State<Arc<RelayHub>>, ConnectInfo(peer): ConnectIn
         .on_upgrade(move |s| session(hub, s, ip))
 }
 
+/// Fournit le hub WSS du moment (créé quand le mesh existe : un pod admis après le démarrage du relais en reçoit un tardivement).
+pub type HubProvider = Arc<dyn Fn() -> Option<Arc<RelayHub>> + Send + Sync>;
+
+async fn ws_route_dyn(State(p): State<HubProvider>, ci: ConnectInfo<SocketAddr>, h: HeaderMap, ws: WebSocketUpgrade) -> Response {
+    match p() {
+        Some(hub) => ws_route(State(hub), ci, h, ws).await,
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// Route `/relay` dont le hub est résolu à chaque requête (404 tant que le mesh n'existe pas).
+pub fn relay_ws_dyn_router(p: HubProvider) -> Router {
+    Router::new().route("/relay", get(ws_route_dyn)).with_state(p)
+}
+
 /// Route publique `/relay` (à fusionner dans le routeur public du relais).
 pub fn relay_ws_router(hub: Arc<RelayHub>) -> Router {
     Router::new().route("/relay", get(ws_route)).with_state(hub)

@@ -1047,11 +1047,15 @@ pub async fn run(opts: DaemonOptions, mut shutdown: watch::Receiver<bool>) -> Re
         let status_path = mesh_node::status_file(&dir);
         let port = env.web_port.unwrap_or(DEFAULT_WEB_PORT);
         let authority: mesh_web::relay::AuthorityAddr = Arc::new(move || authority_from_status_file(&status_path, port));
-        let hub = d.relay_hub();
+        // Contrats v14 : hub et portail résolus à chaque requête, pour qu'un pod admis après le démarrage (jeton) serve /relay et les
+        // routes publiques comme le fondateur ; une réplique d'autorité les traite localement, un membre simple relaie.
+        let (dh, dl) = (d.clone(), d.clone());
+        let hub: Option<mesh_web::relay_ws::HubProvider> = env.relay_ws.then(|| Arc::new(move || dh.relay_hub()) as _);
+        let local: mesh_web::relay::LocalPortal = Arc::new(move || dl.shared_portal(None));
         match tokio::net::TcpListener::bind(&addr).await {
             Ok(l) => {
                 tokio::spawn(async move {
-                    if let Err(e) = mesh_web::serve_relay_with_ws(l, mesh_web::RelayConfig { authority }, hub, relay_stop_rx).await {
+                    if let Err(e) = mesh_web::serve_relay_with_ws(l, mesh_web::RelayConfig { authority, local: Some(local), hub }, None, relay_stop_rx).await {
                         error!(error = %e, "relais d'enrôlement");
                     }
                 });

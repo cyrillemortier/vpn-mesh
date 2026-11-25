@@ -337,7 +337,7 @@ fn op_relay_start(bind_ip: &str, port: u16, authority_ip: &str) -> String {
         let Ok(rt) = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() else { return };
         rt.block_on(async move {
             let Ok(l) = tokio::net::TcpListener::from_std(listener) else { return };
-            let cfg = mesh_web::RelayConfig { authority: std::sync::Arc::new(move || Some(std::net::SocketAddr::from((auth, MESH_API_PORT)))) };
+            let cfg = mesh_web::RelayConfig::new(std::sync::Arc::new(move || Some(std::net::SocketAddr::from((auth, MESH_API_PORT)))));
             if let Err(e) = mesh_web::serve_relay(l, cfg, rx).await {
                 tracing::warn!("relais : {e}");
             }
