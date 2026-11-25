@@ -1,6 +1,6 @@
 //! Admission des pods du StatefulSet par jeton Kubernetes (Contrats v14) : serveur HTTP réservé au cluster.
 //!
-//! Choix : un listener dédié (`MESH_K8S_ADMISSION_ADDR`, défaut `0.0.0.0:8082`), distinct du portail (port exposé à Traefik / oauth2-proxy)
+//! Choix : un listener dédié (`MESH_K8S_ADMISSION_ADDR`, défaut `0.0.0.0:8083`), distinct du portail (port exposé à Traefik / oauth2-proxy)
 //! et du serveur mesh. Il n'est jamais référencé par un Ingress ni un Service public, seulement par le Service headless
 //! `rust-mesh-raft` ; les requêtes portant un en-tête de proxy (`X-Forwarded-*`, `Forwarded`, `CF-*`) sont refusées. Le seul
 //! secret en jeu est le jeton projeté du pod (audience dédiée, 10 minutes), validé par TokenReview : rien n'est stocké.

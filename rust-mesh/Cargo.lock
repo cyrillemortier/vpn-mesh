@@ -1521,7 +1521,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-agent"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1542,7 +1542,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-android"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "ipnet",
@@ -1562,7 +1562,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "base64 0.23.1",
  "ciborium",
@@ -1575,7 +1575,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-crypto"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "boringtun",
  "chacha20poly1305",
@@ -1589,7 +1589,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-daemon"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "ipnet",
@@ -1611,7 +1611,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-dataplane"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "boringtun",
@@ -1634,7 +1634,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-ipc"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "ipnet",
@@ -1648,7 +1648,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-node"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1670,7 +1670,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-oidc"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1682,7 +1682,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-platform"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "ipnet",
@@ -1696,7 +1696,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-proto"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "mesh-core",
  "mesh-crypto",
@@ -1706,7 +1706,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-raft"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "mesh-core",
@@ -1726,7 +1726,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-tray"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "mesh-ipc",
  "tray-icon",
@@ -1735,7 +1735,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-web"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -1758,7 +1758,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-winsvc"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "mesh-daemon",

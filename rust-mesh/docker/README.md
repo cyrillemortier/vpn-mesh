@@ -67,251 +67,41 @@ spec:
 
 L'application Android ouvre tout `https://*.mortier.live/j/…` (App Link) ; pour un autre domaine, adapter l'hôte du filtre d'intention de `AndroidManifest.xml`.
 
-## Déployer un mesh à 3 votants en mémoire (0.5.0, Contrats v13)
+## Déployer un mesh à 3 votants en mémoire (0.5.0, Contrats v13 ; admission par jeton depuis 0.5.1, Contrats v14)
 
-Trois pods identiques (StatefulSet, anti-affinité), **sans volume** : l'état de l'autorité vit en RAM (`emptyDir` en mémoire) et se réplique par le quorum (2 pods sur 3). Le pod 0 fonde le mesh (`MESH_INIT_*`, réservé au pod nommé par `MESH_INIT_NODE`) ; les deux autres rejoignent avec **une invitation normale** (le seul secret, `rust-mesh-invite`), puis sont **promus par le quorum** (`mesh grant <pod> authority`) : le leader les ajoute apprenants puis votants. Aucune clé d'état (`MESH_STATE_KEY_FILE`), aucune invitation `authority`, aucun PVC.
+Trois pods identiques (StatefulSet, anti-affinité), **sans volume persistant, sans Secret, sans invitation stockée** : l'état de l'autorité vit en RAM (`emptyDir` en mémoire) et se réplique par le quorum (2 pods sur 3). Le pod 0 fonde le mesh (`MESH_INIT_*`, réservé au pod nommé par `MESH_INIT_NODE`) ; les pods 1 et 2 **s'admettent seuls** avec le jeton de compte de service Kubernetes de leur pod (audience dédiée, 10 minutes), reçoivent le rôle `authority` et sont promus votants par le quorum : aucune étape humaine, aucune clé d'état (`MESH_STATE_KEY_FILE`), aucun PVC. Les appareils (téléphones, PC) s'enrôlent toujours par un code à usage unique généré à la demande, qui ne vit que sur l'appareil invité ; plus tard, le seul secret protégé viendra de Keycloak.
+
+Manifeste complet et versionné : [`k8s/rust-mesh.yaml`](k8s/rust-mesh.yaml) (StatefulSet de 3, Service headless `rust-mesh-raft`, un Service MetalLB UDP par pod `rust-mesh-0/1/2` en `.207/.208/.209`, RBAC, volume de jeton projeté, NetworkPolicy). À appliquer après suppression de l'ancien Deployment, du StatefulSet `rust-mesh-membre`, du PVC `rust-mesh-state` et du Secret `rust-mesh-invite` (plus utilisé).
 
 | Variable | Rôle |
 |---|---|
 | `MESH_RAFT_STORAGE=memory` | défaut avec `MESH_RAFT=on` : journal, vote et instantanés en RAM ; `disk` : magasin scellé (`MESH_STATE_KEY_FILE`) |
-| `MESH_INIT_NODE=<nom>` | seul ce nœud fonde le mesh, et seulement sans `MESH_INVITE` (sinon il rejoint : jamais de nouveau mesh après une perte d'état) |
+| `MESH_INIT_NODE=<nom>` | seul ce nœud fonde le mesh, et seulement si aucune réplique ne porte déjà un mesh (avec l'admission par jeton) ; avec `MESH_INVITE`, il rejoint |
+| `MESH_K8S_ADMISSION=on` | active l'admission par jeton (serveur d'admission sur chaque pod, adhésion des pods sans état) ; exige `MESH_RAFT_PEERS` |
+| `MESH_K8S_TOKEN_FILE` | jeton projeté du pod, relu à chaque tentative (défaut `/var/run/secrets/rust-mesh/token`) |
+| `MESH_K8S_AUDIENCE` | audience du jeton et de la validation TokenReview (défaut `rust-mesh`) |
+| `MESH_K8S_SERVICE_ACCOUNT` | compte de service attendu dans le jeton (défaut `rust-mesh`) ; l'espace de noms vient de `POD_NAMESPACE` |
+| `MESH_K8S_SERVICE` | Service headless des répliques (défaut `rust-mesh-raft`) : points d'entrée `http://<pod>.<service>:8083` déduits de `MESH_RAFT_PEERS` |
+| `MESH_K8S_ENTRIES` | URL de base explicites des répliques (remplace la déduction ci-dessus) |
+| `MESH_K8S_ADMISSION_ADDR` | écoute du serveur d'admission (défaut `0.0.0.0:8083`, réservé au cluster : ni Ingress, ni Service public) |
+| `MESH_K8S_FOUNDER_WAIT` | secondes pendant lesquelles le fondateur cherche un quorum existant avant de fonder (défaut 10) |
+| `MESH_K8S_AUTHORITY_KEY` | optionnel : empreinte (publique) de la clé d'autorité attendue (`mesh status`), épingle le mesh rejoint contre une usurpation du DNS du cluster |
+| `POD_NAME`, `POD_NAMESPACE` | `fieldRef` du pod (requis : accès à l'API Kubernetes) |
 
-Étapes (détail dans l'en-tête du manifeste) : appliquer ; créer l'invitation sur `rust-mesh-0` (`mesh invite --ttl 7d --uses 20`) et la ranger dans Vaultwarden (`k8s:rust-mesh/rust-mesh-invite:MESH_INVITE=password`) ; redémarrer les pods 1 et 2 ; `mesh grant rust-mesh-1 authority` et `rust-mesh-2` ; `mesh grant rust-mesh-0 exit` pour offrir la sortie (pris en compte sans redémarrage). Chaque redémarrage de pod consomme une utilisation de l'invitation et l'invitation expire : la renouveler avant (`mesh invite` sur un pod).
-Perte d'un pod : il repart vide, rejoint avec l'invitation (nouvelle identité, l'ancienne est révoquée puis retirée du quorum), puis est promu de nouveau. Perte de **tous** les pods : l'état est perdu (voir Contrats v13, « Limites »).
+### Comment un pod est admis
 
-Le dossier d'état est en RAM : la clé d'autorité et l'IPAM n'atteignent jamais un disque ; la limite mémoire du pod (384 Mi) compte ce stockage. Manifeste complet (`homelab-k8s/k8s/rust-mesh/rust-mesh.yaml`, à appliquer après suppression de l'ancien Deployment, du StatefulSet `rust-mesh-membre` et du PVC `rust-mesh-state`) :
+1. Un pod sans état (pas de `mesh.toml`) génère ses clés, lit son jeton projeté et envoie `POST /api/k8s/join` (`{ token, join_request }`) à une autre réplique, via le Service headless. Le port 8083 est un listener dédié (ni le portail 8081 exposé à Traefik, ni le relais 8082) : requêtes relayées par un proxy refusées, NetworkPolicy limitant le port aux pods `app=rust-mesh`. Une réplique sans mesh ou sans clé d'autorité répond 503 : le pod essaie les suivantes, puis réessaie toutes les 3 s.
+2. La réplique qui reçoit la demande fait valider le jeton par l'API **TokenReview** (audience demandée explicitement), exige le nom d'utilisateur `system:serviceaccount:<ns>:rust-mesh`, un jeton lié à un pod (claim `authentication.kubernetes.io/pod-name`) dont le nom figure dans `MESH_RAFT_PEERS`, et un nom de nœud égal au nom du pod. Jeton absent, invalide, expiré, autre audience, autre compte de service, pod inconnu : **refus immédiat (403), rien n'est écrit**, et le pod s'arrête en erreur (pas de nouvelle tentative).
+3. Une commande répliquée unique admet le pod avec le rôle `authority`, révoque toute autre identité du même nom (le pod relancé remplace l'ancien : même nom, même IP mesh) et renvoie le bundle d'admission. Le leader retire l'ancien votant révoqué du quorum et ajoute le nouveau.
+4. Le fondateur relancé cherche d'abord un quorum (sonde `GET /api/k8s/state` des autres pods pendant `MESH_K8S_FOUNDER_WAIT` s) : si un pod porte un mesh, il **rejoint par jeton** au lieu de fonder ; il ne fonde que si tous répondent « sans mesh » ou si personne ne répond (première installation).
 
-```yaml
-# rust-mesh 0.5.0 : mesh « homelab », quorum Raft de 3 pods identiques, état en mémoire (ADR infra-0039).
-# Aucun volume : l'état de l'autorité (IPAM, révocations, clé, journal Raft) vit en RAM (emptyDir Memory) ;
-# la durabilité est celle du quorum (2 pods sur 3). Le contexte signé du mesh est aussi porté par chaque appareil.
-#
-# Démarrage :
-#   1. Appliquer ce fichier. Le pod 0 (MESH_INIT_NODE) fonde le mesh ; les pods 1 et 2 attendent une invitation.
-#   2. K="ssh mc@192.168.60.22 sudo k3s kubectl"
-#      $K -n rust-mesh exec rust-mesh-0 -- mesh invite --ttl 7d --uses 20
-#      -> la ranger dans Vaultwarden (« rust-mesh invitation membres »), sync-targets :
-#         k8s:rust-mesh/rust-mesh-invite:MESH_INVITE=password
-#   3. $K -n rust-mesh delete pod rust-mesh-1 rust-mesh-2     (ils lisent MESH_INVITE et rejoignent comme membres)
-#   4. $K -n rust-mesh exec rust-mesh-0 -- mesh grant rust-mesh-1 authority
-#      $K -n rust-mesh exec rust-mesh-0 -- mesh grant rust-mesh-2 authority
-#      (promotion par le quorum : chaque pod renouvelle son certificat, redémarre son moteur, rejoint Raft)
-#   5. $K -n rust-mesh exec rust-mesh-0 -- mesh grant rust-mesh-0 exit    (le moteur recharge son certificat tout de suite)
-# Une fois le Secret créé, un pod qui perd son état REJOINT (jamais de nouveau mesh) : renouveler l'invitation avant
-# son expiration, chaque redémarrage de pod consomme une utilisation.
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: rust-mesh
----
-# Service sans IP : identité réseau stable des pods du StatefulSet (rust-mesh-0.rust-mesh-raft…). Le transport Raft
-# (port 7400) passe en réalité par l'IP mesh, dans le tunnel WireGuard ; ce Service documente le port et sert de serviceName.
-apiVersion: v1
-kind: Service
-metadata:
-  name: rust-mesh-raft
-  namespace: rust-mesh
-spec:
-  clusterIP: None
-  publishNotReadyAddresses: true
-  selector:
-    app: rust-mesh
-  ports:
-    - name: raft
-      port: 7400
-      targetPort: 7400
-      protocol: TCP
----
-apiVersion: apps/v1
-kind: StatefulSet
-metadata:
-  name: rust-mesh
-  namespace: rust-mesh
-spec:
-  serviceName: rust-mesh-raft
-  replicas: 3
-  podManagementPolicy: Parallel
-  selector:
-    matchLabels:
-      app: rust-mesh
-  template:
-    metadata:
-      labels:
-        app: rust-mesh
-        rust-mesh.mortier.live/portail: "true"
-    spec:
-      enableServiceLinks: false
-      nodeSelector:
-        kubernetes.io/arch: amd64
-      affinity:
-        podAntiAffinity:
-          requiredDuringSchedulingIgnoredDuringExecution:
-            - topologyKey: kubernetes.io/hostname
-              labelSelector:
-                matchLabels:
-                  app: rust-mesh
-      containers:
-        - name: rust-mesh
-          image: harbor.nuc.mortier.live/homelab/rust-mesh:0.5.0
-          imagePullPolicy: IfNotPresent
-          env:
-            - name: MESH_NODE_NAME
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.name # rust-mesh-0, -1, -2
-            # Fondation : réservée au pod 0, et seulement s'il n'a pas d'invitation (sinon il rejoint le mesh existant).
-            - name: MESH_INIT_NODE
-              value: rust-mesh-0
-            - name: MESH_INIT_MESH_NAME
-              value: homelab
-            - name: MESH_INIT_CIDR
-              value: 10.73.0.0/16
-            - name: MESH_INIT_ROUTES
-              value: 192.168.60.0/24
-            # Invitation normale (étape 2), seul secret nécessaire. Absente au tout premier démarrage.
-            - name: MESH_INVITE
-              valueFrom:
-                secretKeyRef:
-                  name: rust-mesh-invite
-                  key: MESH_INVITE
-                  optional: true
-            - name: MESH_LISTEN_PORT
-              value: "51820"
-            # Un seed par pod (VIP MetalLB .207/.208/.209) : les clients gardent un seed si un pod tombe.
-            - name: MESH_SEEDS
-              value: 192.168.60.207:51820,192.168.60.208:51820,192.168.60.209:51820
-            - name: MESH_AUTO_UP
-              value: "true"
-            # Portail d'enrôlement (portail.yaml) et entrée publique : servis par tout pod devenu autorité.
-            - name: MESH_PORTAL_ADDR
-              value: 0.0.0.0:8081
-            - name: MESH_PUBLIC_URL
-              value: https://mesh.mortier.live
-            - name: MESH_PRIVATE_URL
-              value: https://mesh.priv.mortier.live
-            - name: MESH_RELAY_ADDR
-              value: 0.0.0.0:8082
-            - name: MESH_RELAY_WS
-              value: "on"
-            - name: MESH_ANDROID_CERT_SHA256
-              value: "22:FD:18:ED:FF:A9:1E:5E:8D:81:B1:B2:D9:F5:E8:FD:BB:C9:E9:20:23:86:79:4F:71:54:2F:1A:2C:BC:20:48"
-            # Quorum Raft en mémoire (Contrats v13) : pas de MESH_STATE_KEY_FILE, pas de volume.
-            - name: MESH_RAFT
-              value: "on"
-            - name: MESH_RAFT_STORAGE
-              value: memory
-            - name: MESH_RAFT_ADDR
-              value: 0.0.0.0:7400
-            - name: MESH_RAFT_PEERS
-              value: rust-mesh-0,rust-mesh-1,rust-mesh-2
-            - name: MESH_RAFT_REPLICAS
-              value: "3"
-            # Nœud de sortie : offert dès que `mesh grant <pod> exit` a été fait (rechargement à chaud du certificat).
-            - name: MESH_EXIT_NODE
-              value: "on"
-            - name: RUST_LOG
-              value: info
-            - name: TZ
-              value: Europe/Paris
-          ports:
-            - name: wireguard
-              containerPort: 51820
-              protocol: UDP
-            - name: raft
-              containerPort: 7400
-              protocol: TCP
-            - name: portail
-              containerPort: 8081
-              protocol: TCP
-            - name: entree
-              containerPort: 8082
-              protocol: TCP
-          securityContext:
-            capabilities:
-              add: [NET_ADMIN]
-          volumeMounts:
-            - name: state
-              mountPath: /var/lib/rust-mesh
-            - name: tun
-              mountPath: /dev/net/tun
-          readinessProbe:
-            exec:
-              command: [mesh, status]
-            periodSeconds: 30
-          resources:
-            requests:
-              cpu: 20m
-              memory: 64Mi
-            limits:
-              memory: 384Mi # l'état en RAM (emptyDir Memory) compte dans la limite du pod
-      volumes:
-        - name: state
-          emptyDir:
-            medium: Memory
-            sizeLimit: 64Mi
-        - name: tun
-          hostPath:
-            path: /dev/net/tun
-            type: CharDevice
----
-# Une VIP UDP par pod (les pairs doivent joindre CHAQUE pod, pas un équilibrage entre eux).
-apiVersion: v1
-kind: Service
-metadata:
-  name: rust-mesh-0
-  namespace: rust-mesh
-  annotations:
-    metallb.universe.tf/address-pool: homelab-pool
-    metallb.universe.tf/loadBalancerIPs: 192.168.60.207
-spec:
-  type: LoadBalancer
-  externalTrafficPolicy: Local
-  selector:
-    statefulset.kubernetes.io/pod-name: rust-mesh-0
-  ports:
-    - name: wireguard
-      port: 51820
-      targetPort: 51820
-      protocol: UDP
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: rust-mesh-1
-  namespace: rust-mesh
-  annotations:
-    metallb.universe.tf/address-pool: homelab-pool
-    metallb.universe.tf/loadBalancerIPs: 192.168.60.208
-spec:
-  type: LoadBalancer
-  externalTrafficPolicy: Local
-  selector:
-    statefulset.kubernetes.io/pod-name: rust-mesh-1
-  ports:
-    - name: wireguard
-      port: 51820
-      targetPort: 51820
-      protocol: UDP
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: rust-mesh-2
-  namespace: rust-mesh
-  annotations:
-    metallb.universe.tf/address-pool: homelab-pool
-    metallb.universe.tf/loadBalancerIPs: 192.168.60.209
-spec:
-  type: LoadBalancer
-  externalTrafficPolicy: Local
-  selector:
-    statefulset.kubernetes.io/pod-name: rust-mesh-2
-  ports:
-    - name: wireguard
-      port: 51820
-      targetPort: 51820
-      protocol: UDP
-```
+### RBAC
+
+Voir le manifeste : `ServiceAccount rust-mesh` ; `Role` `pods` `get`/`patch` dans l'espace de noms (label du leader) ; `ClusterRole` `tokenreviews.authentication.k8s.io` `create` (ressource sans espace de noms) lié au compte de service ; volume `projected` `serviceAccountToken` (`audience: rust-mesh`, `expirationSeconds: 600`) monté en lecture seule sur `/var/run/secrets/rust-mesh`.
+
+Perte d'un pod : il repart vide et se réadmet seul (nouvelle identité, l'ancienne est révoquée puis retirée du quorum). Perte de **tous** les pods : l'état est perdu (voir Contrats v13, « Limites »). Pour offrir la sortie Internet : `mesh grant rust-mesh-0 exit` (pris en compte sans redémarrage).
+
+Le dossier d'état est en RAM : la clé d'autorité et l'IPAM n'atteignent jamais un disque ; la limite mémoire du pod (384 Mi) compte ce stockage.
 
 ## Autorité répliquée (0.4.0, Contrats v11)
 

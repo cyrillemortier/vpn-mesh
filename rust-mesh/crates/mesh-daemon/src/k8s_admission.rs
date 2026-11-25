@@ -13,7 +13,7 @@ use mesh_core::MemberCert;
 use serde_json::{Value, json};
 use tracing::{info, warn};
 
-pub const DEFAULT_PORT: u16 = 8082;
+pub const DEFAULT_PORT: u16 = 8083;
 pub const DEFAULT_TOKEN_FILE: &str = "/var/run/secrets/rust-mesh/token";
 pub const DEFAULT_SERVICE: &str = "rust-mesh-raft";
 pub const DEFAULT_FOUNDER_WAIT_SECS: u64 = 10;
@@ -30,7 +30,7 @@ pub struct K8sEnv {
     pub service_account: String,
     /// `POD_NAMESPACE` ou fichier du compte de service.
     pub namespace: Option<String>,
-    /// `MESH_K8S_ADMISSION_ADDR` (défaut `0.0.0.0:8082`) : écoute du serveur d'admission (réservé au cluster).
+    /// `MESH_K8S_ADMISSION_ADDR` (défaut `0.0.0.0:8083`) : écoute du serveur d'admission (réservé au cluster).
     pub listen: String,
     /// `MESH_K8S_SERVICE` : Service headless des répliques (défaut `rust-mesh-raft`).
     pub service: String,
@@ -243,7 +243,7 @@ mod tests {
             audience: "rust-mesh".into(),
             service_account: "rust-mesh".into(),
             namespace: Some("mesh".into()),
-            listen: "0.0.0.0:8082".into(),
+            listen: "0.0.0.0:8083".into(),
             service: "rust-mesh-raft".into(),
             entries: vec![],
             founder_wait: 1,
@@ -276,7 +276,7 @@ mod tests {
     #[test]
     fn points_d_entree_deduits_des_pairs() {
         let k = env("/x".into());
-        assert_eq!(k.entry_urls("rust-mesh-1", &["rust-mesh-0".into(), "rust-mesh-1".into(), "rust-mesh-2".into()]), ["http://rust-mesh-0.rust-mesh-raft:8082", "http://rust-mesh-2.rust-mesh-raft:8082"]);
+        assert_eq!(k.entry_urls("rust-mesh-1", &["rust-mesh-0".into(), "rust-mesh-1".into(), "rust-mesh-2".into()]), ["http://rust-mesh-0.rust-mesh-raft:8083", "http://rust-mesh-2.rust-mesh-raft:8083"]);
         let k = K8sEnv { entries: vec!["http://a:1".into()], ..k };
         assert_eq!(k.entry_urls("x", &["y".into()]), ["http://a:1"]);
     }

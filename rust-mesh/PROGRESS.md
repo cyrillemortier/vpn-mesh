@@ -144,3 +144,16 @@ Décisions du propriétaire : pas de production, « repartir de zéro à chaque 
 - **Tests** : `cargo clippy --workspace --all-targets -- -D warnings` propre ; `cargo test --workspace` : 158 tests OK, 0 échec (mesh-raft 9 en cluster simulé, mesh-crypto 12 dont 4 FROST/contexte, mesh-dataplane 42, mesh-proto 12). `cargo tree -p mesh-agent --target x86_64-apple-darwin` : ni `openraft` ni `core-foundation`.
 - **Reste** : voir Contrats v13, « Limites » (branchement de FROST à l'autorité, DKG par le mesh, commandes `mesh frost backup-share` et `mesh recover --with-shares`, rafraîchissement des parts, retrait du votant au `grant --remove`).
 
+
+## 0.5.1 : admission Kubernetes des pods par jeton (2026-11-25, Contrats v14)
+
+Décision du propriétaire : aucune invitation ni mot de passe stocké (ni Vaultwarden, ni Secret) ; un code n'existe que pour inviter un appareil et ne vit que sur l'appareil ; plus tard le seul secret protégé viendra de Keycloak. Jusqu'ici les pods 1 et 2 étaient joints à la main (`kubectl exec`) et un pod relancé (état en mémoire) aurait demandé la même étape.
+
+- **Entrée** : listener dédié (`MESH_K8S_ADMISSION_ADDR`, 8083) du démon, `mesh_web::k8s_join` (`POST /api/k8s/join`, `GET /api/k8s/state`). Choisi plutôt que le portail ou `/api/enroll` : ces chemins sont exposés à Traefik et reposent sur un code et une empreinte d'autorité (`#ak=`) absents ici. Fail fast : en-têtes de proxy, débit, taille, forme, TokenReview, demande signée, PUIS admission.
+- **Validation** (`mesh_node::k8s`) : trait `TokenReviewer` (faux dans les tests, `KubeClient` en production avec `POST …/tokenreviews`), `K8sPolicy::verify` (authentifié, audience, `system:serviceaccount:<ns>:<sa>`, claim `pod-name`, pod dans `MESH_RAFT_PEERS`), `admit_pod` (nom du nœud == pod, rôles `member`+`authority`).
+- **Remplacement par nom de pod vérifié** : `AdmitOptions/AdmitSpec.replace_name` (commande Raft `Admit`) révoque les autres identités du même nom (fondateur compris : seule son identité de pod, pas la clé d'autorité) et reprend l'IP la plus récente.
+- **Démon** : `k8s_admission` (client : jeton relu à chaque tentative, essai de chaque réplique, refus = arrêt, 503 = nouvelle tentative toutes les 3 s ; `founder_decision`), serveur démarré avec le démon, `begin_join` factorisé (`new_join_task`).
+- **Manifeste** : `rust-mesh/docker/k8s/rust-mesh.yaml` (RBAC, volume projeté, NetworkPolicy, Services MetalLB, sans Secret ni PVC) ; `docker/README.md` réécrit sans `MESH_INVITE`.
+- **Bogue évité** : le relais d'enrôlement du manifeste occupe déjà le port 8082, d'où 8083 pour l'admission.
+- Tests : voir Contrats v14 §6 (mesh-node 4, mesh-web 1, mesh-daemon 5, mesh-raft 1 : 3 votants admis par jeton puis pod 0 relancé qui remplace son votant). `cargo clippy --workspace --all-targets -- -D warnings` propre ; `cargo test --workspace` OK ; `cargo tree -p mesh-agent --target x86_64-apple-darwin` : ni `openraft` ni `core-foundation`.
+- **Reste** : essai réel dans k3s (RBAC, DNS headless, NetworkPolicy), TLS interne si besoin, branchement de FROST (0.6).

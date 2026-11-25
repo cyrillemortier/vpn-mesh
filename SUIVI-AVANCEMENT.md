@@ -16,7 +16,7 @@ Légende : ✅ fait et testé en vrai · 🟢 fait, testé seulement en automati
 
 ## 1. Où on en est
 
-**Dernière version publiée : 0.4.1** (25/11/2026 ; 0.5.0 est prête dans le code, non étiquetée) : autorité répliquée par Raft, nœud de sortie, APK signé avec une clé fixe. La release 0.4.0 a échoué sur macOS (Raft lié à `CoreFoundation`) ; 0.4.1 exclut Raft de macOS.
+**Dernière version publiée : 0.4.1** (25/11/2026 ; 0.5.0 est étiquetée ; 0.5.1, admission des pods par jeton Kubernetes, est prête dans le code) : autorité répliquée par Raft, nœud de sortie, APK signé avec une clé fixe. La release 0.4.0 a échoué sur macOS (Raft lié à `CoreFoundation`) ; 0.4.1 exclut Raft de macOS.
 
 | Où | Version | État |
 | --- | --- | --- |
@@ -75,8 +75,9 @@ xychart-beta
 | :---: | --- | :---: | --- |
 | N1 | Déployer 0.4.1 sur l'autorité (Raft à un votant, import de l'état), instantané Longhorn `rust-mesh-avant-raft` pris | ✅ déployé ; instantané + sauvegarde `rust-mesh-avant-raft` terminés vers le Gen8 le 25/11 | image 0.4.0 |
 | N2 | État Raft **en mémoire** répliqué par le quorum (`MESH_RAFT_STORAGE=memory`, tmpfs, sans volume) ; le contexte du mesh signé porté par chaque appareil remplace l'instantané de secours | 🟢 code et tests (0.5.0), pas déployé | U4 ✅ |
-| N3 | Votants 2 et 3 : StatefulSet de 3 pods identiques (anti-affinité), promotion par `mesh grant <pod> authority` ; retrait des membres et du Lease. Manifeste : [docker/README.md](rust-mesh/docker/README.md) | 🟢 promotion testée en cluster simulé ; manifeste à appliquer | N1, N2 |
+| N3 | Votants 2 et 3 : StatefulSet de 3 pods identiques (anti-affinité), promotion par le quorum ; retrait des membres et du Lease. Manifeste versionné : [rust-mesh/docker/k8s/rust-mesh.yaml](rust-mesh/docker/k8s/rust-mesh.yaml) ; **depuis 0.5.1 les pods 1 et 2 s'admettent seuls (N8) : plus de `kubectl exec`, plus d'invitation ni de Secret** | 🟢 promotion et admission par jeton testées en cluster simulé ; manifeste à appliquer | N1, N2 |
 | N4 | Tester le nœud de sortie : `homelab-k3s` en sortie, PC puis Android (`mesh exit use`) | ✅ Linux, ✅ Android | testé le 25/11 : `homelab-k3s` (0.4.1, après `mesh grant homelab-k3s exit` + redémarrage du pod) offre la sortie ; **PC** `latitude7330` : route `1.1.1.1 dev mesh0` table 5274, HTTPS 200 en 0,11 s, IP de sortie = IP publique du domicile, `mesh exit off` rétablit la route directe ; **tablette Android** (0.4.1) : sortie listée en ligne, direct, 31 ms, choisie, routes VPN `0.0.0.0/5…` (complémentaires, réseau local exclu) via `tun0`, ping 1.1.1.1 et 9.9.9.9 sans perte à travers la sortie, puis retour à aucune. L'auto-attribution du rôle avait demandé un redémarrage du pod, corrigé en 0.5.0 (rechargement du certificat) |
+| N8 | Admission k8s par jeton de pod : les pods du StatefulSet s'admettent seuls avec leur jeton de compte de service projeté (TokenReview, audience `rust-mesh`, rôle `authority`, même nom et même IP après redémarrage, le fondateur relancé rejoint au lieu de fonder). Aucun secret stocké : plus de `MESH_INVITE`, plus de Secret, plus de Vaultwarden pour les pods (règle du propriétaire ; seul secret protégé futur : Keycloak). Contrats v14 | 🟢 code et tests (0.5.1, 3 votants + pod 0 relancé en cluster simulé) ; reste l'essai réel dans k3s (RBAC `tokenreviews`, DNS headless, NetworkPolicy) | N3 |
 | N5 | Nom public `<uuid>.mortier.live` pour le mesh `homelab`, puis retrait de `mesh.mortier.live` | ⬜ | — |
 | N6 | Durcissement : un code d'enrôlement n'est consommé qu'une fois par appareil (réessai idempotent), remplacement automatique si la clé d'identité est déjà connue | ⬜ | — |
 | N7 | Android : latence en veille (Doze, Wi-Fi en économie) : 1,2 à 2,7 s mesurés écran éteint | ⬜ | — |
@@ -105,7 +106,7 @@ xychart-beta
 | Identités mortes non révoquées | appareils en trop sur les cartes (grisés après 10 min, oubliés après 1 h) | U1 |
 | OnePlus sans identité | hors du mesh | U3 |
 | App Links sur `*.mortier.live` | le lien peut ouvrir un sélecteur au lieu de l'app | vérifier `assetlinks.json` sur chaque nom |
-| Raft à 3 votants jamais exécuté dans k3s | seul le votant unique tourne (0.4.1) ; risque au passage à 3 pods en mémoire | N3 |
+| Raft à 3 votants et admission par jeton jamais exécutés dans k3s | seul le votant unique tourne (0.4.1) ; risque au passage à 3 pods en mémoire (RBAC `tokenreviews`, DNS headless, NetworkPolicy à valider) | N3, N8 |
 | ~~Android : « Sortie choisie (null…) » sans sortie~~ | corrigé en 0.5.0 : le champ JSON `null` était lu comme la chaîne « null » | — |
 | Retour en direct en 4G | les liens restent sur le relais (CGNAT) | observer, diagnostics NAT |
 
@@ -146,5 +147,6 @@ xychart-beta
 | 0.4.0 | 24/11 | Raft 3 réplicas chiffré, nœud de sortie, APK à clé fixe (release macOS en échec) |
 | 0.4.1 | 25/11 | correctif : Raft exclu de macOS, release complète |
 | 0.5.0 | 25/11 (code) | quorum en mémoire, contexte du mesh signé, promotion des votants, FROST en bibliothèque, rechargement du certificat ; déploiement à 3 votants à faire |
+| 0.5.1 | 25/11 (code) | admission des pods du StatefulSet par jeton de compte de service Kubernetes (sans secret stocké), remplacement d'identité par nom de pod, fondateur qui rejoint un quorum existant, manifeste `docker/k8s/rust-mesh.yaml` |
 | 0.6 | à venir | FROST branché à l'autorité, parts de secours, rotation de la clé du mesh |
 | 0.7+ | à venir | capacités (fichiers, SSH, écran), fédération |

@@ -10,6 +10,15 @@ Versions [semver](https://semver.org/lang/fr/) : un tag `vX.Y.Z` publie la relea
 
 ## Non publié
 
+## 0.5.1 — 2026-11-25
+
+- **Admission Kubernetes des pods du StatefulSet, sans secret stocké** (`MESH_K8S_ADMISSION=on`, Contrats v14) : un pod sans état présente son jeton de compte de service projeté (audience `rust-mesh`, 10 min) à une autre réplique ; elle le fait valider par l'API TokenReview, vérifie le compte de service, l'audience et que le pod figure dans `MESH_RAFT_PEERS`, puis l'admet avec le rôle `authority` (promotion en votant par le quorum). Plus de `MESH_INVITE`, de Secret ni d'étape manuelle (`kubectl exec`, `mesh join`, `mesh grant`) : trois votants dès le démarrage.
+- **Un pod relancé remplace son identité** : même nom, même IP mesh ; son ancienne identité (celle du fondateur comprise) est révoquée dans la même commande répliquée, puis retirée du quorum par le leader.
+- **Le fondateur ne crée jamais un second mesh** : `MESH_INIT_NODE` sonde les autres pods (`MESH_K8S_FOUNDER_WAIT`) et rejoint par jeton si l'un porte un mesh.
+- Rejet immédiat sans écriture : jeton absent, invalide, expiré, autre audience, autre compte de service, pod hors liste, nom de nœud différent du pod. Serveur d'admission sur un port dédié (`8083`, réservé au cluster : NetworkPolicy, requêtes de proxy refusées, débit limité).
+- Manifeste complet `rust-mesh/docker/k8s/rust-mesh.yaml` (StatefulSet de 3, RBAC `tokenreviews` + `pods`, volume de jeton projeté, Services MetalLB, sans PVC ni Secret) ; `docker/README.md` mis à jour.
+- Tests : `cargo clippy --workspace --all-targets -- -D warnings` propre ; `cargo test --workspace` OK ; compilation macOS sans `openraft` ni `CoreFoundation`.
+
 ## 0.5.0 — 2026-11-25
 
 - **Quorum Raft en mémoire** (`MESH_RAFT_STORAGE=memory`, défaut avec `MESH_RAFT=on`) : journal, vote et instantanés uniquement en RAM, durabilité = quorum (2 sur 3) ; une réplique relancée repart vide et rattrape le leader par instantané. Le magasin chiffré (`MESH_RAFT_STORAGE=disk`, `MESH_STATE_KEY_FILE`) reste disponible mais n'est plus exigé. Un mesh à une réplique est inchangé. Contrats v13.

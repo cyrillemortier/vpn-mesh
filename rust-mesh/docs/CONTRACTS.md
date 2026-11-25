@@ -19,6 +19,7 @@
 | [v11](#contrats-v11-autorité-répliquée-par-raft-chiffrée-au-repos-040) | autorité répliquée par Raft, chiffrée au repos | 0.4.0 |
 | [v12](#contrats-v12-nœud-de-sortie-internet-exit-node-040) | nœud de sortie Internet (« exit node », 0.4.0) | 0.4.0 |
 | [v13](#contrats-v13-quorum-en-mémoire-contexte-du-mesh-promotion-des-votants-frost-050) | quorum en mémoire, contexte du mesh partagé, promotion des votants, FROST et parts de secours | 0.5.0 |
+| [v14](#contrats-v14-admission-kubernetes-des-pods-par-jeton-de-compte-de-service-051) | admission Kubernetes des pods par jeton de compte de service (sans secret stocké) | 0.5.1 |
 
 
 Ce document fige les API publiques entre crates pour permettre un développement
@@ -1016,3 +1017,55 @@ Corps CBOR signé par l'autorité (contexte de signature `rust-mesh/mesh-context
 ## Correctif : auto-attribution d'un rôle
 
 `mesh grant <soi> exit|authority` sur l'autorité ré-émet `cert.toml` ; le démon envoie `EngineCmd::ReloadCert(cert)` au moteur, qui vérifie (signature, mêmes clés et IP, série supérieure) et adopte le certificat **sans redémarrage** : l'annonce de sortie devient active tout de suite. Le NAT de l'offre de sortie est posé dès que l'offre locale est activée (le rôle peut arriver à chaud).
+
+# Contrats v14 : admission Kubernetes des pods par jeton de compte de service (0.5.1)
+
+> Ajouts seulement : un nœud 0.5.0 ignore tout ce qui suit (`AdmitSpec.replace_name` est `serde(default)`, aucun message de protocole nouveau). Sans `MESH_K8S_ADMISSION=on`, rien ne change.
+
+Règle du propriétaire : **aucune invitation ni mot de passe stocké** (ni Vaultwarden, ni Secret Kubernetes). Un code n'est généré que pour inviter un appareil et ne vit que sur les appareils ; plus tard, le seul secret protégé viendra de Keycloak. Les pods du StatefulSet s'admettent donc entre eux avec une preuve que Kubernetes seul peut fournir : le jeton projeté de leur compte de service.
+
+## 1. Chemin d'entrée (choix : listener dédié du démon, port 8083)
+
+- `mesh_web::k8s_join` : routes `POST /api/k8s/join` (`{ "token", "join_request" }` -> `{ "bundle" }` : jeton `rmadmit1.`) et `GET /api/k8s/state` (`{ "mesh", "authority" }`, sans donnée sensible), servies par un listener dédié `MESH_K8S_ADMISSION_ADDR` (défaut `0.0.0.0:8083`), démarré avec le démon sur chaque pod, avant même qu'un mesh existe.
+- **Pourquoi pas le portail (8081) ni `/api/enroll`** : le portail est exposé à Traefik / oauth2-proxy et son enrôlement repose sur un code et une clé d'autorité transmise dans le lien (`#ak=`), concepts absents ici ; l'enrôlement UDP exige une invitation signée. Un listener séparé n'est référencé par aucun Ingress ni Service public (seulement par le Service headless `rust-mesh-raft`), se protège par NetworkPolicy, refuse toute requête portant un en-tête de proxy (`X-Forwarded-*`, `Forwarded`, `CF-*`, `X-Real-IP`) et est limité en débit (60 requêtes/min par IP). Corps borné à 40 Kio.
+- **Fail fast, du moins coûteux au plus coûteux** : en-têtes de proxy, débit, taille, forme JSON, TokenReview, demande signée (`verify_join_request`), nom du nœud, PUIS seulement l'admission. Toute erreur de validation répond 403 (`Rejected`) sans écriture ; une réplique sans clé d'autorité, sans quorum ou une API Kubernetes injoignable répond 503 (`Unavailable`, à réessayer).
+- N'importe quelle réplique peut recevoir la demande : `authority::submit` transmet la commande au leader (Contrats v11). Le moteur reçoit la nouvelle liste de révocation (`EngineCmd::Revocations`) si l'admission a remplacé une identité.
+- Côté pod (`mesh_daemon::k8s_admission`) : sans `mesh.toml`, génération des clés (`create_join_request`, réutilisées d'une tentative à l'autre), lecture du jeton projeté à CHAQUE tentative (`MESH_K8S_TOKEN_FILE`, le kubelet le renouvelle), `POST` vers chaque autre réplique (`http://<pod>.<Service headless>:8083`, ou `MESH_K8S_ENTRIES`) ; première admission ou premier refus l'emporte, sinon nouvelle tentative toutes les 3 s. Un refus met le pod en erreur (pas de nouvelle tentative, `mesh status` l'affiche). Le bundle est appliqué par `mesh_node::join`, après contrôle optionnel de l'empreinte `MESH_K8S_AUTHORITY_KEY`. `MESH_SEEDS` reste réservé aux points d'entrée UDP WireGuard (pas des URL HTTP).
+
+## 2. Validation du jeton (`mesh_node::k8s`)
+
+`TokenReviewer` (trait, `review(token, audience) -> TokenReview`) : implémenté par `KubeClient` (`POST /apis/authentication.k8s.io/v1/tokenreviews`, `spec.audiences = [audience]`, jeton du compte de service des pods autorité relu à chaque appel) et par des faux dans les tests. `K8sPolicy { audience, namespace, service_account, peers }::verify` exige, dans cet ordre :
+
+1. jeton non vide, au plus 16 Kio ;
+2. `status.authenticated` (jeton expiré, signature, audience refusée par l'API : refus) ;
+3. l'audience configurée présente dans `status.audiences` ;
+4. `user.username == system:serviceaccount:<ns>:<sa>` (espace de noms et compte de service configurés) ;
+5. `user.extra["authentication.kubernetes.io/pod-name"]` présent (jeton lié à un pod ; les jetons projetés le sont) ;
+6. ce nom de pod figure dans `MESH_RAFT_PEERS` (liste vide : tout est refusé) ;
+7. `body.name` de la demande signée == nom du pod authentifié (un pod ne peut pas se faire admettre sous un autre nom).
+
+`admit_pod(dir, policy, reviewer, token, join_request)` enchaîne la validation puis l'admission : rôles `["member", "authority"]` (la promotion en votant est celle de la v13 : le moteur démarre sa réplique Raft, le leader l'ajoute apprenante puis votante, et lui envoie l'état et la clé d'autorité).
+
+## 3. Remplacement d'identité par nom de pod vérifié
+
+`AdmitOptions.replace_name` / `AdmitSpec.replace_name: Option<String>` (dans la commande répliquée `AuthCmd::Admit`, donc appliquée de façon déterministe par chaque réplique). Dans `admit_core`, après les preuves `replaces` de la v10 : toute AUTRE identité de l'IPAM portant ce nom est révoquée (liste signée, version + 1, motif « pod X remplacé par … », écrite avant l'IPAM) et son adresse libérée ; l'adresse reprise est celle de la dernière identité de ce nom (numéro de série le plus élevé), si elle est libre, sinon la première libre. `replace_name` n'est posé que par `admit_pod`, après validation du jeton : un code d'enrôlement ne permet toujours pas d'évincer un nœud.
+**Fondateur** : sa clé d'identité EST la clé d'autorité ; son ancienne identité de pod peut quand même être révoquée par ce chemin (la clé d'autorité, elle, reste valable : elle signe les certificats, les listes et le contexte ; seul le `node_id` de l'ancien pod 0 est invalidé). Le leader retire alors son votant du quorum (v13) pendant que le pod relancé, admis avec une nouvelle identité, est ajouté.
+
+## 4. Amorçage et fondateur
+
+- Nouveau cluster : pod 0 (`MESH_INIT_NODE`) fonde ; pods 1 et 2 réessayent jusqu'à ce que pod 0 réponde, sont admis `authority`, démarrent Raft et sont promus : trois votants sans étape humaine.
+- Pod sans état, autre que le fondateur : adhésion par jeton (jamais de fondation).
+- Fondateur sans état (`founder_decision`) : sonde `GET /api/k8s/state` des autres pods (`MESH_K8S_FOUNDER_WAIT`, 10 s par défaut, une sonde par seconde). Une réplique avec `mesh: true` : il **rejoint** par jeton (jamais de second mesh). Toutes répondent `mesh: false` (installation neuve), ou aucune ne répond à l'issue du délai : il fonde. `MESH_INVITE`, s'il est fourni, garde la priorité (adhésion manuelle de la v13).
+- Un redémarrage de conteneur dans le même pod conserve l'état (`emptyDir`) : pas de nouvelle identité. Une suppression de pod en crée une et révoque l'ancienne.
+
+## 5. Variables et RBAC
+
+`MESH_K8S_ADMISSION=on`, `MESH_K8S_TOKEN_FILE` (défaut `/var/run/secrets/rust-mesh/token`), `MESH_K8S_AUDIENCE` (défaut `rust-mesh`), `MESH_K8S_SERVICE_ACCOUNT` (défaut `rust-mesh`), `POD_NAMESPACE` / `POD_NAME`, `MESH_K8S_SERVICE` (défaut `rust-mesh-raft`), `MESH_K8S_ENTRIES`, `MESH_K8S_ADMISSION_ADDR`, `MESH_K8S_FOUNDER_WAIT`, `MESH_K8S_AUTHORITY_KEY` (optionnel), `MESH_RAFT_PEERS` (obligatoire : liste des pods admissibles).
+RBAC : `ServiceAccount rust-mesh` ; `ClusterRole` `tokenreviews.authentication.k8s.io` `create` + `ClusterRoleBinding` ; `Role` `pods` `get`/`patch` (label du leader) + `RoleBinding` ; volume `projected` `serviceAccountToken` (`audience: rust-mesh`, `expirationSeconds: 600`, `path: token`). Manifeste : `docker/k8s/rust-mesh.yaml`.
+
+## 6. Limites
+
+- Le transport entre pods est du HTTP clair dans le cluster. Le jeton (10 min, audience dédiée) pourrait être rejoué par un attaquant qui contrôle le DNS ou le réseau du cluster : la NetworkPolicy du manifeste et `MESH_K8S_AUTHORITY_KEY` (qui empêche d'entrer dans un faux mesh) limitent l'exposition ; un TLS interne est à étudier si le modèle de menace l'exige. Un jeton rejoué ne permet qu'à un pod de la liste d'être admis avec ses propres clés fournies par l'attaquant, jusqu'à expiration du jeton.
+- Une perte totale (aucun pod porteur d'un mesh) fonde un nouveau mesh : tous les appareils sont à réenrôler (inchangé, voir v13).
+- Les pods étrangers au StatefulSet (autre nom) ne peuvent jamais être admis par ce chemin : ils passent par un code d'enrôlement ou `mesh grant`.
+- Tests : `mesh-node` (`jeton_valide_admis…`, `refus_sans_aucune_ecriture`, `pod_relance_remplace_son_ancienne_identite`, `le_fondateur_relance_remplace_l_identite_du_fondateur`), `mesh-web` (`admission_http_acceptee_puis_refus_sans_ecriture`), `mesh-daemon` (`le_fondateur_rejoint_s_il_existe_un_quorum_et_fonde_sinon`, `pod_sans_etat_rejoint_par_jeton_et_le_fondateur_relance_rejoint`, `reponse_tokenreview_analysee`), `mesh-raft` (`admission_k8s_trois_votants_sans_etape_humaine_puis_pod_relance`, 3 votants puis pod 0 relancé).
