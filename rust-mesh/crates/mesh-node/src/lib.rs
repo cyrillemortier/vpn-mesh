@@ -33,6 +33,7 @@ pub mod authority;
 pub mod prune;
 pub mod k8s;
 pub mod context;
+pub mod create;
 pub use context::{load_context_info, context_version, load_context, save_context, verify_member_in_context, ContextInfo};
 pub use authority::{AuthCmd, AuthReply, AuthorityBackend, ExtApplier};
 
@@ -113,6 +114,10 @@ pub struct NodeConfig {
     /// `MESH_DNS_SHARE` l'emporte. Exige le rôle `dns` ; chaque serveur doit être joignable par le mesh à travers ce nœud.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dns_share: Vec<DnsShareEntry>,
+    /// Rôles donnés par défaut à un appareil enrôlé par code sur cette autorité (`member`, `invite` ; Contrats v27) :
+    /// équivalent de `MESH_DEFAULT_ROLES` pour un mesh sans manifeste (créé depuis Android). La variable d'environnement l'emporte.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub default_roles: Vec<String>,
 }
 
 /// Un DNS partagé dans `node.toml` (Contrats v25).
@@ -300,6 +305,7 @@ fn ensure_node_config(dir: &Path, name: &str, port: u16) -> Result<NodeConfig> {
             dns_suffix: None,
             dns_share: Vec::new(),
             dns_use_shared: true,
+            default_roles: Vec::new(),
             ipv6: true,
         }
     };
@@ -345,6 +351,11 @@ pub struct InitOptions {
 
 /// Crée un nouveau mesh : le nœud local en devient le fondateur et l'autorité.
 pub fn init_mesh(dir: &Path, o: &InitOptions) -> Result<MemberCert> {
+    init_mesh_with_roles(dir, o, &["authority", "admin"])
+}
+
+/// Comme `init_mesh`, avec les rôles du certificat du fondateur (Contrats v27 : `member, authority, invite` depuis Android).
+pub fn init_mesh_with_roles(dir: &Path, o: &InitOptions, roles: &[&str]) -> Result<MemberCert> {
     ensure_dir(dir)?;
     if dir.join(MESH_FILE).exists() {
         bail!("un mesh existe déjà dans {} (mesh.toml présent)", dir.display());
@@ -375,7 +386,7 @@ pub fn init_mesh(dir: &Path, o: &InitOptions) -> Result<MemberCert> {
         wg_key: wg.public(),
         mesh_ip: ip,
         routes: o.routes.clone(),
-        roles: vec!["authority".into(), "admin".into()],
+        roles: roles.iter().map(|r| r.to_string()).collect(),
         serial,
         issued_at: now,
         expires_at: None,
@@ -959,7 +970,7 @@ pub fn admit_portal(
     if body.name.is_empty() || body.name.len() > 64 {
         bail!("nom de nœud invalide");
     }
-    let roles = enroll_roles(invite, &default_enroll_roles());
+    let roles = enroll_roles(invite, &default_enroll_roles(authority_dir));
     let (bundle, crl) = admit_body(authority_dir, &body, &AdmitOptions { owner: Some(owner), roles, ..Default::default() })?;
     let cert = mesh_crypto::verify_cert(&bundle.mesh.authority_key, &bundle.mesh.mesh_id, &bundle.cert, mesh_core::now_secs())?;
     Ok((cert, bundle, crl))
@@ -994,8 +1005,12 @@ pub fn parse_default_roles(v: &str) -> Vec<String> {
     out
 }
 
-fn default_enroll_roles() -> Vec<String> {
-    std::env::var(DEFAULT_ROLES_ENV).map(|v| parse_default_roles(&v)).unwrap_or_default()
+/// Rôles par défaut d'un appareil enrôlé : `MESH_DEFAULT_ROLES` s'il est défini, sinon `default_roles` de `node.toml` (Contrats v27).
+fn default_enroll_roles(dir: &Path) -> Vec<String> {
+    match std::env::var(DEFAULT_ROLES_ENV) {
+        Ok(v) => parse_default_roles(&v),
+        Err(_) => read_toml::<NodeConfig>(&dir.join(NODE_FILE)).map(|c| parse_default_roles(&c.default_roles.join(","))).unwrap_or_default(),
+    }
 }
 
 /// Rôles d'un appareil enrôlé par code : `member` toujours, `invite` si le code le donne
@@ -1232,13 +1247,17 @@ pub async fn join_with_url(dir: &Path, url: &str, node_name: &str, listen_port: 
     check_bundle_authority(&bundle, &link.ak)?;
     let cert = apply_bundle(dir, &bundle)?;
     add_seeds(dir, extra_seeds)?;
-    if let Some(u) = relay_url_from_base(&link.base) {
+    // Une base `http://<IPv4>:<port>` est le serveur d'enrôlement d'un téléphone du réseau local (mesh autonome, Contrats v27) :
+    // ce n'est pas un relais WSS, et c'est un membre du mesh (premier pair à contacter).
+    let lan_base = is_lan_base(&link.base);
+    if !lan_base && let Some(u) = relay_url_from_base(&link.base) {
         let path = dir.join(NODE_FILE);
         if let Ok(mut c) = read_toml::<NodeConfig>(&path) {
             c.relay_url = Some(u);
             let _ = write_toml(&path, &c);
         }
     }
+    let via_entry = via_entry.or_else(|| lan_base.then(|| link.base.clone()));
     if let Some(base) = via_entry
         && let Some(hostport) = base.strip_prefix("http://")
         && let Ok(a) = hostport.parse::<std::net::SocketAddrV4>()
@@ -1248,6 +1267,18 @@ pub async fn join_with_url(dir: &Path, url: &str, node_name: &str, listen_port: 
         add_seeds(dir, &[format!("{}:{}", a.ip(), link.lan_udp_port)])?;
     }
     Ok(cert)
+}
+
+/// Vrai si la base du lien est `http://<IPv4>:<port>` : un serveur d'enrôlement local (sans nom public, Contrats v27).
+fn is_lan_base(base: &str) -> bool {
+    base.strip_prefix("http://").is_some_and(|h| h.parse::<std::net::SocketAddrV4>().is_ok())
+}
+
+/// Lien d'invitation d'un mesh autonome, sans URL publique (Contrats v27) : le serveur d'enrôlement de l'autorité sur son adresse locale
+/// (`http://<ip>:<port>/j/<code>#ak=<empreinte>&lan=<ip>:<port>[&sp=<port UDP>]`). Analysable par `parse_join_url`, essayé par `lan=` d'abord.
+pub fn local_join_link(addr: std::net::SocketAddrV4, code: &str, ak: &str, udp_port: u16) -> String {
+    let sp = if udp_port == DEFAULT_UDP_PORT { String::new() } else { format!("&sp={udp_port}") };
+    format!("http://{addr}/j/{code}#ak={ak}&lan={addr}{sp}")
 }
 
 /// Écrit `relay_url` dans `node.toml` s'il n'y en a pas (Contrats v9) ; vrai si elle a été écrite.

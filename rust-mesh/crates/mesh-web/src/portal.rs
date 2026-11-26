@@ -123,6 +123,20 @@ impl PortalState {
     pub(crate) fn link(&self, code: &str) -> String {
         format!("{}/j/{}#ak={}", self.public_url, code, self.fingerprint)
     }
+
+    /// Crée un code d'enrôlement pour l'autorité elle-même, sans passer par HTTP (téléphone autorité d'un mesh autonome, Contrats v27).
+    /// `owner` : nom inscrit dans le certificat des appareils admis. Retourne `{ id, code, ak, mesh_name, expires_at, uses_left }` ;
+    /// le lien (`url`) est composé par l'appelant (`mesh_node::local_join_link`) car seul lui connaît l'adresse locale servie.
+    pub fn create_local_code(&self, owner: &str, ttl_secs: u64, uses: u32, note: &str) -> Result<serde_json::Value, CodeError> {
+        let e = self.store.create_with(owner, owner, "link", ttl_secs, uses, note, false, now())?;
+        Ok(json!({ "id": e.id, "code": e.code, "ak": self.fingerprint, "mesh_name": self.mesh_name,
+                   "expires_at": e.expires_at, "uses_left": e.uses_left }))
+    }
+
+    /// Révoque un code créé par `create_local_code`.
+    pub fn revoke_local_code(&self, id: &str) -> bool {
+        self.store.revoke(id, None)
+    }
 }
 
 /// Vrai si `ip` est une adresse de CE nœud (bouclage, IP du pod, IP mesh) : un `bind` n'y réussit que pour une adresse locale, et une
@@ -413,6 +427,21 @@ pub async fn serve_portal(listener: tokio::net::TcpListener, st: Arc<PortalState
     Ok(())
 }
 
+/// Sert SEULEMENT les routes publiques (`/j/…`, `/api/info`, `/api/enroll`) jusqu'à `shutdown` : pour un serveur exposé au réseau local
+/// sans proxy d'identité (téléphone autorité, Contrats v27) ; les routes privées (identité lue dans des en-têtes) n'y sont jamais montées.
+pub async fn serve_public(listener: tokio::net::TcpListener, st: Arc<PortalState>, mut shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
+    axum::serve(listener, public_router(st).into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(async move {
+            while !*shutdown.borrow() {
+                if shutdown.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await?;
+    Ok(())
+}
+
 /// Démarre le portail depuis la configuration (lie `cfg.addr`).
 pub async fn run_portal(cfg: PortalConfig, shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
     let st = PortalState::new(cfg)?;
@@ -635,5 +664,54 @@ mod tests {
         }
         assert!(t.elapsed() < std::time::Duration::from_millis(500), "rejets rapides : {:?}", t.elapsed());
         assert_eq!(snap(), before, "aucune écriture du magasin de codes");
+    }
+
+    /// Mesh autonome (Contrats v27) : l'autorité crée un code localement, sert SEULEMENT les routes publiques sur son adresse locale
+    /// (aucune URL publique) ; un second nœud rejoint par le lien `http://<ip>:<port>/j/<code>#ak=…&lan=…`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mesh_autonome_adhesion_par_lien_local_sans_url_publique() {
+        let auth = tmp();
+        mesh_node::create::create_mesh(
+            &auth,
+            &mesh_node::create::CreateOptions {
+                mesh_name: "maison".into(),
+                node_name: "tablette".into(),
+                cidr: Some("10.90.0.0/16".parse().unwrap()),
+                listen_port: 51820,
+                default_roles: vec!["member".into(), "invite".into()],
+            },
+        )
+        .unwrap();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = match l.local_addr().unwrap() {
+            SocketAddr::V4(a) => a,
+            _ => unreachable!(),
+        };
+        let st = PortalState::new(PortalConfig { addr: addr.to_string(), state_dir: auth.clone(), ..Default::default() }).unwrap();
+        assert_eq!(st.public_url, format!("http://{addr}"), "sans URL publique : l'adresse locale sert de base");
+        let (tx, rx) = watch::channel(false);
+        tokio::spawn(serve_public(l, st.clone(), rx));
+        // routes privées (identité lue dans des en-têtes) : absentes du serveur local, même avec un en-tête forgé
+        let (code, _) = tokio::task::spawn_blocking(move || http(addr.into(), "GET", "/api/codes", &[("X-Auth-Request-Email", "x@y.z")], "")).await.unwrap();
+        assert_eq!(code, 404);
+        let c = st.create_local_code("tablette", 900, 1, "OnePlus").unwrap();
+        let link = mesh_node::local_join_link(addr, c["code"].as_str().unwrap(), c["ak"].as_str().unwrap(), 51820);
+        let second = tmp();
+        let cert = mesh_node::join_with_url(&second, &link, "oneplus", 51820, &[]).await.unwrap();
+        assert_eq!(cert.roles, ["member", "invite"], "rôles par défaut du mesh");
+        assert!(cert.mesh_ip.octets()[..2] == [10, 90]);
+        let n = mesh_node::load(&second).unwrap();
+        assert_eq!(n.mesh.name, "maison");
+        // pas de relais WSS vers un téléphone ; premier pair = l'adresse locale de l'autorité
+        assert_eq!(n.config.relay_url, None);
+        assert!(n.config.seeds.contains(&format!("{}:51820", addr.ip())), "seeds : {:?}", n.config.seeds);
+        // usage unique : le même lien ne sert plus
+        assert!(mesh_node::join_with_url(&tmp(), &link, "autre", 51820, &[]).await.is_err());
+        // un code révoqué est refusé
+        let c2 = st.create_local_code("tablette", 900, 1, "x").unwrap();
+        assert!(st.revoke_local_code(c2["id"].as_str().unwrap()));
+        let link2 = mesh_node::local_join_link(addr, c2["code"].as_str().unwrap(), c2["ak"].as_str().unwrap(), 51820);
+        assert!(mesh_node::join_with_url(&tmp(), &link2, "autre", 51820, &[]).await.is_err());
+        let _ = tx;
     }
 }

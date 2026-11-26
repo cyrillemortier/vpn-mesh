@@ -23,6 +23,6 @@ mod testutil;
 pub use console::{console_router, serve_console};
 pub use k8s_join::{K8sJoinState, k8s_join_router, serve_k8s_join};
 pub use mesh_api::mesh_api_router;
-pub use portal::{PortalConfig, PortalState, portal_router, public_router, run_portal, run_portal_with, serve_portal};
+pub use portal::{PortalConfig, PortalState, portal_router, public_router, run_portal, run_portal_with, serve_portal, serve_public};
 pub use relay::{RelayConfig, relay_router, relay_router_with_ws, serve_relay, serve_relay_with_ws};
 pub use status::{serve_status, start_status, status_router, status_router_with_api};
