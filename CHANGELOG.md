@@ -10,6 +10,9 @@ Versions [semver](https://semver.org/lang/fr/) : un tag `vX.Y.Z` publie la relea
 
 ## Non publié
 
+- **Créer un réseau depuis Android** (L6, Contrats v27) : bouton « Créer un réseau » (nom, appareil, plage /16 tirée au hasard dans `10.64.0.0/10`, jamais `10.73.0.0/16`) ; le téléphone devient l'autorité à un seul votant (fichiers, sans Raft) avec les rôles `member, authority, invite`. « Inviter un appareil » crée le code localement et sert l'enrôlement sur l'IP Wi-Fi, sans URL publique ni relais : lien `http://<ip>:<port>/j/<code>#ak=…&lan=…` (QR, partage, Bluetooth v19). Écran « Ce réseau » (autorité seulement) : membres, rôles par défaut des invités (`member` ou `member,invite`, `default_roles` de `node.toml`), accorder `invite` / `exit`, révoquer. Avertissement : la clé d'autorité n'existe que sur ce téléphone (parts de secours FROST plus tard). `mesh_node::create`, `mesh_node::local_join_link`, `mesh_web::serve_public`.
+- Une adhésion par un lien dont la base est `http://<IPv4>:<port>` ne définit plus de `relay_url` (ce n'est pas un relais WSS) et ajoute l'adresse locale de l'autorité aux seeds, même sans `lan=`.
+
 ## 0.8.0 — 2026-11-26
 
 - **Sorties Internet multiples** (Contrats v26) : choix par NOM (survit au redémarrage d'un pod), ensemble de sorties, modes `fixe`, `auto` (la plus rapide, hystérésis 20 % / 10 ms / 30 s) et `repartition` (par flux) ; `mesh exit use a,b|auto|all`, `mesh exit mode`, `mesh exit status` ; Android : Automatique / Répartition / sortie précise ; statut `exit_mode`, `exit_set`, `exit_elected`.

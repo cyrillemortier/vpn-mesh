@@ -38,6 +38,8 @@ class MainActivity : Activity() {
     private lateinit var joinButton: Button
     private lateinit var scanButton: Button
     private lateinit var inviteButton: Button
+    private lateinit var createButton: Button
+    private lateinit var networkButton: Button
     private var dialog: AlertDialog? = null
     private lateinit var bleButton: Button
     private var bleScanner: BlePairing.Scanner? = null
@@ -119,6 +121,19 @@ class MainActivity : Activity() {
             setOnClickListener { bleJoin() }
         }
         root.addView(bleButton, LinearLayout.LayoutParams(-1, -2))
+        // Créer son propre réseau (Contrats v27) : cet appareil en devient l'autorité (un seul votant).
+        createButton = Button(this).apply {
+            text = "Créer un réseau"
+            setOnClickListener { startCreate() }
+        }
+        root.addView(createButton, LinearLayout.LayoutParams(-1, -2))
+        // « Ce réseau » : réglages, visibles seulement sur l'autorité du réseau.
+        networkButton = Button(this).apply {
+            text = "Ce réseau"
+            visibility = View.GONE
+            setOnClickListener { showNetworkSettings() }
+        }
+        root.addView(networkButton, LinearLayout.LayoutParams(-1, -2))
         // Visible si le VPN est actif et que le certificat local porte le droit d'inviter.
         inviteButton = Button(this).apply {
             text = "Inviter un appareil"
@@ -388,26 +403,252 @@ class MainActivity : Activity() {
 
     private val leaveFiles = listOf("cert.toml", "mesh.toml", "node.toml")
 
-    /** Sauvegarde puis retire cert/mesh/node.toml (identity.key et wireguard.key sont conservées). */
+    /** État propre à l'autorité d'un réseau créé ici (Contrats v27) : mis de côté avec le reste pour qu'un nouveau réseau reparte de zéro. */
+    private val leaveAuthorityFiles = listOf("revocations.toml", "context.toml", "authority_cert.toml")
+
+    /**
+     * Sauvegarde puis retire cert/mesh/node.toml (identity.key et wireguard.key sont conservées). Pour l'autorité d'un réseau créé
+     * ici, le dossier `authority/` (membres, codes) et la liste de révocation sont aussi déplacés dans la sauvegarde : rien n'est perdu.
+     */
     private fun backupAndLeave(): File {
         val dir = stateDirFile()
         val bk = File(dir, "backup-" + System.currentTimeMillis()).apply { mkdirs() }
-        for (f in leaveFiles) {
+        for (f in leaveFiles + leaveAuthorityFiles) {
             val src = File(dir, f)
             if (src.exists()) {
                 src.copyTo(File(bk, f), overwrite = true)
                 src.delete()
             }
         }
+        File(dir, "authority").takeIf { it.isDirectory }?.let { a ->
+            a.copyRecursively(File(bk, "authority"), overwrite = true)
+            a.deleteRecursively()
+        }
         return bk
     }
 
     private fun restoreBackup(bk: File) {
         val dir = stateDirFile()
-        for (f in leaveFiles) {
+        for (f in leaveFiles + leaveAuthorityFiles) {
             val src = File(bk, f)
             if (src.exists()) src.copyTo(File(dir, f), overwrite = true)
         }
+        File(bk, "authority").takeIf { it.isDirectory }?.let { it.copyRecursively(File(dir, "authority"), overwrite = true) }
+    }
+
+    private fun isAuthority() = isMember() &&
+        MeshBridge.parse(MeshBridge.nativeIdentity(MeshVpnService.stateDir(this))).optBoolean("isAuthority")
+
+    /** « Créer un réseau » : confirmation si l'appareil est déjà membre (comme « Quitter et rejoindre »). */
+    private fun startCreate() {
+        if (joining) return
+        if (isMember()) {
+            val mesh = currentMeshName()
+            val auth = isAuthority()
+            dialog?.dismiss()
+            dialog = AlertDialog.Builder(this)
+                .setTitle("Créer un nouveau réseau ?")
+                .setMessage(
+                    "Quitter « $mesh » et créer un nouveau réseau ? Le VPN sera arrêté ; l'ancienne configuration est sauvegardée." +
+                        if (auth) "\n\nCe téléphone est l'AUTORITÉ de « $mesh » : les appareils de ce réseau continueront de fonctionner, " +
+                            "mais vous n'en serez plus l'administrateur ici." else ""
+                )
+                .setNegativeButton("Annuler", null)
+                .setPositiveButton("Continuer") { _, _ -> showCreateDialog(leave = true) }
+                .show()
+        } else {
+            showCreateDialog(leave = false)
+        }
+    }
+
+    private fun showCreateDialog(leave: Boolean) {
+        dialog?.dismiss()
+        val pad = dp(16)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad, pad, 0)
+        }
+        val meshName = EditText(this).apply {
+            hint = "Nom du réseau"
+            setText("maison")
+            setSingleLine()
+        }
+        val devName = EditText(this).apply {
+            hint = "Nom de cet appareil"
+            setText(defaultName())
+            setSingleLine()
+        }
+        val range = EditText(this).apply {
+            hint = "Plage d'adresses (vide = tirée au hasard)"
+            setSingleLine()
+        }
+        box.addView(meshName)
+        box.addView(devName)
+        box.addView(range)
+        box.addView(TextView(this).apply {
+            text = "Ce téléphone devient l'autorité du réseau (un seul votant) : il admet et révoque les appareils. " +
+                "La clé d'autorité reste SUR CE TÉLÉPHONE et n'est pas exportable : perdre ce téléphone, c'est perdre " +
+                "l'administration du réseau (les appareils déjà admis continuent de fonctionner). " +
+                "Plus tard : parts de secours (FROST).\n" +
+                "La plage est un /16 de 10.64.0.0/10, tiré au hasard."
+            textSize = 12f
+            setPadding(0, dp(8), 0, 0)
+        })
+        dialog = AlertDialog.Builder(this)
+            .setTitle("Créer un réseau")
+            .setView(ScrollView(this).apply { addView(box) })
+            .setNegativeButton("Annuler", null)
+            .setPositiveButton("Créer") { _, _ ->
+                createMesh(
+                    meshName.text.toString().trim().ifEmpty { "maison" },
+                    devName.text.toString().trim().ifEmpty { defaultName() },
+                    range.text.toString().trim(),
+                    leave,
+                )
+            }
+            .show()
+    }
+
+    private fun createMesh(meshName: String, device: String, range: String, leave: Boolean) {
+        if (joining) return
+        if (!leave && MeshVpnService.running) {
+            toast("Déconnectez le VPN avant de créer un réseau")
+            return
+        }
+        joining = true
+        joinButton.isEnabled = false
+        createButton.isEnabled = false
+        val dir = MeshVpnService.stateDir(this)
+        io.execute {
+            var backup: File? = null
+            if (leave) {
+                if (MeshVpnService.running) {
+                    runOnUiThread { disconnect() }
+                    var n = 0
+                    while (MeshVpnService.running && n++ < 60) Thread.sleep(100)
+                }
+                backup = backupAndLeave()
+            }
+            val res = MeshBridge.parse(MeshBridge.nativeMeshAdmin(dir, "create", meshName, device, range))
+            if (!res.optBoolean("ok") && backup != null) restoreBackup(backup)
+            runOnUiThread {
+                joining = false
+                joinButton.isEnabled = true
+                createButton.isEnabled = true
+                if (res.optBoolean("ok")) {
+                    toast("Réseau créé : ${res.optString("meshName")} (${res.optString("cidr")}). Connectez le VPN puis invitez vos appareils.")
+                } else {
+                    toast("Échec : ${res.optString("error", "erreur inconnue")}" + if (backup != null) " (ancienne configuration restaurée)" else "")
+                }
+                refreshStatus()
+            }
+        }
+    }
+
+    /** « Ce réseau » (autorité seulement) : nom, plage, membres, rôles par défaut des invités, droits et révocation. */
+    private fun showNetworkSettings() {
+        val dir = MeshVpnService.stateDir(this)
+        val info = MeshBridge.parse(MeshBridge.nativeMeshAdmin(dir, "info", "", "", ""))
+        if (!info.optBoolean("ok")) {
+            toast("Réglages indisponibles : ${info.optString("error")}")
+            return
+        }
+        dialog?.dismiss()
+        val pad = dp(16)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad, pad, 0)
+        }
+        val members = info.optJSONArray("members")
+        val count = (0 until (members?.length() ?: 0)).count { !members!!.getJSONObject(it).optBoolean("revoked") }
+        box.addView(TextView(this).apply {
+            text = "Réseau : ${info.optString("meshName")}\nPlage : ${info.optString("cidr")}\nMembres : $count"
+            textSize = 16f
+        })
+        box.addView(TextView(this).apply {
+            text = "Le nom et la plage sont fixés à la création."
+            textSize = 12f
+        })
+        val defaults = info.optJSONArray("defaultRoles")
+        val canInviteByDefault = (0 until (defaults?.length() ?: 0)).any { defaults!!.getString(it) == "invite" }
+        val inviteDefault = CheckBox(this).apply {
+            text = "Les appareils invités peuvent eux-mêmes inviter"
+            isChecked = canInviteByDefault
+        }
+        box.addView(inviteDefault)
+        box.addView(heading("Membres"))
+        for (i in 0 until (members?.length() ?: 0)) {
+            val m = members!!.getJSONObject(i)
+            val roles = m.optJSONArray("roles")
+            val rl = (0 until (roles?.length() ?: 0)).map { roles!!.getString(it) }
+            val revoked = m.optBoolean("revoked")
+            val self = m.optBoolean("self")
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, dp(6), 0, dp(6))
+                alpha = if (revoked) 0.45f else 1f
+            }
+            row.addView(TextView(this).apply {
+                text = "${m.optString("name")}  ${m.optString("meshIp")}" +
+                    (if (self) "  (ce téléphone)" else "") + (if (revoked) "  (révoqué)" else "") + "\n" + rl.joinToString(", ")
+            })
+            if (!self && !revoked) {
+                val btns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                fun roleButton(role: String, label: String) {
+                    val has = rl.contains(role)
+                    btns.addView(Button(this).apply {
+                        text = if (has) "Retirer $label" else "Accorder $label"
+                        textSize = 11f
+                        setOnClickListener {
+                            val r = MeshBridge.parse(MeshBridge.nativeMeshAdmin(dir, "grant", m.optString("name"), role, if (has) "0" else "1"))
+                            toast(if (r.optBoolean("ok")) "$label ${if (has) "retiré" else "accordé"} à ${m.optString("name")} (pris en compte à son prochain démarrage du VPN)"
+                                else "Échec : ${r.optString("error")}")
+                            showNetworkSettings()
+                        }
+                    }, LinearLayout.LayoutParams(0, -2, 1f))
+                }
+                roleButton("invite", "inviter")
+                roleButton("exit", "sortie")
+                btns.addView(Button(this).apply {
+                    text = "Révoquer"
+                    textSize = 11f
+                    setOnClickListener { confirmRevoke(m.optString("name")) }
+                }, LinearLayout.LayoutParams(0, -2, 1f))
+                row.addView(btns)
+            }
+            box.addView(row)
+        }
+        box.addView(TextView(this).apply {
+            text = "La clé d'autorité est sur ce téléphone : le perdre, c'est perdre l'administration du réseau (les membres continuent de " +
+                "fonctionner). Pas d'export de clé dans cette version ; plus tard : parts de secours (FROST)."
+            textSize = 12f
+            setPadding(0, dp(12), 0, 0)
+        })
+        dialog = AlertDialog.Builder(this)
+            .setTitle("Ce réseau")
+            .setView(ScrollView(this).apply { addView(box) })
+            .setNegativeButton("Fermer", null)
+            .setPositiveButton("Enregistrer") { _, _ ->
+                if (inviteDefault.isChecked != canInviteByDefault) {
+                    val r = MeshBridge.parse(MeshBridge.nativeMeshAdmin(dir, "default_roles", if (inviteDefault.isChecked) "member,invite" else "member", "", ""))
+                    toast(if (r.optBoolean("ok")) "Rôles par défaut enregistrés" else "Échec : ${r.optString("error")}")
+                }
+            }
+            .show()
+    }
+
+    private fun confirmRevoke(name: String) {
+        dialog?.dismiss()
+        dialog = AlertDialog.Builder(this)
+            .setTitle("Révoquer $name ?")
+            .setMessage("L'appareil ne pourra plus rejoindre le réseau (irréversible).")
+            .setNegativeButton("Annuler") { _, _ -> showNetworkSettings() }
+            .setPositiveButton("Révoquer") { _, _ ->
+                val r = MeshBridge.parse(MeshBridge.nativeMeshAdmin(MeshVpnService.stateDir(this), "revoke", name, "", ""))
+                toast(if (r.optBoolean("ok")) "$name révoqué" else "Échec : ${r.optString("error")}")
+                showNetworkSettings()
+            }
+            .show()
     }
 
     private fun onToggle() {
@@ -472,6 +713,8 @@ class MainActivity : Activity() {
         joinButton.visibility = if (running) View.GONE else View.VISIBLE
         scanButton.visibility = if (running) View.GONE else View.VISIBLE
         bleButton.visibility = if (running) View.GONE else View.VISIBLE
+        createButton.visibility = if (running) View.GONE else View.VISIBLE
+        networkButton.visibility = if (isAuthority()) View.VISIBLE else View.GONE
         inviteButton.visibility = if (running && st.optBoolean("can_invite")) View.VISIBLE else View.GONE
 
         val snap = TrafficMonitor.snapshot(this)

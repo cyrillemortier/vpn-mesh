@@ -440,6 +440,172 @@ fn op_relay_start(bind_ip: &str, port: u16, authority_ip: &str) -> String {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// Mesh créé sur l'appareil (Contrats v27) : autorité locale, serveur d'enrôlement Wi-Fi, réglages
+// ---------------------------------------------------------------------------
+
+/// Canal de commandes du moteur en marche (révocations diffusées aux pairs) ; vide VPN arrêté.
+static ENGINE_CMD: Mutex<Option<tokio::sync::mpsc::UnboundedSender<mesh_dataplane::EngineCmd>>> = Mutex::new(None);
+
+fn engine_send(cmd: mesh_dataplane::EngineCmd) -> bool {
+    ENGINE_CMD.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|tx| tx.send(cmd).is_ok())
+}
+
+/// Serveur d'enrôlement local de l'autorité Android (routes publiques seulement) et son état de portail.
+struct PortalHandle {
+    stop: watch::Sender<bool>,
+    thread: JoinHandle<()>,
+    state: std::sync::Arc<mesh_web::PortalState>,
+    addr: std::net::SocketAddrV4,
+    udp_port: u16,
+    owner: String,
+}
+
+static PORTAL: Mutex<Option<PortalHandle>> = Mutex::new(None);
+
+fn portal_stop() {
+    let h = PORTAL.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(h) = h {
+        let _ = h.stop.send(true);
+        let _ = h.thread.join();
+    }
+}
+
+fn jerr(m: impl std::fmt::Display) -> String {
+    serde_json::json!({ "ok": false, "error": format!("{m:#}") }).to_string()
+}
+
+fn member_json(n: &mesh_node::NodeRecord, self_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "name": n.name, "nodeId": n.node_id.to_string(), "meshIp": n.mesh_ip.to_string(),
+        "roles": n.roles, "revoked": n.revoked, "self": n.node_id.to_string() == self_id,
+    })
+}
+
+/// Démarre le serveur d'enrôlement de l'autorité sur `bind_ip:port` (port occupé : éphémère). Aucune URL publique : le lien porte l'adresse Wi-Fi.
+fn op_portal_start(dir: &Path, bind_ip: &str, port: u16) -> String {
+    let Ok(bind) = bind_ip.parse::<std::net::Ipv4Addr>() else { return jerr("adresse Wi-Fi invalide") };
+    let node = match mesh_node::load(dir) {
+        Ok(n) if n.is_authority() => n,
+        Ok(_) => return jerr("cet appareil n'est pas l'autorité du réseau"),
+        Err(e) => return jerr(e),
+    };
+    portal_stop();
+    let listener = match std::net::TcpListener::bind((bind, port)).or_else(|_| std::net::TcpListener::bind((bind, 0))) {
+        Ok(l) => l,
+        Err(e) => return jerr(format!("serveur d'invitation impossible : {e}")),
+    };
+    let _ = listener.set_nonblocking(true);
+    let addr = match listener.local_addr() {
+        Ok(std::net::SocketAddr::V4(a)) => a,
+        Ok(_) => return jerr("adresse inattendue"),
+        Err(e) => return jerr(e),
+    };
+    let state = match mesh_web::PortalState::new(mesh_web::PortalConfig { addr: addr.to_string(), state_dir: dir.to_path_buf(), ..Default::default() }) {
+        Ok(s) => s,
+        Err(e) => return jerr(e),
+    };
+    state.set_crl_sink(std::sync::Arc::new(|crl| {
+        engine_send(mesh_dataplane::EngineCmd::Revocations(crl));
+    }));
+    let (stop, rx) = watch::channel(false);
+    let st = state.clone();
+    let thread = std::thread::Builder::new().name("mesh-portal".into()).spawn(move || {
+        let Ok(rt) = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() else { return };
+        rt.block_on(async move {
+            let Ok(l) = tokio::net::TcpListener::from_std(listener) else { return };
+            if let Err(e) = mesh_web::serve_public(l, st, rx).await {
+                tracing::warn!("serveur d'invitation : {e}");
+            }
+        });
+    });
+    match thread {
+        Ok(thread) => {
+            *PORTAL.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(PortalHandle { stop, thread, state, addr, udp_port: node.config.listen_port, owner: node.config.name.clone() });
+            serde_json::json!({ "ok": true, "addr": addr.to_string(), "port": addr.port() }).to_string()
+        }
+        Err(e) => jerr(e),
+    }
+}
+
+/// Crée un code d'enrôlement local et renvoie le lien `http://<ip Wi-Fi>:<port>/j/<code>#ak=…&lan=…` (aucune URL publique).
+fn op_local_invite(ttl_secs: u64, uses: u32, note: &str) -> String {
+    let guard = PORTAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(p) = guard.as_ref() else { return jerr("serveur d'invitation non démarré") };
+    match p.state.create_local_code(&p.owner, ttl_secs, uses, note) {
+        Ok(mut v) => {
+            let link = mesh_node::local_join_link(p.addr, v["code"].as_str().unwrap_or(""), v["ak"].as_str().unwrap_or(""), p.udp_port);
+            v["url"] = serde_json::json!(link);
+            v["ok"] = serde_json::json!(true);
+            v.as_object_mut().map(|o| o.remove("code"));
+            v.to_string()
+        }
+        Err(e) => jerr(match e {
+            mesh_web::codes::CodeError::Limit(m) => m.to_string(),
+            other => other.to_string(),
+        }),
+    }
+}
+
+fn op_local_invite_revoke(id: &str) -> String {
+    let guard = PORTAL.lock().unwrap_or_else(|e| e.into_inner());
+    let ok = guard.as_ref().is_some_and(|p| p.state.revoke_local_code(id));
+    serde_json::json!({ "ok": ok }).to_string()
+}
+
+/// Création et administration du mesh de cet appareil. `op` : `create` (a = nom du réseau, b = nom de l'appareil, c = plage ou vide),
+/// `info`, `default_roles` (a = rôles séparés par des virgules), `revoke` (a = nœud), `grant` (a = nœud, b = rôle, c = `1`/`0`).
+fn op_mesh_admin(dir: &Path, op: &str, a: &str, b: &str, c: &str) -> String {
+    logcat::init();
+    let res: anyhow::Result<serde_json::Value> = (|| match op {
+        "create" => {
+            let cidr = match c.trim() {
+                "" => None,
+                s => Some(s.parse::<ipnet::Ipv4Net>().map_err(|e| anyhow::anyhow!("plage invalide : {e}"))?),
+            };
+            if dir.join("mesh.toml").exists() {
+                anyhow::bail!("cet appareil est déjà membre d'un réseau");
+            }
+            let cert = mesh_node::create::create_mesh(
+                dir,
+                &mesh_node::create::CreateOptions { mesh_name: a.into(), node_name: b.into(), cidr, listen_port: DEFAULT_PORT, default_roles: vec![] },
+            )?;
+            let n = mesh_node::load(dir)?;
+            Ok(serde_json::json!({ "meshName": n.mesh.name, "meshIp": cert.mesh_ip.to_string(), "cidr": n.mesh.address_space.to_string() }))
+        }
+        "info" => {
+            let s = mesh_node::create::mesh_summary(dir)?;
+            Ok(serde_json::json!({
+                "meshName": s.name, "cidr": s.cidr.to_string(), "defaultRoles": s.default_roles,
+                "members": s.members.iter().map(|m| member_json(m, &s.self_node_id)).collect::<Vec<_>>(),
+            }))
+        }
+        "default_roles" => {
+            let roles: Vec<String> = a.split(',').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect();
+            Ok(serde_json::json!({ "defaultRoles": mesh_node::create::set_default_roles(dir, &roles)? }))
+        }
+        "revoke" => {
+            let (entry, crl) = mesh_node::revoke(dir, a, "révoqué depuis l'application")?;
+            let live = engine_send(mesh_dataplane::EngineCmd::Revocations(crl));
+            Ok(serde_json::json!({ "revoked": entry.node_id.to_string(), "broadcast": live }))
+        }
+        "grant" => {
+            let rec = mesh_node::set_role(dir, a, b, c == "1")?;
+            Ok(serde_json::json!({ "name": rec.name, "roles": rec.roles }))
+        }
+        other => anyhow::bail!("opération inconnue : {other}"),
+    })();
+    match res {
+        Ok(mut v) => {
+            v["ok"] = serde_json::json!(true);
+            v.to_string()
+        }
+        Err(e) => jerr(e),
+    }
+}
+
 /// Instance en cours d'exécution.
 struct Running {
     shutdown: watch::Sender<bool>,
@@ -577,12 +743,15 @@ fn run_engine(
         // renouvelle jamais seul, et Android n'a pas de `mesh renew` ; sans cela un rôle accordé après
         // l'enrôlement (`mesh grant <nœud> invite|exit`) n'arrivait jamais. Le certificat renouvelé est
         // enregistré par `persist` (NodeStore). `_cmd_tx` reste vivant tant que le moteur tourne.
-        let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-        let _ = _cmd_tx.send(mesh_dataplane::EngineCmd::RenewNow);
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let _ = cmd_tx.send(mesh_dataplane::EngineCmd::RenewNow);
         cfg.commands = Some(cmd_rx);
+        // Les actions de l'autorité locale (révocation, Contrats v27) atteignent le moteur par ce canal.
+        *ENGINE_CMD.lock().unwrap_or_else(|e| e.into_inner()) = Some(cmd_tx);
         if let Err(e) = mesh_dataplane::Engine::run(cfg, tun, udp, routes, status, shutdown).await {
             tracing::error!("engine: {e:#}");
         }
+        *ENGINE_CMD.lock().unwrap_or_else(|e| e.into_inner()) = None;
     });
 }
 
@@ -844,12 +1013,75 @@ mod jni_glue {
     }
 
     #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_rustmesh_vpn_MeshBridge_nativeMeshAdmin<'l>(
+        mut env: EnvUnowned<'l>,
+        _c: JClass<'l>,
+        state_dir: JString<'l>,
+        op: JString<'l>,
+        a: JString<'l>,
+        b: JString<'l>,
+        c: JString<'l>,
+    ) -> JString<'l> {
+        env.with_env(|env| -> JResult<_> {
+            let dir = dir_of(env, &state_dir)?;
+            let (op, a, b, c) = (arg(env, &op)?, arg(env, &a)?, arg(env, &b)?, arg(env, &c)?);
+            JString::from_str(env, op_mesh_admin(&dir, &op, &a, &b, &c))
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_rustmesh_vpn_MeshBridge_nativePortalStart<'l>(
+        mut env: EnvUnowned<'l>,
+        _c: JClass<'l>,
+        state_dir: JString<'l>,
+        bind_ip: JString<'l>,
+        port: i32,
+    ) -> JString<'l> {
+        env.with_env(|env| -> JResult<_> {
+            let dir = dir_of(env, &state_dir)?;
+            let b = arg(env, &bind_ip)?;
+            JString::from_str(env, op_portal_start(&dir, &b, port.clamp(0, 65535) as u16))
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_rustmesh_vpn_MeshBridge_nativeLocalInviteCreate<'l>(
+        mut env: EnvUnowned<'l>,
+        _c: JClass<'l>,
+        ttl_secs: i64,
+        uses: i32,
+        note: JString<'l>,
+    ) -> JString<'l> {
+        env.with_env(|env| -> JResult<_> {
+            let note = arg(env, &note)?;
+            JString::from_str(env, op_local_invite(ttl_secs.max(0) as u64, uses.max(0) as u32, &note))
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_rustmesh_vpn_MeshBridge_nativeLocalInviteRevoke<'l>(
+        mut env: EnvUnowned<'l>,
+        _c: JClass<'l>,
+        id: JString<'l>,
+    ) -> JString<'l> {
+        env.with_env(|env| -> JResult<_> {
+            let id = arg(env, &id)?;
+            JString::from_str(env, op_local_invite_revoke(&id))
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+    }
+
+    #[unsafe(no_mangle)]
     pub extern "system" fn Java_com_rustmesh_vpn_MeshBridge_nativeRelayStop<'l>(
         mut env: EnvUnowned<'l>,
         _c: JClass<'l>,
     ) {
         env.with_env(|_env| -> JResult<_> {
             relay_stop();
+            portal_stop();
             Ok(())
         })
         .resolve::<ThrowRuntimeExAndDefault>()
@@ -1102,6 +1334,65 @@ mod tests {
         let mut e = d.clone();
         apply_dns(&mut e, true, false, "");
         assert!(e.enabled && !e.use_shared);
+    }
+
+    fn tmp() -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("mesh-android-test-{}", mesh_core::NodeId::random().unwrap().short()));
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn j(s: String) -> serde_json::Value {
+        serde_json::from_str(&s).unwrap()
+    }
+
+    /// Parcours complet du téléphone autorité : création, serveur d'invitation Wi-Fi, lien local, adhésion d'un second nœud,
+    /// réglages (rôles par défaut, droits, révocation).
+    #[test]
+    fn telephone_autorite_cree_invite_et_administre() {
+        let dir = tmp();
+        let c = j(op_mesh_admin(&dir, "create", "maison", "Tablette", ""));
+        assert_eq!(c["ok"], true, "{c}");
+        let cidr: ipnet::Ipv4Net = c["cidr"].as_str().unwrap().parse().unwrap();
+        assert!("10.64.0.0/10".parse::<ipnet::Ipv4Net>().unwrap().contains(&cidr));
+        assert_eq!(j(op_mesh_admin(&dir, "create", "autre", "T", ""))["ok"], false, "déjà membre");
+        let id = j(op_identity(&dir));
+        assert_eq!((id["isAuthority"].clone(), id["canInvite"].clone()), (true.into(), true.into()));
+        assert_eq!(id["roles"], serde_json::json!(["member", "authority", "invite"]));
+
+        let p = j(op_portal_start(&dir, "127.0.0.1", 0));
+        assert_eq!(p["ok"], true, "{p}");
+        let inv = j(op_local_invite(900, 1, "OnePlus"));
+        assert_eq!(inv["ok"], true, "{inv}");
+        let url = inv["url"].as_str().unwrap().to_string();
+        assert!(url.starts_with("http://127.0.0.1:") && url.contains("/j/") && url.contains("&lan=127.0.0.1:"), "{url}");
+        assert!(inv.get("code").is_none(), "le code brut n'est pas exposé hors du lien");
+
+        let second = tmp();
+        let r = j(op_join_url(&second, &url, "oneplus"));
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["meshName"], "maison");
+
+        // réglages
+        let info = j(op_mesh_admin(&dir, "info", "", "", ""));
+        assert_eq!(info["members"].as_array().unwrap().len(), 2);
+        assert_eq!(info["defaultRoles"], serde_json::json!(["member"]));
+        let g = j(op_mesh_admin(&dir, "grant", "oneplus", "invite", "1"));
+        assert!(g["roles"].as_array().unwrap().iter().any(|r| r == "invite"), "{g}");
+        let g = j(op_mesh_admin(&dir, "grant", "oneplus", "exit", "1"));
+        assert!(g["roles"].as_array().unwrap().iter().any(|r| r == "exit"), "{g}");
+        assert_eq!(j(op_mesh_admin(&dir, "default_roles", "member,invite,exit", "", ""))["defaultRoles"], serde_json::json!(["member", "invite"]));
+        let r = j(op_mesh_admin(&dir, "revoke", "oneplus", "", ""));
+        assert_eq!((r["ok"].clone(), r["broadcast"].clone()), (true.into(), false.into()), "moteur arrêté : écrit seulement");
+        assert_eq!(j(op_mesh_admin(&dir, "revoke", "Tablette", "", ""))["ok"], false);
+        let info = j(op_mesh_admin(&dir, "info", "", "", ""));
+        assert!(info["members"].as_array().unwrap().iter().any(|m| m["name"] == "oneplus" && m["revoked"] == true));
+        assert_eq!(j(op_local_invite_revoke(inv["id"].as_str().unwrap()))["ok"], true);
+        portal_stop();
+        assert_eq!(j(op_local_invite(900, 1, ""))["ok"], false, "serveur arrêté");
+        // un appareil non autorité ne peut ni démarrer le serveur ni lire les réglages
+        assert_eq!(j(op_portal_start(&second, "127.0.0.1", 0))["ok"], false);
+        assert_eq!(j(op_mesh_admin(&second, "info", "", "", ""))["ok"], false);
     }
 }
 

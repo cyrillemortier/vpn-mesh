@@ -38,7 +38,28 @@ object MeshBridge {
     /** Démarre le relais d'enrôlement sur `bindIp:port` (port occupé : éphémère) : JSON `{ok, addr, port}`. */
     @JvmStatic external fun nativeRelayStart(bindIp: String, port: Int, authorityIp: String): String
 
+    /** Arrête le relais d'enrôlement et le serveur d'invitation local (Contrats v27). */
     @JvmStatic external fun nativeRelayStop()
+
+    /**
+     * Création et administration du mesh de CET appareil (Contrats v27) ; JSON `{ok, …}` ou `{ok:false, error}`. `op` :
+     * `create` (a = nom du réseau, b = nom de l'appareil, c = plage CIDR ou vide = tirée au hasard) ; `info` (nom, plage, membres,
+     * rôles par défaut) ; `default_roles` (a = `member` ou `member,invite`) ; `revoke` (a = nom du membre) ; `grant` (a = nom,
+     * b = `invite` ou `exit`, c = `1` accorder / `0` retirer).
+     */
+    @JvmStatic external fun nativeMeshAdmin(stateDir: String, op: String, a: String, b: String, c: String): String
+
+    /**
+     * Autorité locale : démarre le serveur d'invitation sur l'IP Wi-Fi (`bindIp:port`, port occupé : éphémère), sans URL publique :
+     * JSON `{ok, addr}`. Arrêté par [nativeRelayStop].
+     */
+    @JvmStatic external fun nativePortalStart(stateDir: String, bindIp: String, port: Int): String
+
+    /** Autorité locale : crée un code (sans passer par le mesh) et rend le lien : JSON `{ok, id, url, expires_at}`. */
+    @JvmStatic external fun nativeLocalInviteCreate(ttlSecs: Long, uses: Int, note: String): String
+
+    /** Autorité locale : révoque un code créé par [nativeLocalInviteCreate] : JSON `{ok}`. */
+    @JvmStatic external fun nativeLocalInviteRevoke(id: String): String
 
     /** JSON `{address, prefix, mtu, routes[], listenPort, meshDns{enabled, ip, suffix}, exit?}` ou `{error}`. */
     @JvmStatic external fun nativeConfig(stateDir: String): String

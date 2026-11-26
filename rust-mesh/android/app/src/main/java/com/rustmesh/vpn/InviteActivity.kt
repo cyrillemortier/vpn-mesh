@@ -26,6 +26,9 @@ import java.util.concurrent.Executors
  * `https://<public>/j/<code>#ak=…&lan=<ip:port>`). Le relais et le code sont arrêtés à la fermeture
  * ou à l'expiration.
  *
+ * Si cet appareil EST l'autorité (réseau créé ici, Contrats v27), le code est créé localement et le serveur d'invitation
+ * est celui de l'autorité sur l'IP Wi-Fi : lien `http://<IP Wi-Fi>:<port>/j/<code>#ak=…&lan=…`, sans URL publique ni relais Internet.
+ *
  * Le socket sortant du relais passe par le VPN de l'app (l'IP de l'autorité est dans le CIDR du mesh ;
  * l'app n'est pas exclue de son propre VPN : aucun `addDisallowedApplication`).
  */
@@ -45,6 +48,8 @@ class InviteActivity : Activity() {
     private var codeId: String? = null
     private var authorityIp = ""
     private var relayOn = false
+    /** Cet appareil EST l'autorité du réseau (Contrats v27) : code créé localement, serveur d'invitation sur le Wi-Fi. */
+    private var localAuthority = false
     private var closed = false
     private lateinit var ble: Button
     private var advertiser: BlePairing.Advertiser? = null
@@ -120,8 +125,43 @@ class InviteActivity : Activity() {
         info.setTextColor(Color.parseColor("#B71C1C"))
     }
 
+    /** Autorité locale : code créé sans passer par le mesh, lien `http://<IP Wi-Fi>:<port>/j/<code>#ak=…&lan=…` (aucune URL publique). */
+    private fun prepareLocal(st: org.json.JSONObject) {
+        localAuthority = true
+        val wifi = wifiIp(st.optString("mesh_ip"))
+            ?: return fail("Aucun Wi-Fi : connectez ce téléphone à un Wi-Fi (ou activez le point d'accès) ; le nouvel appareil rejoint par le réseau local.")
+        val server = MeshBridge.parse(MeshBridge.nativePortalStart(MeshVpnService.stateDir(this), wifi, 8099))
+        if (!server.optBoolean("ok")) return fail("Serveur d'invitation impossible : ${server.optString("error")}")
+        relayOn = true
+        val res = MeshBridge.parse(MeshBridge.nativeLocalInviteCreate(900, 1, "Android " + (android.os.Build.MODEL ?: "")))
+        if (!res.optBoolean("ok")) {
+            MeshBridge.nativeRelayStop()
+            relayOn = false
+            return fail(res.optString("error", "erreur inconnue"))
+        }
+        codeId = res.optString("id")
+        expiresAt = res.optLong("expires_at")
+        val url = res.optString("url")
+        val vpnNote = if (MeshVpnService.running) "" else "\nConnectez le VPN de ce téléphone : le nouvel appareil doit pouvoir le joindre."
+        show(url, "Le nouvel appareil doit être sur le même Wi-Fi (${server.optString("addr")}).$vpnNote")
+    }
+
+    private fun show(url: String, lanNote: String) {
+        val matrix = MeshBridge.nativeQr(url)
+        runOnUiThread {
+            if (closed) return@runOnUiThread
+            if (!qr.setMatrix(matrix)) return@runOnUiThread fail("QR impossible à générer.")
+            link = url
+            info.text = "Scannez ce QR avec l'application rust-mesh du nouvel appareil (usage unique).\n$lanNote"
+            share.isEnabled = true
+            ble.isEnabled = true
+            handler.post(tick)
+        }
+    }
+
     private fun prepare() {
         val st = MeshBridge.parse(MeshBridge.nativeStatus())
+        if (MeshBridge.parse(MeshBridge.nativeIdentity(MeshVpnService.stateDir(this))).optBoolean("isAuthority")) return prepareLocal(st)
         if (!MeshVpnService.running || !st.has("mesh_name")) return fail("Connectez d'abord le VPN : le code est demandé à l'autorité par le mesh.")
         authorityIp = st.optString("authority_ip", "")
         if (authorityIp.isEmpty() || authorityIp == "null") return fail("Autorité injoignable pour le moment (aucun pair autorité connecté). Réessayez dans quelques secondes.")
@@ -154,16 +194,7 @@ class InviteActivity : Activity() {
                 lanNote = "Relais Wi-Fi indisponible (${relay.optString("error")}) : lien public seul."
             }
         }
-        val matrix = MeshBridge.nativeQr(url)
-        runOnUiThread {
-            if (closed) return@runOnUiThread
-            if (!qr.setMatrix(matrix)) return@runOnUiThread fail("QR impossible à générer.")
-            link = url
-            info.text = "Scannez ce QR avec l'application rust-mesh du nouvel appareil (usage unique).\n$lanNote"
-            share.isEnabled = true
-            ble.isEnabled = true
-            handler.post(tick)
-        }
+        show(url, lanNote)
     }
 
     /** IP Wi-Fi (ou point d'accès) du téléphone, hors adresse mesh. */
@@ -241,12 +272,14 @@ class InviteActivity : Activity() {
         val id = codeId
         val ip = authorityIp
         val relay = relayOn
+        val local = localAuthority
         codeId = null
         relayOn = false
         if (id == null && !relay) return
         Thread {
+            if (!id.isNullOrEmpty() && local) MeshBridge.nativeLocalInviteRevoke(id)
             if (relay) MeshBridge.nativeRelayStop()
-            if (!id.isNullOrEmpty() && ip.isNotEmpty()) MeshBridge.nativeInviteRevoke(ip, id)
+            if (!id.isNullOrEmpty() && ip.isNotEmpty() && !local) MeshBridge.nativeInviteRevoke(ip, id)
         }.start()
     }
 

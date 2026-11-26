@@ -31,6 +31,7 @@
 | [v24](#contrats-v24-url-de-relais-suivie-depuis-lautorité-071) | URL de relais suivie depuis l'autorité (retrait des alias `mesh.*`) | 0.7.1 |
 | [v25](#contrats-v25-dns-partagés-annoncés-par-les-nœuds-071) | DNS partagés annoncés par les nœuds (`dns_share`, rôle `dns`, `MESH_DNS_SHARE`, `mesh dns share`) | 0.7.1 |
 | [v26](#contrats-v26-relais-entre-répliques-sorties-multiples-purge-des-révoqués-080) | relais entre répliques, sorties Internet multiples (par nom, élection, répartition), purge des identités révoquées | 0.8.0 |
+| [v27](#contrats-v27-créer-un-mesh-depuis-android-090) | créer un mesh depuis Android (autorité locale à un votant, plage tirée au hasard, invitation sans URL publique, réglages du mesh) | 0.9.0 |
 
 
 Ce document fige les API publiques entre crates pour permettre un développement
@@ -1249,3 +1250,30 @@ Dès qu'un mesh existe, le **leader Raft** écrit (création seule, jamais d'éc
 - **Liste de révocation** : l'entrée reste tant que le certificat peut être présenté, pour que l'identité purgée ne puisse pas se réadmettre. Si le certificat avait une expiration dépassée (marge d'un jour), l'entrée est retirée (nouvelle version signée) : un certificat expiré est refusé de toute façon. Les certificats sans expiration (pods par défaut) laissent l'entrée ; il n'existe pas d'autre compaction, la liste reste plafonnée à `MAX_CRL_ENTRIES` (200) : utiliser `cert_ttl_secs` pour que les entrées puissent être compactées.
 - **Déclenchement** : le leader Raft vérifie toutes les 10 min (`prune_due`) et n'écrit une commande que si quelque chose est à purger. `MESH_PRUNE_REVOKED_DAYS` : jours (défaut 7 ; `0` = immédiat, pour les essais ; `off` = jamais). Lue côté démon seulement.
 - Tests (`mesh-node` `prune::tests`) : purge après N jours, trop tôt, IP de l'identité active conservée, entrée de liste conservée sans expiration, retirée avec expiration (version + 1), variable d'environnement.
+
+# Contrats v27 : créer un mesh depuis Android (0.9.0)
+
+## A. Création
+
+- **Autorité locale** : `mesh_node::create::create_mesh(dir, &CreateOptions { mesh_name, node_name, cidr: Option<Ipv4Net>, listen_port, default_roles })` appelle `init_mesh_with_roles` (nouveau ; `init_mesh` garde `authority, admin`). Aucun Raft : Raft n'est pas compilé pour Android, l'autorité est l'autorité unique par fichiers de `mesh init` sans `MESH_RAFT` (la clé d'autorité est `identity.key` de l'appareil, dans le répertoire d'état de l'application). Rôles du certificat du fondateur : `member`, `authority`, `invite` ; le téléphone ne prend jamais `exit` (seul un autre membre le reçoit, par `grant`).
+- **Plage** : `mesh init` ne tirait pas au hasard ; `create::pick_range(rand, avoid)` / `random_range` choisissent un `/16` aligné dans `10.64.0.0/10` (10.64 à 10.127, 63 candidats), jamais `10.73.0.0/16` (homelab, `RESERVED_RANGES`). Une plage imposée doit être alignée, d'au plus `/24`, hors du homelab. Nom du réseau et de l'appareil : 1 à 64 caractères.
+- **JNI** : `nativeMeshAdmin(stateDir, op, a, b, c)` (`create`, `info`, `default_roles`, `revoke`, `grant`), réponse JSON `{ok, …}`. Une autorité qui quitte son réseau (« Créer un réseau » / « Rejoindre » alors que l'appareil est membre) met aussi `authority/` (membres, codes), `revocations.toml`, `context.toml` et `authority_cert.toml` dans la sauvegarde `backup-<date>/`.
+
+## B. Inviter depuis le téléphone autorité, sans URL publique
+
+- Le téléphone sert les routes PUBLIQUES du portail (`/j/<code>`, `/api/info`, `/api/enroll`) sur son IP Wi-Fi (`mesh_web::serve_public`, port 8099 sinon éphémère) ; jamais les routes privées (identité lue dans des en-têtes). Le code est créé sans HTTP (`PortalState::create_local_code`, `revoke_local_code`) ; aucun relais vers une autre autorité. JNI : `nativePortalStart(stateDir, bindIp, port)`, `nativeLocalInviteCreate(ttl, uses, note)`, `nativeLocalInviteRevoke(id)`, arrêt par `nativeRelayStop`.
+- **Format du lien** quand `public_url` est absent : `mesh_node::local_join_link(addr, code, ak, udp_port)` = `http://<ip>:<port>/j/<code>#ak=<empreinte>&lan=<ip>:<port>[&sp=<port UDP si ≠ 51820>]`. `parse_join_url` l'analyse sans changement (base `http://<ip>:<port>`, `lan` renseigné) ; même sans `lan=`, la base locale est essayée (`BasePlan` étape finale). L'empreinte `ak` reste obligatoire (épinglage).
+- **Adhésion** (`join_with_url`) : une base `http://<IPv4>:<port>` (`is_lan_base`) n'est pas un relais WSS : `relay_url` n'est PAS défini ; son adresse (avec `sp`, 51820 par défaut) est ajoutée aux seeds, comme une entrée `lan=` ou `pub=`. Le nœud rejoint ensuite l'autorité par UDP sur le Wi-Fi (chemin LAN direct, v22). Le Bluetooth (v19) transporte ce lien tel quel.
+- **Limite** : le téléphone autorité ne sert pas encore l'API d'invitation par le mesh (v7, port 8080) : dans un mesh créé sur Android, seule l'autorité invite (un membre avec le droit `invite` ne peut pas encore le faire).
+
+## C. Réglages du mesh (écran « Ce réseau », autorité seulement)
+
+- `mesh_node::create::mesh_summary(dir)` : nom, plage (fixés à la création, lecture seule), membres (`list_nodes`), rôles par défaut.
+- **Rôles par défaut des invités** : `NodeConfig.default_roles` (`serde(default)`, `node.toml`), équivalent de `MESH_DEFAULT_ROLES` pour un mesh sans manifeste ; la variable d'environnement l'emporte si elle est définie. Valeurs permises : `member`, `member,invite` (`parse_default_roles` : `exit` et `authority` ne sont jamais donnés par défaut). `create::set_default_roles`.
+- **Droits et révocation** : `set_role` (`invite`, `exit`) et `revoke` de mesh-node. La révocation est diffusée aux pairs par `EngineCmd::Revocations` si le VPN tourne (canal de commandes du moteur Android) ; un rôle accordé est pris en compte au prochain démarrage du VPN du membre (renouvellement du certificat, v16).
+
+## D. Sauvegarde
+
+- La clé d'autorité n'existe que sur le téléphone : le perdre = perdre l'administration du réseau (les membres déjà admis continuent de fonctionner, sans nouvelle admission, révocation ni renouvellement). L'application l'écrit dans la boîte de création et dans « Ce réseau ». Aucun export de clé dans cette version ; plus tard : parts de secours FROST (L1).
+
+- Tests : `mesh-node` `create::tests` (`plage_tiree_dans_le_pool_jamais_le_homelab_et_alignee`, `creation_d_un_mesh_autonome_avec_les_roles_attendus`, `plage_choisie_validee_et_noms_controles`, `roles_par_defaut_des_invites_appliques_a_l_admission`, `invitation_locale_revocation_et_droits_accordes`, `lien_sans_url_publique_analyse_et_utilisable`), `mesh-web` `portal::tests::mesh_autonome_adhesion_par_lien_local_sans_url_publique` (second nœud admis par le lien local de bout en bout, usage unique, code révoqué refusé, routes privées absentes), `mesh-android` `telephone_autorite_cree_invite_et_administre`.

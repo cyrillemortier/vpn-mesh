@@ -6,7 +6,7 @@
 | --- | --- |
 | Ce qui a changé, version par version | [CHANGELOG.md](CHANGELOG.md) |
 | Les décisions d'architecture | ADR [infra-0037](https://archi.priv.mortier.live/) (rust-mesh), infra-0038 (portail et relais par le tunnel), infra-0039 (réplicas, FROST, nom public par mesh), infra-0040 (fédération, Keycloak optionnel) |
-| Les protocoles et formats (v1 à v26) | [rust-mesh/docs/CONTRACTS.md](rust-mesh/docs/CONTRACTS.md) |
+| Les protocoles et formats (v1 à v27) | [rust-mesh/docs/CONTRACTS.md](rust-mesh/docs/CONTRACTS.md) |
 | Le journal technique (choix, tests, mesures) | [rust-mesh/PROGRESS.md](rust-mesh/PROGRESS.md) |
 | Toute la documentation | [rust-mesh/docs/README.md](rust-mesh/docs/README.md) |
 
@@ -93,7 +93,7 @@ xychart-beta
 | L3 | Fédération ([infra-0040](https://archi.priv.mortier.live/), acceptée le 25/11) : F1 multi-mesh sur l'appareil et plage tirée au hasard, F2 accord signé par les deux autorités + onglet Fédérations de la console, F3 confiance croisée filtrée, F4 sorties partagées, F5 flux par accord, F6 mode Keycloak (optionnel par mesh, jamais indispensable), F7 migration | 0.8+ |
 | L4 | Royaume Keycloak dédié : protège l'ajout d'un membre (S1 : liaison jeton/demande, S2 : UI Android du device flow) | — |
 | L5 | PKI interne step-ca (CA Devices, CA SSH) qui ancre la clé de l'autorité ; HTTPS des navigateurs reste public. Note : [pki-interne.md](rust-mesh/docs/pki-interne.md) | — |
-| L6 | Mesh créé depuis l'application mobile (un votant, réglages du mesh dans l'app) | — |
+| L6 | Mesh créé depuis l'application mobile (un votant, réglages du mesh dans l'app, invitation Wi-Fi / QR / Bluetooth depuis le téléphone autorité, sans URL publique ; contrats v27) | 🟡 code (0.9.0), essai tablette + OnePlus à faire ; reste : parts de secours FROST, invitation par un membre vers un téléphone autorité |
 | L7 | Enrôlement par Bluetooth LE (Android) : l'invitant annonce le lien, le nouvel appareil scanne et rejoint, code de vérification à 4 chiffres (contrats v19) | 🟡 code (0.7.0), essai entre deux appareils à faire |
 | L8 | DNS mesh (`<nom>.<suffixe>`, résolveur dans le moteur, activable par mesh et par appareil, contrats v20 ; DNS partagés annoncés par les nœuds, rôle `dns`, `*.priv.mortier.live` depuis un téléphone en 4G, contrats v25) | 🟡 code (0.7.0, DNS partagés 0.7.1), essai sur appareils à faire |
 | L9 | IPv6 dans le mesh (adresse ULA déduite du `mesh_id`, routage, AAAA, interface sur chaque OS, contrats v21) | 🟡 code (0.7.0), essai sur appareils à faire |
