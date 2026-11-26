@@ -154,6 +154,19 @@ pub struct CapabilitiesConfig {
     /// Fichier de clé d'hôte PUBLIQUE (`.pub`) à annoncer (défaut : `/etc/ssh/ssh_host_ed25519_key.pub`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_host_key: Option<String>,
+    /// Offre l'écran à distance par le mesh (Contrats v30, défaut : non) : s'appuie sur le serveur VNC ou RDP du SYSTÈME ; le moteur filtre
+    /// l'accès à son port depuis l'interface mesh. Annoncé dans le Hello (`screen`).
+    #[serde(default)]
+    pub screen: bool,
+    /// Protocole du serveur de bureau à distance : `vnc` (défaut) ou `rdp`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_proto: Option<String>,
+    /// Port du serveur (défaut 5900 pour vnc, 3389 pour rdp).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_port: Option<u16>,
+    /// Accès élargi à l'écran : noms de nœuds (insensible à la casse), `*` = tout membre. Par défaut, seuls les nœuds du MÊME propriétaire.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub screen_allow: Vec<String>,
 }
 
 /// Fichier de clé d'hôte publique par défaut du serveur SSH du système.
@@ -1525,6 +1538,36 @@ pub fn set_ssh_share(dir: &Path, on: bool, port: Option<u16>, allow: Option<Vec<
     Ok(cfg.capabilities)
 }
 
+/// Active ou coupe l'écran à distance par le mesh (`node.toml` `[capabilities]`, Contrats v30). `proto` : `vnc` ou `rdp` (changer de
+/// protocole sans préciser `port` remet le port par défaut du nouveau protocole), `port` : port du serveur de bureau du système,
+/// `allow` : remplace la liste d'accès élargi. Pris en compte au prochain démarrage du moteur.
+pub fn set_screen_share(dir: &Path, on: bool, proto: Option<&str>, port: Option<u16>, allow: Option<Vec<String>>) -> Result<CapabilitiesConfig> {
+    if port == Some(0) {
+        bail!("port d'écran invalide : 0");
+    }
+    let proto = match proto {
+        Some(p) => Some(mesh_proto::screen::sanitize_screen_proto(p).with_context(|| format!("protocole d'écran inconnu : « {p} » (`vnc` ou `rdp`)"))?),
+        None => None,
+    };
+    let cfg = update_node_config(dir, |c| {
+        c.capabilities.screen = on;
+        if let Some(p) = proto {
+            c.capabilities.screen_proto = (p != mesh_proto::screen::PROTO_VNC).then(|| p.to_string());
+            if port.is_none() {
+                c.capabilities.screen_port = None;
+            }
+        }
+        if let Some(p) = port {
+            let eff = c.capabilities.screen_proto.as_deref().unwrap_or(mesh_proto::screen::PROTO_VNC);
+            c.capabilities.screen_port = (p != mesh_proto::screen::default_screen_port(eff)).then_some(p);
+        }
+        if let Some(a) = allow {
+            c.capabilities.screen_allow = a;
+        }
+    })?;
+    Ok(cfg.capabilities)
+}
+
 /// Active ou coupe le DNS du mesh sur cet appareil (`node.toml` `dns`) ; `suffix` : `Some(None)` efface le suffixe imposé.
 /// Pris en compte au prochain démarrage du démon.
 pub fn set_dns(dir: &Path, on: bool, suffix: Option<Option<String>>) -> Result<()> {
@@ -1928,6 +1971,7 @@ impl LoadedNode {
             ipv6: self.config.ipv6,
             capabilities: self.capabilities(),
             ssh: self.ssh_config(),
+            screen: self.screen_config(),
         }
     }
 
@@ -1992,6 +2036,20 @@ impl LoadedNode {
             port: c.ssh_port.filter(|p| *p != 0).unwrap_or(mesh_proto::ssh::DEFAULT_SSH_PORT),
             host_key,
             allow: c.ssh_allow.clone(),
+        })
+    }
+
+    /// Capacité écran (Contrats v30) : `None` si `[capabilities] screen = false`. Protocole inconnu : vnc.
+    pub fn screen_config(&self) -> Option<mesh_dataplane::ScreenConfig> {
+        let c = &self.config.capabilities;
+        if !c.screen {
+            return None;
+        }
+        let proto = c.screen_proto.as_deref().and_then(mesh_proto::screen::sanitize_screen_proto).unwrap_or(mesh_proto::screen::PROTO_VNC);
+        Some(mesh_dataplane::ScreenConfig {
+            proto: proto.to_string(),
+            port: c.screen_port.filter(|p| *p != 0).unwrap_or_else(|| mesh_proto::screen::default_screen_port(proto)),
+            allow: c.screen_allow.clone(),
         })
     }
 
@@ -3213,6 +3271,30 @@ mod tests {
         assert_eq!(load(&b).unwrap().ssh_config().unwrap().host_key, None);
         set_ssh_share(&b, false, None, None).unwrap();
         assert!(load(&b).unwrap().ssh_config().is_none());
+        update_node_config(&b, |c| c.capabilities = CapabilitiesConfig::default()).unwrap();
+
+        // capacité écran (Contrats v30) : défaut sans écran, vnc/5900 par défaut, rdp/3389, port et liste persistés
+        assert!(load(&b).unwrap().screen_config().is_none() && load(&b).unwrap().engine_config(None).screen.is_none());
+        assert!(set_screen_share(&b, true, None, Some(0), None).is_err(), "port 0 refusé");
+        assert!(set_screen_share(&b, true, Some("x11"), None, None).is_err(), "protocole inconnu refusé");
+        set_screen_share(&b, true, None, None, None).unwrap();
+        let sc = load(&b).unwrap().engine_config(None).screen.expect("écran annoncé");
+        assert_eq!((sc.proto.as_str(), sc.port, sc.allow.is_empty()), ("vnc", 5900, true));
+        assert!(!std::fs::read_to_string(b.join(NODE_FILE)).unwrap().contains("screen_p"), "défauts non écrits");
+        set_screen_share(&b, true, Some("RDP"), None, Some(vec!["portable".into()])).unwrap();
+        let sc = load(&b).unwrap().screen_config().unwrap();
+        assert_eq!((sc.proto.as_str(), sc.port, sc.allow.clone()), ("rdp", 3389, vec!["portable".to_string()]));
+        set_screen_share(&b, true, None, Some(3390), None).unwrap();
+        assert_eq!(load(&b).unwrap().screen_config().unwrap().port, 3390, "le protocole rdp est conservé");
+        set_screen_share(&b, true, Some("vnc"), None, None).unwrap();
+        assert_eq!(load(&b).unwrap().screen_config().unwrap().port, 5900, "changer de protocole sans port : port par défaut");
+        set_screen_share(&b, true, None, Some(5901), None).unwrap();
+        assert_eq!(load(&b).unwrap().screen_config().unwrap().port, 5901);
+        // ssh et écran coexistent
+        set_ssh_share(&b, true, None, None).unwrap();
+        assert!(load(&b).unwrap().ssh_config().is_some() && load(&b).unwrap().screen_config().is_some());
+        set_screen_share(&b, false, None, None, None).unwrap();
+        assert!(load(&b).unwrap().screen_config().is_none() && load(&b).unwrap().ssh_config().is_some());
         update_node_config(&b, |c| c.capabilities = CapabilitiesConfig::default()).unwrap();
 
         // rôle `exit` : accordé par l'autorité, repris au renouvellement (nouvelle série)

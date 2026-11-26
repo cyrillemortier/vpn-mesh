@@ -184,8 +184,11 @@ pub struct Peer {
     /// Port SSH et clé d'hôte publique annoncés par ce pair (Contrats v29), assainis.
     pub ssh_port: Option<u16>,
     pub ssh_host_key: Option<String>,
-    /// Ce pair peut joindre le SSH de CE nœud (même propriétaire ou `ssh_allow`, Contrats v29) ; recalculé avec les routes.
-    pub ssh_ok: bool,
+    /// Écran annoncé par ce pair (Contrats v30), assaini.
+    pub screen_proto: Option<String>,
+    pub screen_port: Option<u16>,
+    /// Services de CE nœud que ce pair peut joindre (bits `1 << SVC_*` : même propriétaire ou `*_allow`, Contrats v29/v30) ; recalculé avec les routes.
+    pub svc_ok: u8,
 }
 
 /// Initiation de handshake WireGuard (type 1, 148 octets).
@@ -222,7 +225,9 @@ impl Peer {
             capabilities: Vec::new(),
             ssh_port: None,
             ssh_host_key: None,
-            ssh_ok: false,
+            screen_proto: None,
+            screen_port: None,
+            svc_ok: 0,
         }
     }
 

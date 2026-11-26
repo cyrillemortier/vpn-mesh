@@ -1,7 +1,7 @@
-//! Capacité SSH (Contrats v29) : le démon ne lance PAS de serveur SSH, il s'appuie sur celui du système et filtre ici l'accès à son
-//! port via l'interface mesh. Un paquet TCP à destination du port SSH annoncé, sur une adresse mesh de CE nœud, venant d'un pair non
-//! autorisé est abandonné (plan de données, avant l'écriture dans la TUN). Les autres ports et les autres destinations (routage,
-//! sortie Internet) ne sont pas touchés.
+//! Services protégés (Contrats v29 SSH, v30 écran) : le démon ne lance AUCUN serveur (SSH, VNC, RDP), il s'appuie sur celui du système
+//! et filtre ici l'accès à son port TCP via l'interface mesh. Un paquet TCP à destination du port d'un service annoncé, sur une adresse
+//! mesh de CE nœud, venant d'un pair non autorisé est abandonné (plan de données, avant l'écriture dans la TUN). Les autres ports et
+//! les autres destinations (routage, sortie Internet) ne sont pas touchés. Chaque service a son numéro (`SVC_*`, un bit par pair).
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -37,59 +37,85 @@ pub fn peer_allowed(own: &MemberCert, peer: &MemberCert, allow: &[String]) -> bo
         })
 }
 
-/// Filtre du plan de données : adresses mesh de ce nœud et port SSH annoncé.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SshGuard {
+/// Réglage « écran » de ce nœud (décidé par `mesh-node`, `node.toml` `[capabilities]`, Contrats v30).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScreenConfig {
+    /// Protocole annoncé : `vnc` ou `rdp`.
+    pub proto: String,
+    /// Port TCP du serveur de bureau à distance du système (défaut 5900 pour vnc, 3389 pour rdp).
     pub port: u16,
+    /// Noms de nœuds autorisés EN PLUS du même propriétaire, `*` = tout membre.
+    pub allow: Vec<String>,
+}
+
+/// Numéros des services protégés (bit dans le masque d'un pair, case dans [`ServiceGuard::ports`]).
+pub const SVC_SSH: usize = 0;
+pub const SVC_SCREEN: usize = 1;
+/// Nombre de services protégés possibles.
+pub const SVC_COUNT: usize = 2;
+
+/// Filtre du plan de données : adresses mesh de ce nœud et port TCP de chaque service annoncé (0 = service non annoncé).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServiceGuard {
+    pub ports: [u16; SVC_COUNT],
     pub ip4: Ipv4Addr,
     pub ip6: Option<Ipv6Addr>,
 }
 
-impl SshGuard {
-    /// Vrai si `pkt` (paquet IP déchiffré) est du TCP vers le port SSH, sur une adresse mesh de ce nœud : à abandonner
-    /// quand l'émetteur n'est pas autorisé. Paquet illisible ou autre protocole : faux (non concerné).
-    pub fn targets_ssh(&self, pkt: &[u8]) -> bool {
+impl ServiceGuard {
+    /// Masque (bit `1 << SVC_*`) des services visés par `pkt` (paquet IP déchiffré : TCP vers un port de service, sur une adresse mesh de
+    /// ce nœud). 0 si rien n'est visé, ou si le paquet est illisible ou d'un autre protocole.
+    pub fn targets(&self, pkt: &[u8]) -> u8 {
         match pkt.first().map(|b| b >> 4) {
             Some(4) => self.v4(pkt),
             Some(6) => self.v6(pkt),
-            _ => false,
+            _ => 0,
         }
     }
 
-    fn v4(&self, p: &[u8]) -> bool {
+    /// Vrai si `pkt` vise au moins un service que le pair (masque `ok` des services autorisés) n'a pas le droit de joindre.
+    pub fn denies(&self, ok: u8, pkt: &[u8]) -> bool {
+        self.targets(pkt) & !ok != 0
+    }
+
+    fn mask(&self, port: u16) -> u8 {
+        self.ports.iter().enumerate().filter(|(_, p)| **p != 0 && **p == port).fold(0, |m, (i, _)| m | (1 << i))
+    }
+
+    fn v4(&self, p: &[u8]) -> u8 {
         if p.len() < 20 {
-            return false;
+            return 0;
         }
         let ihl = usize::from(p[0] & 0x0f) * 4;
         let dst = Ipv4Addr::new(p[16], p[17], p[18], p[19]);
         if dst != self.ip4 || p[9] != 6 || ihl < 20 {
-            return false;
+            return 0;
         }
         // Fragment non initial : pas d'en-tête TCP, et le premier fragment (abandonné) empêche le réassemblage.
         if u16::from_be_bytes([p[6], p[7]]) & 0x1fff != 0 {
-            return false;
+            return 0;
         }
-        p.len() >= ihl + 4 && u16::from_be_bytes([p[ihl + 2], p[ihl + 3]]) == self.port
+        if p.len() >= ihl + 4 { self.mask(u16::from_be_bytes([p[ihl + 2], p[ihl + 3]])) } else { 0 }
     }
 
-    fn v6(&self, p: &[u8]) -> bool {
+    fn v6(&self, p: &[u8]) -> u8 {
         if p.len() < 40 {
-            return false;
+            return 0;
         }
         let mut d = [0u8; 16];
         d.copy_from_slice(&p[24..40]);
         if self.ip6 != Some(Ipv6Addr::from(d)) {
-            return false;
+            return 0;
         }
         // Parcours des en-têtes d'extension (contourner le filtre en en ajoutant un ne doit pas marcher).
         let (mut nh, mut off) = (p[6], 40usize);
         for _ in 0..8 {
             match nh {
-                6 => return p.len() >= off + 4 && u16::from_be_bytes([p[off + 2], p[off + 3]]) == self.port,
+                6 => return if p.len() >= off + 4 { self.mask(u16::from_be_bytes([p[off + 2], p[off + 3]])) } else { 0 },
                 0 | 43 | 60 => {
                     // Hop-by-hop, routage, options de destination : longueur en unités de 8 octets hors le premier.
                     if p.len() < off + 8 {
-                        return false;
+                        return 0;
                     }
                     nh = p[off];
                     off += (usize::from(p[off + 1]) + 1) * 8;
@@ -97,15 +123,15 @@ impl SshGuard {
                 44 => {
                     // Fragment : un fragment non initial n'a pas d'en-tête TCP (le premier est abandonné).
                     if p.len() < off + 8 || u16::from_be_bytes([p[off + 2], p[off + 3]]) & 0xfff8 != 0 {
-                        return false;
+                        return 0;
                     }
                     nh = p[off];
                     off += 8;
                 }
-                _ => return false,
+                _ => return 0,
             }
         }
-        false
+        0
     }
 }
 
@@ -117,8 +143,11 @@ mod tests {
     fn me6() -> Ipv6Addr {
         "fd12:3456:789a::1".parse().unwrap()
     }
-    fn guard() -> SshGuard {
-        SshGuard { port: 22, ip4: ME4, ip6: Some(me6()) }
+    fn guard() -> ServiceGuard {
+        ServiceGuard { ports: [22, 0], ip4: ME4, ip6: Some(me6()) }
+    }
+    fn ssh(g: &ServiceGuard, pkt: &[u8]) -> bool {
+        g.targets(pkt) & (1 << SVC_SSH) != 0
     }
 
     fn v4(dst: Ipv4Addr, proto: u8, port: u16, frag: u16) -> Vec<u8> {
@@ -144,18 +173,18 @@ mod tests {
     #[test]
     fn ipv4_port_ssh_vers_ce_noeud() {
         let g = guard();
-        assert!(g.targets_ssh(&v4(ME4, 6, 22, 0)), "TCP/22 vers nous");
-        assert!(!g.targets_ssh(&v4(ME4, 6, 8090, 0)), "autre port : non affecté");
-        assert!(!g.targets_ssh(&v4(ME4, 6, 2222, 0)));
-        assert!(!g.targets_ssh(&v4(ME4, 17, 22, 0)), "UDP/22 : non affecté");
-        assert!(!g.targets_ssh(&v4(Ipv4Addr::new(8, 8, 8, 8), 6, 22, 0)), "trafic routé par ce nœud : non affecté");
-        assert!(!g.targets_ssh(&v4(ME4, 6, 22, 0x00b9)), "fragment non initial : pas d'en-tête TCP");
-        assert!(g.targets_ssh(&v4(ME4, 6, 22, 0x2000)), "premier fragment (MF) : abandonné");
-        assert!(!g.targets_ssh(&[0x45, 0, 0]), "paquet tronqué");
-        assert!(!g.targets_ssh(&[]));
+        assert!(ssh(&g, &v4(ME4, 6, 22, 0)), "TCP/22 vers nous");
+        assert!(!ssh(&g, &v4(ME4, 6, 8090, 0)), "autre port : non affecté");
+        assert!(!ssh(&g, &v4(ME4, 6, 2222, 0)));
+        assert!(!ssh(&g, &v4(ME4, 17, 22, 0)), "UDP/22 : non affecté");
+        assert!(!ssh(&g, &v4(Ipv4Addr::new(8, 8, 8, 8), 6, 22, 0)), "trafic routé par ce nœud : non affecté");
+        assert!(!ssh(&g, &v4(ME4, 6, 22, 0x00b9)), "fragment non initial : pas d'en-tête TCP");
+        assert!(ssh(&g, &v4(ME4, 6, 22, 0x2000)), "premier fragment (MF) : abandonné");
+        assert!(!ssh(&g, &[0x45, 0, 0]), "paquet tronqué");
+        assert!(!ssh(&g, &[]));
         let mut court = v4(ME4, 6, 22, 0);
         court.truncate(22);
-        assert!(!g.targets_ssh(&court));
+        assert!(!ssh(&g, &court));
     }
 
     #[test]
@@ -166,18 +195,18 @@ mod tests {
         p[9] = 6;
         p[16..20].copy_from_slice(&ME4.octets());
         p[26..28].copy_from_slice(&22u16.to_be_bytes());
-        assert!(g.targets_ssh(&p));
+        assert!(ssh(&g, &p));
     }
 
     #[test]
     fn ipv6_port_ssh_et_en_tetes_d_extension() {
         let g = guard();
-        assert!(g.targets_ssh(&v6(me6(), 6, 22)));
-        assert!(!g.targets_ssh(&v6(me6(), 6, 443)));
-        assert!(!g.targets_ssh(&v6(me6(), 17, 22)));
-        assert!(!g.targets_ssh(&v6("fd12:3456:789a::99".parse().unwrap(), 6, 22)), "autre destination");
-        let sans_v6 = SshGuard { ip6: None, ..g };
-        assert!(!sans_v6.targets_ssh(&v6(me6(), 6, 22)), "IPv6 coupé : rien à filtrer");
+        assert!(ssh(&g, &v6(me6(), 6, 22)));
+        assert!(!ssh(&g, &v6(me6(), 6, 443)));
+        assert!(!ssh(&g, &v6(me6(), 17, 22)));
+        assert!(!ssh(&g, &v6("fd12:3456:789a::99".parse().unwrap(), 6, 22)), "autre destination");
+        let sans_v6 = ServiceGuard { ip6: None, ..g };
+        assert!(!ssh(&sans_v6, &v6(me6(), 6, 22)), "IPv6 coupé : rien à filtrer");
         // en-tête d'options de destination (8 octets) avant le TCP : le contournement ne marche pas
         let mut p = vec![0u8; 68];
         p[0] = 0x60;
@@ -185,19 +214,48 @@ mod tests {
         p[24..40].copy_from_slice(&me6().octets());
         p[40] = 6; // prochain en-tête : TCP
         p[50..52].copy_from_slice(&22u16.to_be_bytes());
-        assert!(g.targets_ssh(&p));
+        assert!(ssh(&g, &p));
         // en-tête de fragment, offset 0 : filtré ; offset non nul : non
         let mut f = p.clone();
         f[6] = 44;
-        assert!(g.targets_ssh(&f));
+        assert!(ssh(&g, &f));
         f[42..44].copy_from_slice(&0x00b8u16.to_be_bytes());
-        assert!(!g.targets_ssh(&f));
+        assert!(!ssh(&g, &f));
         // chaîne d'en-têtes sans fin : abandon de l'analyse, sans panique
         let mut boucle = vec![0u8; 40 + 8 * 10];
         boucle[0] = 0x60;
         boucle[6] = 0;
         boucle[24..40].copy_from_slice(&me6().octets());
-        assert!(!g.targets_ssh(&boucle));
+        assert!(!ssh(&g, &boucle));
+    }
+
+    /// Contrats v30 : ssh et écran filtrés en même temps, sur des ports distincts, en IPv4 et IPv6 ; autorisation par service.
+    #[test]
+    fn plusieurs_services_ports_distincts() {
+        let g = ServiceGuard { ports: [22, 5900], ip4: ME4, ip6: Some(me6()) };
+        let (ssh_bit, ecran_bit) = (1u8 << SVC_SSH, 1u8 << SVC_SCREEN);
+        assert_eq!(g.targets(&v4(ME4, 6, 22, 0)), ssh_bit);
+        assert_eq!(g.targets(&v4(ME4, 6, 5900, 0)), ecran_bit);
+        assert_eq!(g.targets(&v6(me6(), 6, 5900)), ecran_bit);
+        assert_eq!(g.targets(&v4(ME4, 6, 8090, 0)), 0);
+        assert_eq!(g.targets(&v4(ME4, 17, 5900, 0)), 0, "UDP : non affecté");
+        assert_eq!(g.targets(&v4(Ipv4Addr::new(8, 8, 8, 8), 6, 5900, 0)), 0, "trafic routé : non affecté");
+        // pair autorisé pour ssh seulement : l'écran lui est refusé, et inversement
+        assert!(!g.denies(ssh_bit, &v4(ME4, 6, 22, 0)));
+        assert!(g.denies(ssh_bit, &v4(ME4, 6, 5900, 0)));
+        assert!(g.denies(ssh_bit, &v6(me6(), 6, 5900)));
+        assert!(!g.denies(ecran_bit, &v6(me6(), 6, 5900)));
+        assert!(g.denies(ecran_bit, &v6(me6(), 6, 22)));
+        assert!(!g.denies(ssh_bit | ecran_bit, &v4(ME4, 6, 5900, 0)));
+        assert!(g.denies(0, &v4(ME4, 6, 22, 0)) && !g.denies(0, &v4(ME4, 6, 80, 0)), "aucun droit : seuls les ports de service sont fermés");
+        // un seul service annoncé : l'autre port reste libre (0 = non annoncé, jamais confondu avec un port 0)
+        let seul = ServiceGuard { ports: [0, 3389], ..g };
+        assert_eq!(seul.targets(&v4(ME4, 6, 3389, 0)), ecran_bit);
+        assert_eq!(seul.targets(&v4(ME4, 6, 22, 0)), 0);
+        assert_eq!(seul.targets(&v4(ME4, 6, 0, 0)), 0);
+        // même port pour les deux : il faut les deux droits
+        let deux = ServiceGuard { ports: [5900, 5900], ..g };
+        assert!(deux.denies(ssh_bit, &v4(ME4, 6, 5900, 0)) && !deux.denies(ssh_bit | ecran_bit, &v4(ME4, 6, 5900, 0)));
     }
 
     fn cert(name: &str, owner: Option<&str>, sub: Option<&str>) -> MemberCert {

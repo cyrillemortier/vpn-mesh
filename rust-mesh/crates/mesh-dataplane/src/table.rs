@@ -18,8 +18,8 @@ pub struct DataPeer {
     pub allowed: Vec<Ipv4Net>,
     /// IPv6 du pair dans le mesh (Contrats v21) : seule source IPv6 acceptée de ce pair ; `None` si l'IPv6 est coupé.
     pub ip6: Option<Ipv6Addr>,
-    /// Ce pair peut joindre le port SSH de ce nœud (Contrats v29).
-    pub ssh_ok: bool,
+    /// Services de ce nœud que ce pair peut joindre (bits `1 << SVC_*`, Contrats v29/v30).
+    pub svc_ok: u8,
 }
 
 #[derive(Default)]
@@ -30,14 +30,14 @@ pub struct DataTable {
     by_index: HashMap<u32, usize>,
     /// IPv6 du mesh -> index dans `peers`.
     v6: HashMap<Ipv6Addr, usize>,
-    /// Filtre SSH de ce nœud (Contrats v29) : `None` si la capacité n'est pas annoncée.
-    pub ssh: Option<crate::ssh::SshGuard>,
+    /// Filtre des services protégés de ce nœud (SSH v29, écran v30) : `None` si aucune capacité n'est annoncée.
+    pub services: Option<crate::services::ServiceGuard>,
 }
 
 impl DataTable {
-    /// Vrai si `pkt`, venant du pair `pi`, vise le SSH de ce nœud sans y être autorisé : à abandonner (Contrats v29).
-    pub fn ssh_denied(&self, pi: usize, pkt: &[u8]) -> bool {
-        self.ssh.is_some_and(|g| !self.peers[pi].ssh_ok && g.targets_ssh(pkt))
+    /// Vrai si `pkt`, venant du pair `pi`, vise un service protégé de ce nœud sans y être autorisé : à abandonner (Contrats v29/v30).
+    pub fn service_denied(&self, pi: usize, pkt: &[u8]) -> bool {
+        self.services.is_some_and(|g| g.denies(self.peers[pi].svc_ok, pkt))
     }
 }
 
@@ -51,7 +51,7 @@ impl DataTable {
         let routes = routes.filter_map(|(n, id)| by_id.get(&id).map(|i| (n, *i))).collect();
         let by_index = indices.into_iter().enumerate().map(|(i, x)| (x, i)).collect();
         let v6 = peers.iter().enumerate().filter_map(|(i, p)| p.ip6.map(|a| (a, i))).collect();
-        Self { peers, routes, by_index, v6, ssh: None }
+        Self { peers, routes, by_index, v6, services: None }
     }
 
     #[cfg(test)]

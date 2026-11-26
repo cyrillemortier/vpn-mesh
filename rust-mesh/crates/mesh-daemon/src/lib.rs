@@ -1045,6 +1045,16 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
                     }
                     Ok(Response::ok())
                 }
+                Request::ShareScreen { on, proto, port, allow } => {
+                    let allow = allow.map(|v| v.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect());
+                    mesh_node::set_screen_share(&self.dir, on, proto.as_deref(), port, allow)?;
+                    // Le filtre d'écran (Contrats v30) et l'annonce de capacité sont posés au démarrage du moteur.
+                    if self.is_running().await {
+                        self.stop().await;
+                        self.start().await?;
+                    }
+                    Ok(Response::ok())
+                }
                 Request::Dns { on, suffix } => {
                     let suffix = match suffix.as_deref().map(str::trim) {
                         None => None,

@@ -9,7 +9,7 @@ mod peer;
 mod pump;
 mod relay;
 mod routing;
-pub mod ssh;
+pub mod services;
 mod state;
 mod status;
 mod table;
@@ -23,7 +23,7 @@ pub use engine::Engine;
 pub use exit::{ExitMode, ExitRouting, ExitSelection};
 pub use mesh_proto::ExitOffer;
 pub use relay::RelayOut;
-pub use ssh::{SshConfig, SshGuard};
+pub use services::{SVC_SCREEN, SVC_SSH, ScreenConfig, ServiceGuard, SshConfig};
 pub use status::{Edge, ExitNodeStatus, PeerStatus, SharedDnsStatus, Status, path_kind};
 
 pub struct EngineConfig {
@@ -71,6 +71,8 @@ pub struct EngineConfig {
     pub capabilities: Vec<String>,
     /// Capacité SSH (Contrats v29) : port, clé d'hôte publique, nœuds autorisés. `None` : ni annonce ni filtrage.
     pub ssh: Option<SshConfig>,
+    /// Capacité écran (Contrats v30) : protocole, port, nœuds autorisés. `None` : ni annonce ni filtrage.
+    pub screen: Option<ScreenConfig>,
 }
 
 pub enum EngineCmd {

@@ -10,6 +10,7 @@
 //! transporte son certificat de membre signé par l'autorité du mesh.
 
 pub mod relay;
+pub mod screen;
 pub mod ssh;
 use std::net::SocketAddr;
 
@@ -207,12 +208,20 @@ pub struct Hello {
     /// Clé d'hôte SSH PUBLIQUE de l'émetteur (`ssh-ed25519 AAAA…`, Contrats v29) : sert à générer des `known_hosts`. Assainie à la réception.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_host_key: Option<String>,
+    /// Protocole (`vnc` ou `rdp`) et port TCP du serveur de bureau à distance de l'émetteur, annoncés avec la capacité `screen` (Contrats v30).
+    /// Absents chez les nœuds <= 0.8.x ; assainis à la réception.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_proto: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_port: Option<u16>,
 }
 
 /// Capacité « partage de fichiers » (Contrats v28).
 pub const CAP_FILES: &str = "files";
 /// Capacité « accès SSH » (Contrats v29).
 pub const CAP_SSH: &str = "ssh";
+/// Capacité « écran à distance » (Contrats v30).
+pub const CAP_SCREEN: &str = "screen";
 
 /// Nombre maximal de capacités retenues et longueur maximale d'un nom (un Hello est signé, mais pas de confiance aveugle).
 const MAX_CAPABILITIES: usize = 16;
@@ -698,6 +707,8 @@ mod tests {
             capabilities: Vec::new(),
             ssh_port: None,
             ssh_host_key: None,
+            screen_proto: None,
+            screen_port: None,
         })
     }
 
@@ -894,6 +905,39 @@ mod tests {
         let pkt = encode_hello(&node, id, 1_000_000, h.clone()).unwrap();
         let got = open(&pkt, &mesh, 1_000_500).unwrap().hello;
         assert_eq!((got.ssh_port, got.ssh_host_key.clone()), (Some(2222), h.ssh_host_key.clone()));
+    }
+
+    /// Contrats v30 : `screen_proto` et `screen_port` voyagent dans le Hello ; un nœud 0.8.x (Hello v29) s'en passe, et inversement.
+    #[test]
+    fn hello_ecran_compatible() {
+        #[derive(Serialize, Deserialize)]
+        struct HelloV29 {
+            cert: SignedCert,
+            reply: bool,
+            observed_addr: Option<SocketAddr>,
+            local_endpoints: Vec<SocketAddr>,
+            hints: Vec<PeerHint>,
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            capabilities: Vec<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            ssh_port: Option<u16>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            ssh_host_key: Option<String>,
+        }
+        let (_a, mesh, node, cert, id) = setup();
+        let Message::Hello(mut h) = hello(cert) else { unreachable!() };
+        assert!(!String::from_utf8_lossy(&to_cbor(&h).unwrap()).contains("screen_"), "champs vides non émis");
+        h.capabilities = vec![CAP_SSH.to_string(), CAP_SCREEN.to_string()];
+        h.ssh_port = Some(22);
+        h.screen_proto = Some("rdp".into());
+        h.screen_port = Some(3390);
+        let old: HelloV29 = from_cbor(&to_cbor(&h).unwrap()).expect("v29 ignore screen_*");
+        assert_eq!((old.ssh_port, old.capabilities.len()), (Some(22), 2), "ssh intact");
+        let back: Hello = from_cbor(&to_cbor(&old).unwrap()).unwrap();
+        assert_eq!((back.screen_proto, back.screen_port, back.ssh_port), (None, None, Some(22)), "Hello v29 : pas d'écran, ssh conservé");
+        let pkt = encode_hello(&node, id, 1_000_000, h.clone()).unwrap();
+        let got = open(&pkt, &mesh, 1_000_500).unwrap().hello;
+        assert_eq!((got.screen_proto.as_deref(), got.screen_port, got.ssh_port), (Some("rdp"), Some(3390), Some(22)));
     }
 
     #[test]

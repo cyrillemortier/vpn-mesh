@@ -110,6 +110,17 @@ pub enum Request {
         #[serde(default)]
         allow: Option<Vec<String>>,
     },
+    /// Écran à distance par le mesh (Contrats v30) : `on`/`off` (capacité `screen`, serveur VNC ou RDP du système), protocole (`vnc`/`rdp`),
+    /// port du serveur, liste d'accès élargi (`allow`, remplace l'existante). Persistant ; le démon redémarre le moteur s'il tourne.
+    ShareScreen {
+        on: bool,
+        #[serde(default)]
+        proto: Option<String>,
+        #[serde(default)]
+        port: Option<u16>,
+        #[serde(default)]
+        allow: Option<Vec<String>>,
+    },
     /// Autorité : accorde (ou retire) un rôle (`exit`, `dns`, `invite`) à un nœud ; effectif à son prochain renouvellement.
     Grant {
         target: String,

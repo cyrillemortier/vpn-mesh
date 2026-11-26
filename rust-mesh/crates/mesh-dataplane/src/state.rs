@@ -160,9 +160,11 @@ pub struct State {
     /// Capacités annoncées par CE nœud (Contrats v28).
     capabilities: Vec<String>,
     /// Capacité SSH de CE nœud (Contrats v29) : port, clé d'hôte publique, nœuds autorisés.
-    ssh: Option<crate::ssh::SshConfig>,
+    ssh: Option<crate::services::SshConfig>,
+    /// Capacité écran de CE nœud (Contrats v30) : protocole, port, nœuds autorisés.
+    screen: Option<crate::services::ScreenConfig>,
     /// Filtre SSH appliqué aux paquets reçus (Contrats v29) ; recalculé avec les routes.
-    ssh_guard: Option<crate::ssh::SshGuard>,
+    guard: Option<crate::services::ServiceGuard>,
     /// Membres du dernier contexte du mesh adopté (noms connus même sans pair établi).
     ctx_members: Vec<mesh_core::ContextMember>,
 }
@@ -342,6 +344,9 @@ impl State {
                 if cfg.ssh.is_some() {
                     c.push(mesh_proto::CAP_SSH.to_string());
                 }
+                if cfg.screen.is_some() {
+                    c.push(mesh_proto::CAP_SCREEN.to_string());
+                }
                 mesh_proto::sanitize_capabilities(&c)
             },
             ssh: cfg.ssh.clone().map(|mut s| {
@@ -349,7 +354,13 @@ impl State {
                 s.port = mesh_proto::ssh::sanitize_ssh_port(s.port).unwrap_or(mesh_proto::ssh::DEFAULT_SSH_PORT);
                 s
             }),
-            ssh_guard: None,
+            screen: cfg.screen.clone().map(|mut s| {
+                let (p, port) = mesh_proto::screen::sanitize_screen(Some(&s.proto), Some(s.port)).unwrap_or((mesh_proto::screen::PROTO_VNC, mesh_proto::screen::DEFAULT_VNC_PORT));
+                s.proto = p.to_string();
+                s.port = port;
+                s
+            }),
+            guard: None,
             ctx_members: Vec::new(),
         };
         if st.exit_offer.is_some() && !st.own.can_exit() {
@@ -933,7 +944,7 @@ impl State {
             }
         };
         let peer_ip6 = self.peers.get(&id).and_then(|p| self.ip6_of(p.cert.mesh_ip));
-        let ssh_guard = self.ssh_guard;
+        let guard = self.guard;
         let Some(peer) = self.peers.get_mut(&id) else { return };
         let ip = src.ip();
         let mut authed = false;
@@ -964,8 +975,8 @@ impl State {
                     authed = true;
                     if !ip_allowed(&peer.allowed, sip) {
                         debug!(peer = %id.short(), %sip, "source usurpée, paquet rejeté");
-                    } else if !peer.ssh_ok && ssh_guard.is_some_and(|g| g.targets_ssh(pkt)) {
-                        debug!(peer = %id.short(), %sip, "SSH : pair non autorisé, paquet abandonné");
+                    } else if guard.is_some_and(|g| g.denies(peer.svc_ok, pkt)) {
+                        debug!(peer = %id.short(), %sip, "service protégé (SSH, écran) : pair non autorisé, paquet abandonné");
                     } else {
                         io.tun(pkt);
                     }
@@ -977,8 +988,8 @@ impl State {
                     // (les routes annoncées restent IPv4) ; IPv6 coupé : paquet ignoré.
                     if peer_ip6 != Some(sip) {
                         debug!(peer = %id.short(), %sip, "source IPv6 usurpée, paquet rejeté");
-                    } else if !peer.ssh_ok && ssh_guard.is_some_and(|g| g.targets_ssh(pkt)) {
-                        debug!(peer = %id.short(), %sip, "SSH : pair non autorisé, paquet abandonné");
+                    } else if guard.is_some_and(|g| g.denies(peer.svc_ok, pkt)) {
+                        debug!(peer = %id.short(), %sip, "service protégé (SSH, écran) : pair non autorisé, paquet abandonné");
                     } else {
                         io.tun(pkt);
                     }
@@ -1523,6 +1534,10 @@ impl State {
             // Contrats v29 : port SSH et clé d'hôte publique (assainis ; clé invalide ignorée).
             p.ssh_port = hello.ssh_port.and_then(mesh_proto::ssh::sanitize_ssh_port);
             p.ssh_host_key = hello.ssh_host_key.as_deref().and_then(mesh_proto::ssh::sanitize_host_key);
+            // Contrats v30 : protocole et port d'écran (annonce incomplète ou inconnue ignorée).
+            let scr = mesh_proto::screen::sanitize_screen(hello.screen_proto.as_deref(), hello.screen_port);
+            p.screen_proto = scr.map(|(a, _)| a.to_string());
+            p.screen_port = scr.map(|(_, b)| b);
         }
 
         // Contrats v25 : DNS partagés, retenus si le certificat porte `dns` et si les serveurs sont joignables par ce pair.
@@ -1668,23 +1683,33 @@ impl State {
                 entries.push((*n, p.node_id));
             }
         }
-        // Contrats v29 : qui peut joindre le SSH de ce nœud (recalculé à chaque changement de pair ou de certificat).
-        let (own, ssh) = (self.own.clone(), self.ssh.clone());
+        // Contrats v29/v30 : qui peut joindre les services protégés de ce nœud (SSH, écran) ; recalculé à chaque changement de pair ou de certificat.
+        let (own, ssh, screen) = (self.own.clone(), self.ssh.clone(), self.screen.clone());
         for p in self.peers.values_mut() {
-            p.ssh_ok = ssh.as_ref().is_some_and(|s| crate::ssh::peer_allowed(&own, &p.cert, &s.allow));
+            let mut ok = 0u8;
+            if ssh.as_ref().is_some_and(|s| crate::services::peer_allowed(&own, &p.cert, &s.allow)) {
+                ok |= 1 << crate::services::SVC_SSH;
+            }
+            if screen.as_ref().is_some_and(|s| crate::services::peer_allowed(&own, &p.cert, &s.allow)) {
+                ok |= 1 << crate::services::SVC_SCREEN;
+            }
+            p.svc_ok = ok;
         }
-        self.ssh_guard = ssh.map(|s| crate::ssh::SshGuard { port: s.port, ip4: own.mesh_ip, ip6: self.ip6_of(own.mesh_ip) });
+        let mut ports = [0u16; crate::services::SVC_COUNT];
+        ports[crate::services::SVC_SSH] = ssh.as_ref().map_or(0, |s| s.port);
+        ports[crate::services::SVC_SCREEN] = screen.as_ref().map_or(0, |s| s.port);
+        self.guard = (ports != [0; crate::services::SVC_COUNT]).then(|| crate::services::ServiceGuard { ports, ip4: own.mesh_ip, ip6: self.ip6_of(own.mesh_ip) });
         let v6: Vec<(Ipv6Addr, NodeId)> =
             self.peers.values().filter_map(|p| self.ip6_of(p.cert.mesh_ip).map(|a| (a, p.node_id))).collect();
         self.table = RouteTable::from_entries(entries).with_v6(v6);
         let mut dp = Vec::new();
         let mut idx = Vec::new();
         for p in self.peers.values() {
-            dp.push(DataPeer { id: p.node_id, shared: p.shared.clone(), allowed: p.allowed.clone(), ip6: self.ip6_of(p.cert.mesh_ip), ssh_ok: p.ssh_ok });
+            dp.push(DataPeer { id: p.node_id, shared: p.shared.clone(), allowed: p.allowed.clone(), ip6: self.ip6_of(p.cert.mesh_ip), svc_ok: p.svc_ok });
             idx.push(p.index);
         }
         let mut table = DataTable::new(dp, idx, self.table.iter());
-        table.ssh = self.ssh_guard;
+        table.services = self.guard;
         self.publish.set(table);
         let routes = compute_sink_routes(
             self.peers.values().flat_map(|p| p.cert.routes.iter()),
@@ -1756,6 +1781,8 @@ impl State {
             capabilities: self.capabilities.clone(),
             ssh_port: self.ssh.as_ref().map(|s| s.port),
             ssh_host_key: self.ssh.as_ref().and_then(|s| s.host_key.clone()),
+            screen_proto: self.screen.as_ref().map(|s| s.proto.clone()),
+            screen_port: self.screen.as_ref().map(|s| s.port),
         };
         let ts = self.next_ts();
         match mesh_proto::encode_hello(&self.identity, self.node_id, ts, msg) {
@@ -1981,6 +2008,8 @@ impl State {
                     capabilities: p.capabilities.clone(),
                     ssh_port: p.ssh_port,
                     ssh_host_key: p.ssh_host_key.clone(),
+                    screen_proto: p.screen_proto.clone(),
+                    screen_port: p.screen_port,
                     owner: p.cert.owner.clone(),
                     owner_sub: p.cert.owner_sub.clone(),
                 }
@@ -2030,6 +2059,8 @@ impl State {
             capabilities: self.capabilities.clone(),
             ssh_port: self.ssh.as_ref().map(|s| s.port),
             ssh_host_key: self.ssh.as_ref().and_then(|s| s.host_key.clone()),
+            screen_proto: self.screen.as_ref().map(|s| s.proto.clone()),
+            screen_port: self.screen.as_ref().map(|s| s.port),
             owner: self.own.owner.clone(),
             owner_sub: self.own.owner_sub.clone(),
             exit_nodes: self.exit_nodes(now),
@@ -2330,7 +2361,7 @@ mod tests {
                 internal_cidrs: vec![],
                 relay_out: None,
                 exit_offer: None,
-                exit: Default::default(), exit_route_assumed: false, dns: Default::default(), ipv6: true, capabilities: Vec::new(), ssh: None,
+                exit: Default::default(), exit_route_assumed: false, dns: Default::default(), ipv6: true, capabilities: Vec::new(), ssh: None, screen: None,
                 authority_signer: None,
             };
             let st = State::new(cfg, Arc::new(NoRoutes), port, vec![addr]).unwrap();
@@ -2747,7 +2778,7 @@ mod tests {
             announce_relay_url: None,
             authority_cert,
             internal_cidrs: vec![],
-            relay_out: None, exit_offer: None, exit: Default::default(), exit_route_assumed: false, dns: Default::default(), ipv6: true, capabilities: Vec::new(), ssh: None,
+            relay_out: None, exit_offer: None, exit: Default::default(), exit_route_assumed: false, dns: Default::default(), ipv6: true, capabilities: Vec::new(), ssh: None, screen: None,
             authority_signer: None,
         };
         let st = State::new(cfg, Arc::new(NoRoutes), 1000, vec![addr]).unwrap();
@@ -3323,7 +3354,7 @@ mod tests {
             mesh: mesh.clone(), node_id: nid, identity: Arc::new(id), wg,
             cert: mesh_crypto::sign_cert(&auth, &cert).unwrap(), seeds: vec![], persistent_keepalive: 0,
             status_file: None, admission: None, revocations: Some(crl(&auth, &mesh, 1, &[nid])),
-            persist: None, commands: None, relay_url: None, announce_relay_url: None, authority_cert: None, internal_cidrs: vec![], relay_out: None, authority_signer: None, exit_offer: None, exit: Default::default(), exit_route_assumed: false, dns: Default::default(), ipv6: true, capabilities: Vec::new(), ssh: None,
+            persist: None, commands: None, relay_url: None, announce_relay_url: None, authority_cert: None, internal_cidrs: vec![], relay_out: None, authority_signer: None, exit_offer: None, exit: Default::default(), exit_route_assumed: false, dns: Default::default(), ipv6: true, capabilities: Vec::new(), ssh: None, screen: None,
         };
         let st = State::new(cfg, Arc::new(NoRoutes), 1, vec![]).unwrap();
         assert_eq!(st.self_revoked(), Some("test"));
@@ -3467,7 +3498,7 @@ mod tests {
         // sans capacité : tout passe
         assert!(envoie(&mut a, &mut b, &tcp4(ipa, ipb, 22)));
         // B annonce ssh (port 22), A n'est ni du même propriétaire ni dans la liste
-        b.st.ssh = Some(crate::ssh::SshConfig { port: 22, host_key: None, allow: vec![] });
+        b.st.ssh = Some(crate::services::SshConfig { port: 22, host_key: None, allow: vec![] });
         b.st.refresh_routes();
         assert!(!envoie(&mut a, &mut b, &tcp4(ipa, ipb, 22)), "IPv4 vers le port SSH : abandonné");
         assert!(!envoie(&mut a, &mut b, &tcp6(a6, b6, 22)), "IPv6 vers le port SSH : abandonné");
@@ -3476,20 +3507,20 @@ mod tests {
         assert!(envoie(&mut a, &mut b, &ipv4(ipa, ipb)), "UDP : non affecté");
         // autorisé par nom (`ssh_allow`)
         let nom = a.st.own.name.clone();
-        b.st.ssh = Some(crate::ssh::SshConfig { port: 22, host_key: None, allow: vec![nom.to_uppercase()] });
+        b.st.ssh = Some(crate::services::SshConfig { port: 22, host_key: None, allow: vec![nom.to_uppercase()] });
         b.st.refresh_routes();
         assert!(envoie(&mut a, &mut b, &tcp4(ipa, ipb, 22)), "pair nommé : accepté (IPv4)");
         assert!(envoie(&mut a, &mut b, &tcp6(a6, b6, 22)), "pair nommé : accepté (IPv6)");
         // autre port SSH annoncé : le 22 n'est plus filtré, le nouveau port l'est
-        b.st.ssh = Some(crate::ssh::SshConfig { port: 2222, host_key: None, allow: vec![] });
+        b.st.ssh = Some(crate::services::SshConfig { port: 2222, host_key: None, allow: vec![] });
         b.st.refresh_routes();
         assert!(envoie(&mut a, &mut b, &tcp4(ipa, ipb, 22)));
         assert!(!envoie(&mut a, &mut b, &tcp4(ipa, ipb, 2222)));
         // le filtre est aussi publié pour les threads de données
-        assert_eq!(b.st.publish.snapshot().ssh.map(|g| g.port), Some(2222));
+        assert_eq!(b.st.publish.snapshot().services.map(|g| g.ports[crate::services::SVC_SSH]), Some(2222));
         b.st.ssh = None;
         b.st.refresh_routes();
-        assert!(b.st.publish.snapshot().ssh.is_none());
+        assert!(b.st.publish.snapshot().services.is_none());
         assert!(envoie(&mut a, &mut b, &tcp4(ipa, ipb, 2222)));
     }
 
@@ -3505,7 +3536,7 @@ mod tests {
             blob.extend([5u8; 32]);
             base64::engine::general_purpose::STANDARD.encode(blob)
         });
-        b.st.ssh = Some(crate::ssh::SshConfig { port: 2200, host_key: Some(format!("{cle} root@b")), allow: vec![] });
+        b.st.ssh = Some(crate::services::SshConfig { port: 2200, host_key: Some(format!("{cle} root@b")), allow: vec![] });
         b.st.capabilities = vec!["ssh".to_string()];
         let (sb, h) = (b.st.status(), b.st.build_hello(false, None).unwrap());
         assert_eq!((sb.ssh_port, sb.ssh_host_key.clone()), (Some(2200), Some(format!("{cle} root@b"))), "le statut local reprend la config brute");
@@ -3524,6 +3555,82 @@ mod tests {
         pump(&mut b, &mut a);
         let p = &a.st.status().peers[0];
         assert_eq!((p.ssh_port, p.ssh_host_key.clone()), (None, None));
+    }
+
+    /// Contrats v30 : ssh et écran filtrés ensemble (ports distincts), autorisation indépendante par service, IPv4 et IPv6.
+    #[test]
+    fn ssh_et_ecran_filtres_ensemble() {
+        let (mut a, mut b) = connected_pair();
+        let (ipa, ipb) = (Ipv4Addr::new(10, 73, 0, 1), Ipv4Addr::new(10, 73, 0, 2));
+        let (a6, b6) = (a.st.ip6_of(ipa).unwrap(), a.st.ip6_of(ipb).unwrap());
+        let mut out = vec![0u8; 65536];
+        let mut envoie = |a: &mut Node, b: &mut Node, pkt: &[u8]| -> bool {
+            let avant = b.io.tun.len();
+            a.st.on_tun(pkt, &mut out, &mut a.io);
+            pump(a, b);
+            b.io.tun.len() > avant
+        };
+        let nom = a.st.own.name.clone();
+        let ssh = |allow: Vec<String>| Some(crate::services::SshConfig { port: 22, host_key: None, allow });
+        let ecran = |allow: Vec<String>| Some(crate::services::ScreenConfig { proto: "vnc".into(), port: 5900, allow });
+        // B offre les deux, A n'est autorisé pour aucun
+        b.st.ssh = ssh(vec![]);
+        b.st.screen = ecran(vec![]);
+        b.st.refresh_routes();
+        for (port, v6) in [(22, false), (5900, false), (22, true), (5900, true)] {
+            let pkt = if v6 { tcp6(a6, b6, port) } else { tcp4(ipa, ipb, port) };
+            assert!(!envoie(&mut a, &mut b, &pkt), "port {port} (v6 : {v6}) : abandonné");
+        }
+        assert!(envoie(&mut a, &mut b, &tcp4(ipa, ipb, 5901)), "autre port : non affecté");
+        // A autorisé pour l'écran seulement
+        b.st.screen = ecran(vec![nom.to_uppercase()]);
+        b.st.refresh_routes();
+        assert!(envoie(&mut a, &mut b, &tcp4(ipa, ipb, 5900)) && envoie(&mut a, &mut b, &tcp6(a6, b6, 5900)), "écran autorisé par nom");
+        assert!(!envoie(&mut a, &mut b, &tcp4(ipa, ipb, 22)), "ssh toujours refusé");
+        // l'inverse
+        b.st.ssh = ssh(vec!["*".into()]);
+        b.st.screen = ecran(vec![]);
+        b.st.refresh_routes();
+        assert!(envoie(&mut a, &mut b, &tcp4(ipa, ipb, 22)) && !envoie(&mut a, &mut b, &tcp4(ipa, ipb, 5900)));
+        // écran seul : le port SSH n'est plus filtré
+        b.st.ssh = None;
+        b.st.refresh_routes();
+        assert!(envoie(&mut a, &mut b, &tcp4(ipa, ipb, 22)) && !envoie(&mut a, &mut b, &tcp4(ipa, ipb, 5900)));
+        assert_eq!(b.st.publish.snapshot().services.map(|g| g.ports), Some([0, 5900]));
+        b.st.screen = None;
+        b.st.refresh_routes();
+        assert!(b.st.publish.snapshot().services.is_none());
+        assert!(envoie(&mut a, &mut b, &tcp4(ipa, ipb, 5900)));
+    }
+
+    /// Contrats v30 : protocole et port d'écran voyagent dans le Hello jusqu'au statut du pair ; une annonce inconnue est ignorée ;
+    /// l'annonce SSH n'est pas affectée.
+    #[test]
+    fn ecran_annonce_dans_le_statut() {
+        let (mut a, mut b) = mk_nodes();
+        b.st.ssh = Some(crate::services::SshConfig { port: 2200, host_key: None, allow: vec![] });
+        b.st.screen = Some(crate::services::ScreenConfig { proto: "RDP".into(), port: 0, allow: vec![] });
+        b.st.capabilities = vec!["ssh".to_string(), "screen".to_string()];
+        let h = b.st.build_hello(false, None).unwrap();
+        let v = mesh_proto::open(&h, &b.st.mesh, mesh_core::now_millis()).unwrap();
+        assert_eq!((v.hello.screen_proto.as_deref(), v.hello.screen_port, v.hello.ssh_port), (Some("RDP"), Some(0), Some(2200)), "config brute dans le Hello");
+        b.io.udp.push((a.addr, h));
+        pump(&mut b, &mut a);
+        let p = &a.st.status().peers[0];
+        assert_eq!((p.screen_proto.as_deref(), p.screen_port, p.ssh_port), (Some("rdp"), Some(3389), Some(2200)), "assaini : minuscules, port par défaut");
+        // protocole inconnu : ignoré
+        b.st.screen = Some(crate::services::ScreenConfig { proto: "x11".into(), port: 6000, allow: vec![] });
+        let h = b.st.build_hello(false, None).unwrap();
+        b.io.udp.push((a.addr, h));
+        pump(&mut b, &mut a);
+        let p = &a.st.status().peers[0];
+        assert_eq!((p.screen_proto.clone(), p.screen_port), (None, None));
+        // plus d'écran
+        b.st.screen = None;
+        let h = b.st.build_hello(false, None).unwrap();
+        b.io.udp.push((a.addr, h));
+        pump(&mut b, &mut a);
+        assert_eq!(a.st.status().peers[0].screen_proto, None);
     }
 
     /// Contrats v28 : les capacités annoncées dans le Hello sont retenues (assainies) et exposées dans le statut du pair,

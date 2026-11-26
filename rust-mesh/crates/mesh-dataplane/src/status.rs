@@ -63,6 +63,11 @@ pub struct Status {
     pub ssh_port: Option<u16>,
     #[serde(default)]
     pub ssh_host_key: Option<String>,
+    /// Capacité `screen` de CE nœud (Contrats v30) : protocole (`vnc`/`rdp`) et port du serveur de bureau à distance du système.
+    #[serde(default)]
+    pub screen_proto: Option<String>,
+    #[serde(default)]
+    pub screen_port: Option<u16>,
     #[serde(default)]
     pub owner: Option<String>,
     #[serde(default)]
@@ -221,6 +226,11 @@ pub struct PeerStatus {
     pub ssh_port: Option<u16>,
     #[serde(default)]
     pub ssh_host_key: Option<String>,
+    /// Protocole et port d'écran annoncés par le pair (Contrats v30).
+    #[serde(default)]
+    pub screen_proto: Option<String>,
+    #[serde(default)]
+    pub screen_port: Option<u16>,
     /// Propriétaire humain du pair (certificat, Contrats v4) : sert aux services entre appareils (même propriétaire).
     #[serde(default)]
     pub owner: Option<String>,
