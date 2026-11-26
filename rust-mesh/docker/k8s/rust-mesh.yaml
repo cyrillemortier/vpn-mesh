@@ -262,9 +262,9 @@ spec:
             - name: MESH_PORTAL_ADDR
               value: 0.0.0.0:8081
             - name: MESH_PUBLIC_URL
-              value: https://87a940a0-f19b-d05b-4474-83ced5ba1b42.mortier.live
+              value: https://c02c4085-008d-0acd-ca8b-0150872b88e0.mortier.live
             - name: MESH_PRIVATE_URL
-              value: https://87a940a0-f19b-d05b-4474-83ced5ba1b42.priv.mortier.live
+              value: https://c02c4085-008d-0acd-ca8b-0150872b88e0.priv.mortier.live
             - name: MESH_RELAY_ADDR
               value: 0.0.0.0:8082
             - name: MESH_RELAY_WS
