@@ -167,9 +167,27 @@ pub struct State {
     guard: Option<crate::services::ServiceGuard>,
     /// Membres du dernier contexte du mesh adopté (noms connus même sans pair établi).
     ctx_members: Vec<mesh_core::ContextMember>,
-    /// Accords de fédération du dernier contexte adopté (Contrats v32) : mémoire et statut seulement.
+    /// Accords de fédération du dernier contexte adopté (Contrats v32).
     ctx_federation: mesh_core::federation::FederationState,
+    /// Accords ACTIFS et revérifiés (Contrats v33) : clé d'autorité du mesh voisin, exports dans les deux sens.
+    fed_links: Vec<crate::fedlink::Link>,
+    /// Instant (secondes) où un accord devient actif ou expire : les liens sont alors recalculés.
+    fed_recheck_at: Option<u64>,
+    /// Dernière liste de révocation signée de chaque mesh voisin (mémoire seulement : sans elle, aucun pair étranger n'est accepté).
+    fed_crls: HashMap<mesh_core::MeshId, (RevocationList, SignedRevocationList)>,
+    /// Dernier envoi de notre liste à une adresse étrangère (instant, version) : au plus un envoi par 30 s et par version.
+    fed_crl_sent: HashMap<SocketAddr, (Instant, u64)>,
+    /// Points d'entrée résolus des meshes voisins, et adresses indiquées par leurs nœuds exportés (Hello étrangers, 60 s).
+    fed_seed_addrs: Vec<(SocketAddr, mesh_core::MeshId)>,
+    fed_punch: Vec<(SocketAddr, mesh_core::MeshId, Instant)>,
+    /// Points d'entrée à résoudre, partagés avec la tâche de résolution du moteur.
+    fed_seeds: Arc<crate::fedlink::FedSeeds>,
+    /// Refus déjà journalisés (au plus un message par nœud et par minute).
+    fed_refused: HashMap<NodeId, Instant>,
 }
+
+/// Nombre maximal de pairs étrangers simultanés.
+const MAX_FOREIGN_PEERS: usize = 256;
 
 /// Vrai si l'une des adresses locales appartient à un réseau interne (jamais pour une liste vide).
 pub fn is_inside(local_eps: &[SocketAddr], internal: &[Ipv4Net]) -> bool {
@@ -365,6 +383,14 @@ impl State {
             guard: None,
             ctx_members: Vec::new(),
             ctx_federation: Default::default(),
+            fed_links: Vec::new(),
+            fed_recheck_at: None,
+            fed_crls: HashMap::new(),
+            fed_crl_sent: HashMap::new(),
+            fed_seed_addrs: Vec::new(),
+            fed_punch: Vec::new(),
+            fed_seeds: Arc::new(Default::default()),
+            fed_refused: HashMap::new(),
         };
         if st.exit_offer.is_some() && !st.own.can_exit() {
             warn!("offre de sortie demandée mais le certificat n'a pas le rôle `exit` : rien n'est annoncé (`mesh grant <nœud> exit` sur l'autorité)");
@@ -388,6 +414,7 @@ impl State {
             st.ctx_members = ctx.members;
             st.ctx_federation = ctx.federation;
             st.ctx_signed = Some(c);
+            st.fed_refresh();
         }
         Ok(st)
     }
@@ -397,7 +424,7 @@ impl State {
     /// Certificat d'une autorité : la clé d'autorité elle-même (autorité unique) ou une réplique portant le rôle `authority`
     /// (le certificat a déjà été vérifié : signé par l'autorité, donc ses rôles sont fiables).
     fn is_authority_cert(&self, c: &MemberCert) -> bool {
-        c.identity_key == self.mesh.authority_key || c.roles.iter().any(|r| r == "authority")
+        c.mesh_id == self.mesh.mesh_id && (c.identity_key == self.mesh.authority_key || c.roles.iter().any(|r| r == "authority"))
     }
 
     fn seed_authority(&mut self, sc: &SignedCert) {
@@ -449,7 +476,7 @@ impl State {
     // ------------------------------------------------------------ relais
 
     pub fn peer_ids(&self) -> Vec<NodeId> {
-        self.peers.keys().copied().collect()
+        self.peers.values().filter(|p| p.foreign.is_none()).map(|p| p.node_id).collect()
     }
 
     pub fn is_relay_addr(&self, a: &SocketAddr) -> bool {
@@ -596,7 +623,7 @@ impl State {
         if !self.relay_up {
             return;
         }
-        for p in self.peers.values() {
+        for p in self.peers.values().filter(|p| p.foreign.is_none()) {
             let Some(rep) = p.shared.relay_ep() else { continue };
             if p.endpoint() == Some(rep) {
                 continue;
@@ -676,7 +703,7 @@ impl State {
 
     pub fn any_connected(&self) -> bool {
         let now = Instant::now();
-        self.peers.values().any(|p| p.is_connected(now))
+        self.peers.values().any(|p| p.foreign.is_none() && p.is_connected(now))
     }
 
     #[cfg(test)]
@@ -749,11 +776,19 @@ impl State {
         self.ip6.as_ref().map(|p| mesh_core::ipv6::node_ip6(p, ip4))
     }
 
+    /// IPv6 d'un pair : celle de son mesh (préfixe ULA du mesh voisin pour un pair étranger).
+    fn peer_ip6(&self, p: &Peer) -> Option<Ipv6Addr> {
+        match &p.foreign {
+            Some(f) => f.ip6,
+            None => self.ip6_of(p.cert.mesh_ip),
+        }
+    }
+
     /// Noms connus : soi-même, les pairs et le contexte du mesh, hors révoqués.
     pub fn dns_zone(&self) -> crate::dns::Zone {
         use crate::dns::ZoneEntry;
         let mut v = vec![ZoneEntry { node_id: self.node_id, name: self.own.name.clone(), ip: self.own.mesh_ip, ip6: self.ip6_of(self.own.mesh_ip), serial: self.own.serial }];
-        v.extend(self.peers.values().map(|p| ZoneEntry { node_id: p.node_id, name: p.cert.name.clone(), ip: p.cert.mesh_ip, ip6: self.ip6_of(p.cert.mesh_ip), serial: p.cert.serial }));
+        v.extend(self.peers.values().filter(|p| p.foreign.is_none()).map(|p| ZoneEntry { node_id: p.node_id, name: p.cert.name.clone(), ip: p.cert.mesh_ip, ip6: self.ip6_of(p.cert.mesh_ip), serial: p.cert.serial }));
         v.extend(
             self.ctx_members
                 .iter()
@@ -947,7 +982,10 @@ impl State {
                 return;
             }
         };
-        let peer_ip6 = self.peers.get(&id).and_then(|p| self.ip6_of(p.cert.mesh_ip));
+        let peer_ip6 = self.peers.get(&id).and_then(|p| match &p.foreign {
+            Some(f) => f.ip6,
+            None => self.ip6_of(p.cert.mesh_ip),
+        });
         let guard = self.guard;
         let Some(peer) = self.peers.get_mut(&id) else { return };
         let ip = src.ip();
@@ -979,6 +1017,8 @@ impl State {
                     authed = true;
                     if !ip_allowed(&peer.allowed, sip) {
                         debug!(peer = %id.short(), %sip, "source usurpée, paquet rejeté");
+                    } else if peer.foreign.as_ref().is_some_and(|f| f.policy.denies(pkt)) {
+                        debug!(peer = %id.short(), %sip, "pair étranger : destination non exportée par l'accord, paquet abandonné");
                     } else if guard.is_some_and(|g| g.denies(peer.svc_ok, pkt)) {
                         debug!(peer = %id.short(), %sip, "service protégé (SSH, écran) : pair non autorisé, paquet abandonné");
                     } else {
@@ -992,6 +1032,8 @@ impl State {
                     // (les routes annoncées restent IPv4) ; IPv6 coupé : paquet ignoré.
                     if peer_ip6 != Some(sip) {
                         debug!(peer = %id.short(), %sip, "source IPv6 usurpée, paquet rejeté");
+                    } else if peer.foreign.as_ref().is_some_and(|f| f.policy.denies(pkt)) {
+                        debug!(peer = %id.short(), %sip, "pair étranger : destination non exportée par l'accord, paquet abandonné");
                     } else if guard.is_some_and(|g| g.denies(peer.svc_ok, pkt)) {
                         debug!(peer = %id.short(), %sip, "service protégé (SSH, écran) : pair non autorisé, paquet abandonné");
                     } else {
@@ -1075,7 +1117,11 @@ impl State {
             Some(mesh_proto::Kind::Revocations) => {
                 match mesh_proto::open_revocations(data, &self.mesh, mesh_core::now_millis()) {
                     Ok((_, signed)) => self.apply_crl(signed, Some(src), io),
-                    Err(e) => debug!(%src, error = %e, "Revocations rejeté"),
+                    // Pas une liste de ce mesh : peut-être celle d'un mesh voisin (Contrats v33), vérifiée avec la clé de l'accord.
+                    Err(e) => match mesh_proto::open_revocations_any(data, mesh_core::now_millis()) {
+                        Ok(signed) if !self.fed_links.is_empty() => self.apply_foreign_crl(signed, src, io),
+                        _ => debug!(%src, error = %e, "Revocations rejeté"),
+                    },
                 }
                 return;
             }
@@ -1101,7 +1147,9 @@ impl State {
             }
             _ => return,
         }
-        let v = match mesh_proto::open(data, &self.mesh, mesh_core::now_millis()) {
+        let links = &self.fed_links;
+        let foreign_key = |id: &mesh_core::MeshId| links.iter().find(|l| &l.peer.mesh_id == id).map(|l| l.peer.authority_key);
+        let v = match mesh_proto::open_with(data, &self.mesh, mesh_core::now_millis(), foreign_key) {
             Ok(v) => v,
             Err(e) => {
                 if self.relay_addrs.contains_key(&src) {
@@ -1117,6 +1165,10 @@ impl State {
         }
         if !self.replay.accept(v.sender, v.timestamp_ms) {
             debug!(%src, sender = %v.sender.short(), "contrôle rejoué");
+            return;
+        }
+        if v.cert.mesh_id != self.mesh.mesh_id {
+            self.handle_foreign_hello(src, v, out, io);
             return;
         }
         self.handle_hello(src, v, out, io);
@@ -1182,6 +1234,7 @@ impl State {
         if let Some(crl) = ctx.crl {
             self.apply_crl(crl, from, io);
         }
+        self.fed_refresh();
     }
 
     fn send_crl<I: PacketIo>(&mut self, dst: SocketAddr, to: NodeId, io: &mut I) {
@@ -1269,7 +1322,7 @@ impl State {
         self.renew_next = now + std::time::Duration::from_secs(self.renew_backoff);
         self.renew_backoff = (self.renew_backoff * 2).min(RENEW_BACKOFF_MAX);
         let mut targets: Vec<SocketAddr> = Vec::new();
-        for p in self.peers.values().filter(|p| self.is_authority_cert(&p.cert)) {
+        for p in self.peers.values().filter(|p| p.foreign.is_none() && self.is_authority_cert(&p.cert)) {
             targets.extend(p.endpoint());
             targets.extend(p.candidates.iter().copied());
         }
@@ -1278,7 +1331,7 @@ impl State {
         // Pair joint par le relais et jamais handshaké (ex. autorité du bundle) : initiation WG par le relais, toutes les 5 s.
         if self.relay_up {
             let mut buf = vec![0u8; 256];
-            for p in self.peers.values_mut() {
+            for p in self.peers.values_mut().filter(|p| p.foreign.is_none()) {
                 let on_relay = p.shared.relay_ep().is_some() && p.endpoint() == p.shared.relay_ep();
                 if on_relay
                     && p.shared.last_handshake().is_none()
@@ -1395,6 +1448,9 @@ impl State {
         self.renew_now = false;
         self.renew_backoff = RENEW_BACKOFF_MIN;
         self.renew_next = Instant::now();
+        if !self.fed_links.is_empty() {
+            self.fed_refresh(); // rôles et routes de ce nœud : ce qu'il exporte aux voisins peut changer
+        }
     }
 
     /// Recharge le certificat propre déjà écrit sur disque (auto-attribution d'un rôle par l'autorité locale) :
@@ -1667,6 +1723,385 @@ impl State {
             }
     }
 
+    // ------------------------------------------------------ fédération (Contrats v33)
+
+    /// Poignée sur les points d'entrée des meshes voisins, à résoudre par la tâche de résolution du moteur.
+    pub fn fed_seeds_handle(&self) -> Arc<crate::fedlink::FedSeeds> {
+        self.fed_seeds.clone()
+    }
+
+    /// Points d'entrée des meshes voisins résolus (un mesh par adresse).
+    pub fn set_fed_seed_addrs(&mut self, a: Vec<(mesh_core::MeshId, SocketAddr)>) {
+        let keep: Vec<mesh_core::MeshId> = self.fed_links.iter().map(|l| l.peer.mesh_id).collect();
+        self.fed_seed_addrs = a.into_iter().filter(|(m, _)| keep.contains(m)).map(|(m, s)| (s, m)).collect();
+    }
+
+    fn fed_link(&self, id: &mesh_core::MeshId) -> Option<&crate::fedlink::Link> {
+        self.fed_links.iter().find(|l| &l.peer.mesh_id == id)
+    }
+
+    fn fed_policy(&self, l: &crate::fedlink::Link) -> Arc<crate::fedlink::Policy> {
+        Arc::new(crate::fedlink::Policy::new(
+            l,
+            &self.own,
+            self.mesh.address_space,
+            self.ip6_of(self.own.mesh_ip),
+            self.ip6,
+            self.exit_offer.is_some(),
+        ))
+    }
+
+    /// Recalcule les accords actifs (contexte adopté ou échéance atteinte) puis réévalue chaque pair étranger : un pair dont
+    /// l'accord est révoqué, expiré ou modifié, ou qui n'est plus exporté, est retiré tout de suite (ses routes aussi).
+    fn fed_refresh(&mut self) {
+        let now = mesh_core::now_secs();
+        self.fed_links = crate::fedlink::links(&self.ctx_federation, &self.mesh.mesh_id, &self.mesh.authority_key, now);
+        self.fed_recheck_at = self
+            .ctx_federation
+            .agreements
+            .iter()
+            .flat_map(|s| [s.agreement.not_before, s.agreement.not_after])
+            .filter(|t| *t > now)
+            .min();
+        let alive: Vec<mesh_core::MeshId> = self.fed_links.iter().map(|l| l.peer.mesh_id).collect();
+        self.fed_crls.retain(|m, _| alive.contains(m));
+        self.fed_seed_addrs.retain(|(_, m)| alive.contains(m));
+        self.fed_punch.retain(|(_, m, _)| alive.contains(m));
+        let seeds: Vec<(mesh_core::MeshId, String)> =
+            self.fed_links.iter().flat_map(|l| l.peer.seeds.iter().map(|s| (l.peer.mesh_id, s.clone()))).collect();
+        {
+            let mut cur = self.fed_seeds.list.write().unwrap_or_else(|e| e.into_inner());
+            if *cur != seeds {
+                *cur = seeds;
+                self.fed_seeds.changed.notify_one();
+            }
+        }
+        self.fed_reevaluate();
+    }
+
+    /// Réévalue les pairs étrangers contre les accords et les listes de révocation courants.
+    fn fed_reevaluate(&mut self) {
+        let ids: Vec<NodeId> = self.peers.values().filter(|p| p.foreign.is_some()).map(|p| p.node_id).collect();
+        let mut changed = false;
+        for id in ids {
+            let Some(p) = self.peers.get(&id) else { continue };
+            let Some(mesh_id) = p.foreign.as_ref().map(|f| f.mesh_id) else { continue };
+            let verdict = match self.fed_link(&mesh_id) {
+                None => Err(None),
+                Some(l) => crate::fedlink::admit(l, self.fed_crls.get(&mesh_id).map(|(c, _)| c), &p.cert).map_err(Some),
+            };
+            match verdict {
+                Err(why) => {
+                    info!(peer = %id.short(), mesh = %p.foreign.as_ref().map_or("", |f| f.mesh_name.as_str()), raison = %why.map_or("accord absent, expiré ou révoqué".to_string(), |r| r.to_string()), "pair étranger retiré");
+                    self.remove_peer(&id);
+                    changed = true;
+                }
+                Ok(()) => {
+                    let l = self.fed_link(&mesh_id).cloned().expect("lien présent");
+                    let pol = self.fed_policy(&l);
+                    let ip6 = self.ip6.map(|_| crate::fedlink::peer_ip6(&l, p.cert.mesh_ip));
+                    let mesh_name = l.peer.name.clone();
+                    if let Some(p) = self.peers.get_mut(&id) {
+                        if !l.exports_in.exits && p.exit.is_some() {
+                            p.exit = None;
+                        }
+                        if let Some(f) = p.foreign.as_mut() {
+                            f.policy = pol;
+                            f.ip6 = ip6;
+                            f.mesh_name = mesh_name;
+                        }
+                    }
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.refresh_routes();
+        }
+    }
+
+    /// Envoie notre liste de révocation signée à une adresse étrangère (information publique signée) : au plus une fois par
+    /// 30 s et par version. C'est ainsi que le voisin sait qu'un nœud de ce mesh est révoqué (Contrats v33).
+    fn send_fed_crl<I: PacketIo>(&mut self, dst: SocketAddr, io: &mut I) {
+        let Some(crl) = self.crl_signed.clone() else { return };
+        let now = Instant::now();
+        if self.fed_crl_sent.len() > 1024 {
+            self.fed_crl_sent.retain(|_, (t, _)| now.duration_since(*t).as_secs() < 30);
+        }
+        if self.fed_crl_sent.get(&dst).is_some_and(|(t, v)| *v == self.crl.version && now.duration_since(*t).as_secs() < 30) {
+            return;
+        }
+        self.fed_crl_sent.insert(dst, (now, self.crl.version));
+        let ts = self.next_ts();
+        match mesh_proto::encode_revocations(&self.identity, self.node_id, ts, &crl) {
+            Ok(pkt) => io.udp(dst, &pkt),
+            Err(e) => debug!(error = %e, "encode revocations (voisin)"),
+        }
+    }
+
+    /// Liste de révocation d'un mesh voisin : signature vérifiée avec la clé d'autorité DE L'ACCORD, version strictement plus
+    /// récente. Retenue en mémoire, relayée aux pairs du mesh local, puis les pairs étrangers sont réévalués.
+    fn apply_foreign_crl<I: PacketIo>(&mut self, signed: SignedRevocationList, from: SocketAddr, io: &mut I) {
+        let Ok(body) = signed.decode_unverified() else { return };
+        let Some(link) = self.fed_link(&body.mesh_id) else {
+            debug!(%from, "liste de révocation d'un mesh sans accord actif : ignorée");
+            return;
+        };
+        let list = match mesh_crypto::verify_revocations(&link.peer.authority_key, &link.peer.mesh_id, &signed) {
+            Ok(l) => l,
+            Err(e) => {
+                debug!(error = %e, "liste de révocation du mesh voisin rejetée");
+                return;
+            }
+        };
+        let name = link.peer.name.clone();
+        if self.fed_crls.get(&list.mesh_id).is_some_and(|(c, _)| c.version >= list.version) {
+            if self.is_fed_addr(&from) {
+                self.send_fed_crl(from, io);
+            }
+            return;
+        }
+        info!(mesh = %name, version = list.version, entries = list.entries.len(), "liste de révocation du mesh voisin mise à jour");
+        self.fed_crls.insert(list.mesh_id, (list, signed.clone()));
+        // Diffusion aux pairs du mesh local (les autres appareils n'ont peut-être aucun lien avec le voisin) ; jamais en boucle :
+        // seule une version strictement plus récente est relayée.
+        let ts = self.next_ts();
+        if let Ok(pkt) = mesh_proto::encode_revocations(&self.identity, self.node_id, ts, &signed) {
+            let targets: Vec<SocketAddr> =
+                self.peers.values().filter(|p| p.foreign.is_none()).filter_map(|p| p.endpoint()).filter(|e| *e != from).collect();
+            for t in targets {
+                io.udp(t, &pkt);
+            }
+        }
+        // En retour, notre liste à celui qui nous a envoyé la sienne (il en a besoin pour nous accepter).
+        if self.is_fed_addr(&from) {
+            self.send_fed_crl(from, io);
+        }
+        self.fed_reevaluate();
+    }
+
+    /// Adresse d'un voisin connu : point d'entrée, adresse citée par un de ses nœuds, ou endpoint d'un pair étranger.
+    fn is_fed_addr(&self, a: &SocketAddr) -> bool {
+        !self.is_relay_addr(a)
+            && (self.fed_seed_addrs.iter().any(|(x, _)| x == a)
+                || self.fed_punch.iter().any(|(x, _, _)| x == a)
+                || self.peers.values().any(|p| p.foreign.is_some() && (p.endpoint() == Some(*a) || p.candidates.contains(a))))
+    }
+
+    fn fed_note_refused(&mut self, id: NodeId, mesh: &str, why: &crate::fedlink::Refusal) {
+        let now = Instant::now();
+        if self.fed_refused.len() > 512 {
+            self.fed_refused.retain(|_, t| now.duration_since(*t).as_secs() < 60);
+        }
+        if self.fed_refused.get(&id).is_none_or(|t| now.duration_since(*t).as_secs() >= 60) {
+            self.fed_refused.insert(id, now);
+            info!(peer = %id.short(), mesh, raison = %why, "pair étranger refusé");
+        }
+    }
+
+    fn fed_punch_add(&mut self, a: SocketAddr, mesh: mesh_core::MeshId, now: Instant) {
+        self.fed_punch.retain(|(_, _, t)| now.duration_since(*t).as_secs() < 60);
+        if let Some(e) = self.fed_punch.iter_mut().find(|(x, _, _)| *x == a) {
+            e.2 = now;
+        } else if self.fed_punch.len() < 32 {
+            self.fed_punch.push((a, mesh, now));
+        }
+    }
+
+    /// Hello d'un pair d'un AUTRE mesh (certificat vérifié avec la clé d'autorité de l'accord). Tout refus laisse l'état intact.
+    fn handle_foreign_hello<I: PacketIo>(&mut self, src: SocketAddr, v: VerifiedHello, out: &mut [u8], io: &mut I) {
+        let now = Instant::now();
+        let VerifiedHello { sender, cert, hello, .. } = v;
+        if self.is_relay_addr(&src) {
+            return; // pas de relais entre meshes : un Hello étranger n'arrive jamais par le relais du mesh local
+        }
+        let Some(link) = self.fed_link(&cert.mesh_id).cloned() else { return };
+        // Notre liste de révocation d'abord (ce Hello est authentique : certificat signé par l'autorité de l'accord).
+        self.send_fed_crl(src, io);
+        if sender == self.node_id || self.peers.get(&sender).is_some_and(|p| p.foreign.is_none()) {
+            debug!(peer = %sender.short(), "identité étrangère en collision avec un nœud local : refusée");
+            return;
+        }
+        if let Err(why) = crate::fedlink::admit(&link, self.fed_crls.get(&link.peer.mesh_id).map(|(c, _)| c), &cert) {
+            self.fed_note_refused(sender, &link.peer.name, &why);
+            if self.remove_peer(&sender) {
+                self.refresh_routes();
+            }
+            return;
+        }
+        let existing = self.peers.get(&sender).map(|p| (p.cert.serial, p.cert.wg_key));
+        let action = decide_upsert(existing, &cert);
+        if existing.is_none() && self.peers.values().filter(|p| p.foreign.is_some()).count() >= MAX_FOREIGN_PEERS {
+            debug!("trop de pairs étrangers");
+            return;
+        }
+        if action != UpsertAction::Ignore {
+            let conflict = self.by_wg.get(&cert.wg_key.0).is_some_and(|o| *o != sender)
+                || self.peers.values().any(|p| p.node_id != sender && p.cert.mesh_ip == cert.mesh_ip);
+            if conflict {
+                debug!(peer = %sender.short(), "conflit de clé WG ou d'IP (pair étranger)");
+                return;
+            }
+        }
+        let mut fresh = false;
+        let foreign = crate::peer::Foreign {
+            mesh_id: link.peer.mesh_id,
+            mesh_name: link.peer.name.clone(),
+            policy: self.fed_policy(&link),
+            ip6: self.ip6.map(|_| crate::fedlink::peer_ip6(&link, cert.mesh_ip)),
+        };
+        match action {
+            UpsertAction::Create | UpsertAction::Recreate => {
+                self.remove_peer(&sender);
+                let index = self.alloc_index();
+                let tunn = self.new_tunn(&cert.wg_key.0, index);
+                info!(peer = %sender.short(), name = %cert.name, mesh = %link.peer.name, ip = %cert.mesh_ip, "nouveau pair étranger");
+                self.by_index.insert(index, sender);
+                self.by_wg.insert(cert.wg_key.0, sender);
+                let mut peer = Peer::new(cert, index, tunn);
+                peer.foreign = Some(foreign);
+                self.peers.insert(sender, peer);
+                fresh = true;
+            }
+            UpsertAction::UpdateCert => {
+                if let Some(p) = self.peers.get_mut(&sender) {
+                    p.cert = cert;
+                    p.foreign = Some(foreign);
+                }
+            }
+            UpsertAction::Ignore => {}
+        }
+        // Sortie partagée : retenue seulement si l'accord exporte les sorties ET si le certificat porte le rôle `exit`.
+        if let Some(p) = self.peers.get_mut(&sender) {
+            let mut offer = if link.exports_in.exits { exit::accept_offer(&p.cert, hello.exit.as_ref()) } else { None };
+            if let Some(o) = offer.as_mut()
+                && o.dns.is_some_and(|d| !matches!(d, IpAddr::V4(a) if crate::fedlink::is_public_v4(a)))
+            {
+                o.dns = None; // un résolveur privé du voisin n'est pas joignable (et n'a pas à l'être) : DNS par défaut
+            }
+            if p.exit != offer {
+                if offer.is_some() {
+                    info!(peer = %sender.short(), name = %p.display_name(), "sortie partagée par le mesh voisin");
+                }
+                p.exit = offer;
+            }
+        }
+        if let Some(a) = hello.observed_addr {
+            self.note_observed(a);
+            self.nat_obs.note(sender, a, now);
+        }
+        {
+            let Some(peer) = self.peers.get_mut(&sender) else { return };
+            let active = peer.endpoint_active(now);
+            peer.add_candidate(src);
+            peer.nat = crate::nat::NatKind::from_u8(hello.nat);
+            for e in hello.local_endpoints.iter().take(MAX_ENDPOINTS) {
+                if valid_endpoint(e) {
+                    peer.add_candidate(*e);
+                }
+            }
+            if !active {
+                if peer.endpoint() != Some(src) {
+                    info!(peer = %sender.short(), endpoint = %src, "endpoint du pair étranger");
+                }
+                peer.shared.set_endpoint(Some(src));
+            } else if crate::nat::better_path(peer.endpoint(), true, None, src) {
+                info!(peer = %sender.short(), endpoint = %src, "meilleur chemin direct (pair étranger)");
+                peer.shared.set_endpoint(Some(src));
+            }
+            if peer.endpoint() == Some(src) {
+                peer.probe.reset();
+                peer.shared.touch_seen(now);
+            }
+            if fresh
+                && let Some(ep) = peer.endpoint()
+                && let TunnResult::WriteToNetwork(d) = peer.shared.tunn().format_handshake_initiation(out, false)
+            {
+                peer.note_tx(ep, d, now);
+                io.udp(ep, d);
+            }
+        }
+        // Adresses d'autres nœuds du voisin (exportés vers nous : il ne cite que ceux-là) : sondées avec un Hello étranger.
+        for h in hello.hints.iter().take(MAX_HINTS) {
+            if h.node_id == self.node_id || self.peers.get(&h.node_id).is_some_and(|p| p.endpoint_active(now)) {
+                continue;
+            }
+            for e in h.endpoints.iter().take(2) {
+                if valid_endpoint(e) && !self.local_eps.contains(e) {
+                    self.fed_punch_add(*e, link.peer.mesh_id, now);
+                }
+            }
+        }
+        self.refresh_routes();
+        if !hello.reply
+            && let Some(pkt) = self.build_hello_foreign(&link, true, Some(src))
+        {
+            io.udp(src, &pkt);
+        }
+    }
+
+    /// Hello à destination d'un mesh voisin : le strict nécessaire. Ni liens, ni relais, ni DNS partagés, ni capacités, ni
+    /// version de contexte ; des indications seulement sur les nœuds de CE mesh que l'accord exporte vers ce voisin.
+    fn build_hello_foreign(&mut self, link: &crate::fedlink::Link, reply: bool, observed: Option<SocketAddr>) -> Option<Vec<u8>> {
+        let now = Instant::now();
+        let mut local: Vec<SocketAddr> = Vec::new();
+        let reflexive: &[SocketAddr] = if self.inside { &[] } else { &self.observed };
+        for a in reflexive.iter().take(2).chain(self.local_eps.iter()) {
+            if !local.contains(a) {
+                local.push(*a);
+            }
+        }
+        local.truncate(MAX_ENDPOINTS);
+        let hints: Vec<PeerHint> = self
+            .peers
+            .values()
+            .filter(|p| {
+                p.foreign.is_none()
+                    && p.endpoint_active(now)
+                    && (link.exports_out.covers_node(&p.cert.name, &p.cert.roles) || (link.exports_out.exits && p.cert.can_exit()))
+            })
+            .take(MAX_HINTS)
+            .map(|p| {
+                let mut eps: Vec<SocketAddr> = p.endpoint().into_iter().filter(|e| !self.relay_addrs.contains_key(e)).collect();
+                for c in &p.candidates {
+                    if !eps.contains(c) {
+                        eps.push(*c);
+                    }
+                }
+                eps.truncate(2);
+                PeerHint { node_id: p.node_id, endpoints: eps }
+            })
+            .collect();
+        let msg = Hello {
+            cert: self.own_cert.clone(),
+            reply,
+            observed_addr: observed,
+            local_endpoints: local,
+            hints,
+            crl_version: 0,
+            ctx_version: None,
+            links: Vec::new(),
+            relay_clients: Vec::new(),
+            relay_url: None,
+            exit: self.exit_offer.clone().filter(|_| self.own.can_exit() && link.exports_out.exits),
+            nat: Some(self.nat_kind(now).as_u8()).filter(|n| *n != mesh_proto::NAT_UNKNOWN),
+            dns_share: Vec::new(),
+            capabilities: Vec::new(),
+            ssh_port: None,
+            ssh_host_key: None,
+            screen_proto: None,
+            screen_port: None,
+        };
+        let ts = self.next_ts();
+        match mesh_proto::encode_hello(&self.identity, self.node_id, ts, msg) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                debug!(error = %e, "encode hello (voisin)");
+                None
+            }
+        }
+    }
+
     fn alloc_index(&mut self) -> u32 {
         let by_index = &self.by_index;
         alloc_index(&mut self.next_index, |i| by_index.contains_key(&i))
@@ -1676,8 +2111,18 @@ impl State {
         // Contrats v12 : la sortie choisie (annonce valide) devient la route de 0.0.0.0/0 ; les routes plus
         // spécifiques (CIDR du mesh, sous-réseaux des pairs) gardent leur pair (plus long préfixe).
         let active = self.exit_active.clone();
+        let (space, fed_links) = (self.mesh.address_space, self.fed_links.clone());
         for p in self.peers.values_mut() {
-            p.allowed = crate::routing::allowed_ips(&p.cert);
+            p.allowed = match (&p.foreign, fed_links.iter().find(|l| p.foreign.as_ref().is_some_and(|f| f.mesh_id == l.peer.mesh_id))) {
+                // pair étranger : son adresse mesh, et seulement les sous-réseaux que l'accord exporte (Contrats v33)
+                (Some(_), Some(l)) => {
+                    let mut v: Vec<Ipv4Net> = Ipv4Net::new(p.cert.mesh_ip, 32).into_iter().collect();
+                    v.extend(crate::fedlink::kept_routes(l, &space, &p.cert));
+                    v
+                }
+                (Some(_), None) => Vec::new(),
+                (None, _) => crate::routing::allowed_ips(&p.cert),
+            };
             if active.contains(&p.node_id) && p.exit.is_some() {
                 p.allowed.push(exit::default_net());
             }
@@ -1692,10 +2137,15 @@ impl State {
         let (own, ssh, screen) = (self.own.clone(), self.ssh.clone(), self.screen.clone());
         for p in self.peers.values_mut() {
             let mut ok = 0u8;
-            if ssh.as_ref().is_some_and(|s| crate::services::peer_allowed(&own, &p.cert, &s.allow)) {
+            // Un pair étranger n'est jamais « du même propriétaire » : seule une entrée explicite `nom@mesh` l'autorise.
+            let allowed = |allow: &[String]| match &p.foreign {
+                Some(f) => crate::fedlink::foreign_service_allowed(&p.cert, &f.mesh_name, allow),
+                None => crate::services::peer_allowed(&own, &p.cert, allow),
+            };
+            if ssh.as_ref().is_some_and(|s| allowed(&s.allow)) {
                 ok |= 1 << crate::services::SVC_SSH;
             }
-            if screen.as_ref().is_some_and(|s| crate::services::peer_allowed(&own, &p.cert, &s.allow)) {
+            if screen.as_ref().is_some_and(|s| allowed(&s.allow)) {
                 ok |= 1 << crate::services::SVC_SCREEN;
             }
             p.svc_ok = ok;
@@ -1704,23 +2154,41 @@ impl State {
         ports[crate::services::SVC_SSH] = ssh.as_ref().map_or(0, |s| s.port);
         ports[crate::services::SVC_SCREEN] = screen.as_ref().map_or(0, |s| s.port);
         self.guard = (ports != [0; crate::services::SVC_COUNT]).then(|| crate::services::ServiceGuard { ports, ip4: own.mesh_ip, ip6: self.ip6_of(own.mesh_ip) });
-        let v6: Vec<(Ipv6Addr, NodeId)> =
-            self.peers.values().filter_map(|p| self.ip6_of(p.cert.mesh_ip).map(|a| (a, p.node_id))).collect();
+        let v6: Vec<(Ipv6Addr, NodeId)> = self.peers.values().filter_map(|p| self.peer_ip6(p).map(|a| (a, p.node_id))).collect();
         self.table = RouteTable::from_entries(entries).with_v6(v6);
         let mut dp = Vec::new();
         let mut idx = Vec::new();
         for p in self.peers.values() {
-            dp.push(DataPeer { id: p.node_id, shared: p.shared.clone(), allowed: p.allowed.clone(), ip6: self.ip6_of(p.cert.mesh_ip), svc_ok: p.svc_ok });
+            dp.push(DataPeer {
+                id: p.node_id,
+                shared: p.shared.clone(),
+                allowed: p.allowed.clone(),
+                ip6: self.peer_ip6(p),
+                svc_ok: p.svc_ok,
+                fed: p.foreign.as_ref().map(|f| f.policy.clone()),
+            });
             idx.push(p.index);
         }
         let mut table = DataTable::new(dp, idx, self.table.iter());
         table.services = self.guard;
         self.publish.set(table);
-        let routes = compute_sink_routes(
-            self.peers.values().flat_map(|p| p.cert.routes.iter()),
+        // Routes système : sous-réseaux des pairs du mesh, plus (Contrats v33) la plage de chaque mesh voisin dont au moins un
+        // nœud est accepté, et les seuls sous-réseaux exportés des pairs étrangers.
+        let mut routes = compute_sink_routes(
+            self.peers.values().filter(|p| p.foreign.is_none()).flat_map(|p| p.cert.routes.iter()),
             &self.mesh.address_space,
             &self.own.routes,
         );
+        for p in self.peers.values().filter(|p| p.foreign.is_some()) {
+            routes.extend(p.allowed.iter().filter(|n| n.prefix_len() > 0 && n.prefix_len() < 32 && !self.mesh.address_space.contains(*n)));
+        }
+        for l in &self.fed_links {
+            if self.peers.values().any(|p| p.foreign.as_ref().is_some_and(|f| f.mesh_id == l.peer.mesh_id)) {
+                routes.push(l.peer.ipv4_range);
+            }
+        }
+        routes.sort();
+        routes.dedup();
         if self.sink_routes.as_ref() != Some(&routes) {
             self.sink.set_routes(&routes);
             self.sink_routes = Some(routes);
@@ -1748,7 +2216,7 @@ impl State {
         let hints: Vec<PeerHint> = self
             .peers
             .values()
-            .filter(|p| p.endpoint_active(now))
+            .filter(|p| p.foreign.is_none() && p.endpoint_active(now))
             .take(MAX_HINTS)
             .map(|p| {
                 let mut eps: Vec<SocketAddr> = p.endpoint().into_iter().filter(|e| !self.relay_addrs.contains_key(e)).collect();
@@ -1817,7 +2285,26 @@ impl State {
         };
         let own_nat = self.nat_kind(now);
         let mut spray: Vec<SocketAddr> = Vec::new();
+        // Cibles des meshes voisins (Contrats v33) : Hello réduit, jamais celui du mesh local.
+        let mut ftargets: Vec<(SocketAddr, mesh_core::MeshId)> = Vec::new();
         for p in self.peers.values_mut() {
+            if let Some(f) = &p.foreign {
+                let mid = f.mesh_id;
+                let mut push_f = |a: SocketAddr| {
+                    if !ftargets.iter().any(|(x, _)| *x == a) {
+                        ftargets.push((a, mid));
+                    }
+                };
+                if let Some(ep) = p.endpoint() {
+                    push_f(ep);
+                }
+                if !p.endpoint_active(now) && p.probe.window(now) {
+                    for c in &p.candidates {
+                        push_f(*c);
+                    }
+                }
+                continue;
+            }
             if let Some(ep) = p.endpoint() {
                 push(ep, &mut targets);
             }
@@ -1848,6 +2335,20 @@ impl State {
             push(a, &mut targets);
         }
         targets.retain(|a| !self.local_eps.contains(a));
+        self.fed_punch.retain(|(_, _, t)| now.saturating_duration_since(*t).as_secs() < 60);
+        for (a, m) in self.fed_seed_addrs.iter().map(|(a, m)| (*a, *m)).chain(self.fed_punch.iter().map(|(a, m, _)| (*a, *m))) {
+            if !ftargets.iter().any(|(x, _)| *x == a) {
+                ftargets.push((a, m));
+            }
+        }
+        ftargets.retain(|(a, _)| !self.local_eps.contains(a) && !targets.contains(a));
+        for (a, m) in ftargets.iter().take(64) {
+            if let Some(l) = self.fed_link(m).cloned()
+                && let Some(pkt) = self.build_hello_foreign(&l, false, None)
+            {
+                io.udp(*a, &pkt);
+            }
+        }
         // Amorçage par le relais WSS : aucun pair connu ou aucun pair ne répond en direct.
         let boot = self.relay_up && !self.any_connected() && now.saturating_duration_since(self.relay_boot) >= Duration::from_secs(2);
         if targets.is_empty() && !boot {
@@ -1909,6 +2410,9 @@ impl State {
                 }
             }
         }
+        if self.fed_recheck_at.is_some_and(|t| mesh_core::now_secs() >= t) {
+            self.fed_refresh();
+        }
         self.maybe_renew(io);
         self.update_exit(now);
         self.refresh_dns_domains();
@@ -1956,6 +2460,7 @@ impl State {
         let mut v: Vec<_> = self
             .peers
             .values()
+            .filter(|p| p.foreign.is_none())
             .filter_map(|p| {
                 let (hs, _, _, _, rtt) = p.shared.tunn().stats();
                 let age = handshake_age(hs, p.shared.last_handshake(), now)?;
@@ -1995,9 +2500,9 @@ impl State {
                 };
                 PeerStatus {
                     node_id: p.node_id.to_string(),
-                    name: p.cert.name.clone(),
+                    name: p.display_name(),
                     mesh_ip: Some(p.cert.mesh_ip),
-                    mesh_ip6: self.ip6_of(p.cert.mesh_ip),
+                    mesh_ip6: self.peer_ip6(p),
                     endpoint: p.endpoint().filter(|e| !self.relay_addrs.contains_key(e)),
                     path: self.path_of(p.endpoint()).to_string(),
                     state: state.to_string(),
@@ -2015,8 +2520,11 @@ impl State {
                     ssh_host_key: p.ssh_host_key.clone(),
                     screen_proto: p.screen_proto.clone(),
                     screen_port: p.screen_port,
-                    owner: p.cert.owner.clone(),
-                    owner_sub: p.cert.owner_sub.clone(),
+                    // Un pair étranger n'est jamais « du même propriétaire » (partage de fichiers, services) : le champ est masqué.
+                    owner: p.cert.owner.clone().filter(|_| p.foreign.is_none()),
+                    owner_sub: p.cert.owner_sub.clone().filter(|_| p.foreign.is_none()),
+                    mesh: p.foreign.as_ref().map(|f| f.mesh_name.clone()),
+                    mesh_uuid: p.foreign.as_ref().map(|f| f.mesh_id.uuid()),
                 }
             })
             .collect();
@@ -2024,7 +2532,7 @@ impl State {
         let announced: Vec<(NodeId, &[LinkInfo])> = self
             .peers
             .values()
-            .filter(|p| p.links_at.is_some_and(|t| now.saturating_duration_since(t) < crate::peer::LINKS_TTL))
+            .filter(|p| p.foreign.is_none() && p.links_at.is_some_and(|t| now.saturating_duration_since(t) < crate::peer::LINKS_TTL))
             .map(|p| (p.node_id, p.links.as_slice()))
             .collect();
         let topology = build_topology(self.node_id, &self.local_links(now), &announced);
@@ -2138,16 +2646,19 @@ impl State {
     /// redémarrage ; plusieurs identités du même nom : la plus récente). Repli : l'ancien choix par `node_id`.
     fn exit_candidates(&self) -> Vec<exit::Cand> {
         let sel = &self.exit_sel;
+        let names: Vec<(NodeId, String)> = self.peers.values().filter(|p| p.exit.is_some()).map(|p| (p.node_id, p.display_name())).collect();
         let mut by_name: HashMap<&str, &Peer> = HashMap::new();
+        let name_of = |p: &Peer| names.iter().find(|(id, _)| *id == p.node_id).map(|(_, n)| n.as_str()).unwrap_or("");
         for p in self.peers.values().filter(|p| p.exit.is_some()) {
-            let e = by_name.entry(p.cert.name.as_str()).or_insert(p);
+            let e = by_name.entry(name_of(p)).or_insert(p);
             if p.cert.serial > e.cert.serial {
                 *e = p;
             }
         }
         let mut picked: Vec<&Peer> = Vec::new();
         if sel.all {
-            let mut v: Vec<&Peer> = by_name.values().copied().collect();
+            // « toutes les sorties » ne comprend jamais celles d'un mesh voisin : elles se choisissent par `nom@mesh`.
+            let mut v: Vec<&Peer> = by_name.values().copied().filter(|p| p.foreign.is_none()).collect();
             v.sort_by(|a, b| a.cert.name.cmp(&b.cert.name));
             picked = v;
         } else if !sel.names.is_empty() {
@@ -2231,7 +2742,8 @@ impl State {
                 let (hs, _, _, _, rtt) = p.shared.tunn().stats();
                 Some(ExitNodeStatus {
                     node_id: p.node_id.to_string(),
-                    name: p.cert.name.clone(),
+                    name: p.display_name(),
+                    mesh: p.foreign.as_ref().map(|f| f.mesh_name.clone()),
                     mesh_ip: Some(p.cert.mesh_ip),
                     online: idle < crate::peer::PEER_OFFLINE_AFTER && p.is_connected(now),
                     path: self.path_of(p.endpoint()).to_string(),
@@ -3297,8 +3809,8 @@ mod tests {
         use mesh_core::federation::{Exports, FederationAgreement, FederationState, MeshRef, SignedAgreement};
         let (mut a, _b, auth, mesh) = mk_full(None);
         let peer_id = DeviceIdentity::generate().unwrap();
-        let me = MeshRef { mesh_id: mesh.mesh_id, name: mesh.name.clone(), authority_key: mesh.authority_key, ipv4_range: mesh.address_space, ula_prefix: mesh_core::ipv6::mesh_prefix(&mesh.mesh_id) };
-        let peer = MeshRef { mesh_id: mesh_core::MeshId([0x55; 16]), name: "voisin".into(), authority_key: peer_id.public(), ipv4_range: "172.31.0.0/16".parse().unwrap(), ula_prefix: "fd12:3456:789a::/48".parse().unwrap() };
+        let me = MeshRef { mesh_id: mesh.mesh_id, name: mesh.name.clone(), authority_key: mesh.authority_key, ipv4_range: mesh.address_space, ula_prefix: mesh_core::ipv6::mesh_prefix(&mesh.mesh_id), seeds: vec![] };
+        let peer = MeshRef { mesh_id: mesh_core::MeshId([0x55; 16]), name: "voisin".into(), authority_key: peer_id.public(), ipv4_range: "172.31.0.0/16".parse().unwrap(), ula_prefix: "fd12:3456:789a::/48".parse().unwrap(), seeds: vec![] };
         let now = mesh_core::now_secs();
         let ag = FederationAgreement { serial: 1, a: me, b: peer, exports_a: Exports { exits: true, ..Default::default() }, exports_b: Exports::default(), not_before: now - 10, not_after: now + 3600, signed_by_a: None, signed_by_b: None };
         let signed = SignedAgreement { sig_a: Some(mesh_crypto::federation::sign_agreement(&auth, &ag).unwrap()), sig_b: Some(mesh_crypto::federation::sign_agreement(&peer_id, &ag).unwrap()), agreement: ag };
@@ -4323,3 +4835,6 @@ mod tests {
         assert!(a.st.peers.is_empty() && b.st.peers.is_empty(), "aucun Hello n'a traversé deux NAT symétriques");
     }
 }
+
+#[cfg(test)]
+mod fed_tests;

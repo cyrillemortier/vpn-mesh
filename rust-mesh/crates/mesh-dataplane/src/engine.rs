@@ -137,6 +137,27 @@ impl Engine {
         }
         let mut wss = wss_params.map(|p| WssClient::start(p, wss_in_tx.clone()));
 
+        // Points d'entrée des meshes voisins (accords de fédération, Contrats v33) : résolus à part, dès qu'ils changent.
+        let fed_seeds = state.fed_seeds_handle();
+        let (fseed_tx, mut fseed_rx) = mpsc::channel::<Vec<(mesh_core::MeshId, SocketAddr)>>(2);
+        let _fseed_task = AbortOnDrop(tokio::spawn(async move {
+            loop {
+                let list: Vec<(mesh_core::MeshId, String)> = fed_seeds.list.read().unwrap_or_else(|e| e.into_inner()).clone();
+                let mut out = Vec::new();
+                for (m, s) in &list {
+                    for a in resolve_seeds(std::slice::from_ref(s), ipv4_only).await {
+                        out.push((*m, a));
+                    }
+                }
+                if fseed_tx.send(out).await.is_err() {
+                    break;
+                }
+                tokio::select! {
+                    _ = fed_seeds.changed.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                }
+            }
+        }));
         let (seed_tx, mut seed_rx) = mpsc::channel::<Vec<SocketAddr>>(2);
         let _seed_task = AbortOnDrop(tokio::spawn(async move {
             loop {
@@ -250,6 +271,7 @@ impl Engine {
                         }
                     },
                     Some(a) = seed_rx.recv() => state.set_seed_addrs(a),
+                    Some(a) = fseed_rx.recv() => state.set_fed_seed_addrs(a),
                     Some((dest, data)) = shim_out_rx.recv() => {
                         let mut io = NetIo { udp: &udp, udp_v6, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref() };
                         state.route_out(dest, &data, &mut io);

@@ -3,6 +3,7 @@
 pub mod dns;
 pub mod dnsshare;
 mod engine;
+pub mod fedlink;
 pub mod exit;
 pub mod nat;
 mod peer;

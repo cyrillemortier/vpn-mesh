@@ -20,6 +20,8 @@ pub struct DataPeer {
     pub ip6: Option<Ipv6Addr>,
     /// Services de ce nœud que ce pair peut joindre (bits `1 << SVC_*`, Contrats v29/v30).
     pub svc_ok: u8,
+    /// Filtre d'un pair d'un autre mesh (Contrats v33) ; `None` pour un pair du mesh.
+    pub fed: Option<Arc<crate::fedlink::Policy>>,
 }
 
 #[derive(Default)]
@@ -35,9 +37,10 @@ pub struct DataTable {
 }
 
 impl DataTable {
-    /// Vrai si `pkt`, venant du pair `pi`, vise un service protégé de ce nœud sans y être autorisé : à abandonner (Contrats v29/v30).
+    /// Vrai si `pkt`, venant du pair `pi`, doit être abandonné : pair étranger visant autre chose que ce que l'accord exporte
+    /// (Contrats v33), ou service protégé de ce nœud sans autorisation (Contrats v29/v30).
     pub fn service_denied(&self, pi: usize, pkt: &[u8]) -> bool {
-        self.services.is_some_and(|g| g.denies(self.peers[pi].svc_ok, pkt))
+        self.peers[pi].fed.as_ref().is_some_and(|f| f.denies(pkt)) || self.services.is_some_and(|g| g.denies(self.peers[pi].svc_ok, pkt))
     }
 }
 

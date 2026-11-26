@@ -66,7 +66,7 @@ $('sub').textContent='IP mesh '+(s.mesh_ip||'—')+(s.mesh_ip6?' · IPv6 '+s.mes
 const tb=$('peers');tb.replaceChildren();
 for(const p of s.peers){const o=prev[p.node_id];let dr=null,du=null;if(o&&now>o.t){dr=(p.rx_bytes-o.rx)/(now-o.t);du=(p.tx_bytes-o.tx)/(now-o.t);if(dr<0||du<0){dr=du=null}}
 prev[p.node_id]={t:now,rx:p.rx_bytes,tx:p.tx_bytes};
-const tr=document.createElement('tr');if(p.offline){tr.style.opacity='.5'}td(tr,p.offline?p.name+' (hors ligne)':p.name);td(tr,p.mesh_ip||'—','mono');td(tr,p.endpoint||'—','mono');td(tr,p.path=='lan'?'LAN':p.path=='internet'?'Internet':p.path=='relay'?'Relais':'—');
+const tr=document.createElement('tr');if(p.offline){tr.style.opacity='.5'}td(tr,(p.offline?p.name+' (hors ligne)':p.name)+(p.mesh?' · mesh voisin':''));td(tr,p.mesh_ip||'—','mono');td(tr,p.endpoint||'—','mono');td(tr,p.path=='lan'?'LAN':p.path=='internet'?'Internet':p.path=='relay'?'Relais':'—');
 td(tr,p.rtt_ms!=null?p.rtt_ms+' ms':'—');td(tr,p.last_handshake_secs!=null?'il y a '+p.last_handshake_secs+' s':'—',p.last_handshake_secs!=null&&p.last_handshake_secs<180?'ok':'warn');
 td(tr,fb(p.rx_bytes));td(tr,fb(p.tx_bytes));td(tr,fr(dr));td(tr,fr(du));td(tr,(p.capabilities||[]).map(c=>c==='ssh'?'ssh:'+(p.ssh_port||22):c==='screen'?'screen:'+(p.screen_proto||'vnc'):c).join(', ')||'—');tb.appendChild(tr)}
 const ex=$('exits');ex.replaceChildren();const xs=s.exit_nodes||[];$('exc').style.display=xs.length||s.exit_offering||s.exit_selected?'':'none';
@@ -171,8 +171,10 @@ pub fn console_page() -> String {
 <div id="a_det" style="display:none;margin-top:12px"><p id="a_txt"></p><p class="mut">Ce que CE mesh exporte en retour :</p>
 <div class="row"><label>Rôles<br><input id="a_roles"></label><label>Nœuds<br><input id="a_nodes"></label><label>Sous-réseaux<br><input id="a_subnets"></label><label><input id="a_exits" type="checkbox"> sorties Internet</label><button id="a_ok">Signer et accepter</button></div></div>
 <p class="mut" id="a_msg" style="margin:6px 0 0"></p></div>
+<div class="card"><h2>Pairs étrangers vus</h2><table><thead><tr><th>Nœud</th><th>Mesh d'origine</th><th>IP</th><th>État</th><th>Chemin</th><th>RTT</th><th>Reçu</th><th>Émis</th></tr></thead><tbody id="fpeers"></tbody></table>
+<p class="mut" style="margin:6px 0 0">Nœuds d'un mesh voisin acceptés par un accord actif (certificat vérifié avec la clé d'autorité de l'accord, nœud exporté, non révoqué). Vue de la réplique qui répond ; chaque appareil applique le même filtrage.</p></div>
 <div class="card"><h2>Accords de fédération</h2><table><thead><tr><th>Mesh pair</th><th>Empreinte</th><th>Nous exportons</th><th>Il exporte</th><th>Expire</th><th>État</th><th></th></tr></thead><tbody id="feds"></tbody></table>
-<p class="mut" id="f_msg" style="margin:6px 0 0">Étape actuelle : les accords sont signés, stockés et diffusés aux nœuds ; ils n'ouvrent pas encore de trafic entre les deux meshes.</p></div>
+<p class="mut" id="f_msg" style="margin:6px 0 0">Un accord actif ouvre la confiance croisée : chaque appareil n'accepte que les nœuds exportés par le voisin et n'expose que ce que ce mesh exporte. La révocation (de l'un ou l'autre côté) coupe aussitôt les liens.</p></div>
 </div>
 <p class="mut">Console réservée au réseau local · <a href="/api/console/overview">JSON</a></p>
 <script>
@@ -229,6 +231,8 @@ const FST={active:['actif','ok'],pending:['à venir','warn'],expired:['expiré',
 function tab(f){$('tab-mesh').style.display=f?'none':'';$('tab-fed').style.display=f?'':'none';$('tabm').className=f?'sec':'';$('tabf').className=f?'':'sec';if(f)fedTick()}
 $('tabm').onclick=()=>tab(false);$('tabf').onclick=()=>tab(true);
 async function fedTick(){try{const o=await(await fetch('/api/console/federation',{cache:'no-store'})).json();
+const fp=$('fpeers');fp.replaceChildren();const fps=((last&&last.status&&last.status.peers)||[]).filter(p=>p.mesh);if(!fps.length){const tr=document.createElement('tr');td(tr,'aucun pair étranger vu','mut');fp.appendChild(tr)}
+for(const p of fps){const tr=document.createElement('tr');if(p.offline)tr.style.opacity='.5';td(tr,p.name);td(tr,p.mesh);td(tr,p.mesh_ip||'—','mono');td(tr,p.state=='connected'?'connecté':p.state,p.state=='connected'?'ok':'warn');td(tr,pth(p.path));td(tr,p.rtt_ms!=null?p.rtt_ms+' ms':'—');td(tr,fb(p.rx_bytes));td(tr,fb(p.tx_bytes));fp.appendChild(tr)}
 const fb=$('feds');fb.replaceChildren();if(!o.federations.length){const tr=document.createElement('tr');td(tr,'aucun accord','mut');fb.appendChild(tr)}
 for(const f of o.federations){const tr=document.createElement('tr');if(f.state!='active')tr.style.opacity='.6';td(tr,f.peer_name+' ('+f.peer_ipv4_range+')');td(tr,f.peer_fingerprint,'mono');td(tr,exT(f.exports_out));td(tr,exT(f.exports_in));
 td(tr,dt(f.not_after));const st=FST[f.state]||[f.state,''];td(tr,st[0]+(f.revoked_by?' par '+f.revoked_by:''),st[1]);const a=td(tr,'');

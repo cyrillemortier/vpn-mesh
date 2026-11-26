@@ -189,6 +189,17 @@ pub struct Peer {
     pub screen_port: Option<u16>,
     /// Services de CE nœud que ce pair peut joindre (bits `1 << SVC_*` : même propriétaire ou `*_allow`, Contrats v29/v30) ; recalculé avec les routes.
     pub svc_ok: u8,
+    /// Pair d'un AUTRE mesh, accepté par un accord de fédération (Contrats v33) ; `None` : pair du mesh local.
+    pub foreign: Option<Foreign>,
+}
+
+/// Ce qui distingue un pair étranger : son mesh, le filtre appliqué à ses paquets, son IPv6 (préfixe ULA de SON mesh).
+#[derive(Clone, Debug)]
+pub struct Foreign {
+    pub mesh_id: mesh_core::MeshId,
+    pub mesh_name: String,
+    pub policy: Arc<crate::fedlink::Policy>,
+    pub ip6: Option<std::net::Ipv6Addr>,
 }
 
 /// Initiation de handshake WireGuard (type 1, 148 octets).
@@ -228,6 +239,15 @@ impl Peer {
             screen_proto: None,
             screen_port: None,
             svc_ok: 0,
+            foreign: None,
+        }
+    }
+
+    /// Nom affiché : `nom` pour un pair du mesh, `nom@mesh` pour un pair étranger.
+    pub fn display_name(&self) -> String {
+        match &self.foreign {
+            Some(f) => format!("{}@{}", self.cert.name, f.mesh_name),
+            None => self.cert.name.clone(),
         }
     }
 

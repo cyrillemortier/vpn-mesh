@@ -452,6 +452,10 @@ mod tests {
         v["url"].as_str().unwrap().to_string()
     }
 
+    fn peer_id(a: &Auth) -> mesh_core::MeshId {
+        mesh_node::federation::local_ref(&a.dir).unwrap().mesh_id
+    }
+
     fn mesh_id(a: &Auth) -> String {
         mesh_node::federation::local_ref(&a.dir).unwrap().mesh_id.to_string()
     }
@@ -473,6 +477,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn parcours_offre_acceptation_contresignature_et_revocation() {
         let (a, b) = (authority("maison", "10.73.0.0/16").await, authority("atelier", "10.74.0.0/16").await);
+        // points d'entrée annoncés dans l'accord (Contrats v33) : `node.toml`, entrées invalides ignorées
+        for (m, seeds) in [(&a, r#"["maison.example:51820", "pas une adresse", "192.0.2.1:51820"]"#), (&b, r#"["atelier.example:51821"]"#)] {
+            let p = m.dir.join("node.toml");
+            let old = std::fs::read_to_string(&p).unwrap();
+            std::fs::write(&p, format!("federation_seeds = {seeds}\n{old}")).unwrap();
+        }
         let link = offer(&a, OFFER).await;
         assert!(link.contains("/f/") && link.contains("#ak="));
         // B colle le lien : aperçu de ce que A propose
@@ -500,7 +510,19 @@ mod tests {
             // diffusion : le contexte signé de l'autorité porte l'accord (relu et vérifié comme le ferait un nœud)
             let (ctx, _) = mesh_node::load_context(&me.dir).expect("contexte signé");
             assert_eq!(ctx.federation.agreements.len(), 1);
+            // le voisin connaît nos points d'entrée (signés avec l'accord)
+            let ag = &st.agreements[0].agreement;
+            let (mine, theirs) = (ag.peer_of(&peer_id(peer)).unwrap(), ag.peer_of(&peer_id(me)).unwrap());
+            assert_eq!(mine.seeds, mesh_node::federation::federation_seeds(&me.dir));
+            assert_eq!(theirs.seeds, mesh_node::federation::federation_seeds(&peer.dir));
+            // une liste de révocation signée existe (version 1, vide) : sans elle un nœud ne peut pas prouver qu'il n'est pas révoqué
+            let mesh = mesh_node::federation::local_ref(&me.dir).unwrap();
+            let params = mesh_node::mesh_params(&me.dir).unwrap();
+            let (crl, signed) = mesh_node::load_revocations(&me.dir, &params);
+            assert!(signed.is_some() && crl.version >= 1 && crl.entries.is_empty(), "{mesh:?}");
+            assert!(ctx.crl.is_some(), "le contexte diffuse la liste");
         }
+        assert_eq!(mesh_node::federation::federation_seeds(&a.dir), vec!["maison.example:51820", "192.0.2.1:51820"]);
         // l'offre est consommée : plus listée, le lien ne sert plus
         let (_, v) = call(a.console, "GET", "/api/console/federation", &[], "").await;
         assert!(v["offers"].as_array().unwrap().is_empty());

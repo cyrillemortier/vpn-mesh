@@ -63,6 +63,10 @@ pub struct NodeConfig {
     pub mtu: u16,
     #[serde(default)]
     pub seeds: Vec<String>,
+    /// Points d'entrée UDP (`hôte:port`) que l'autorité de ce mesh annonce aux meshes fédérés dans un accord (Contrats v33) ;
+    /// `MESH_FEDERATION_SEEDS` (liste séparée par des virgules) l'emporte.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub federation_seeds: Vec<String>,
     #[serde(default = "default_keepalive")]
     pub persistent_keepalive: u16,
     /// Autorité : durée de vie par défaut (secondes) des certificats émis. Absent : pas d'expiration
@@ -369,6 +373,7 @@ fn ensure_node_config(dir: &Path, name: &str, port: u16) -> Result<NodeConfig> {
             interface: None,
             mtu: default_mtu(),
             seeds: vec![],
+            federation_seeds: vec![],
             persistent_keepalive: default_keepalive(),
             cert_ttl_secs: None,
             relay_url: None,

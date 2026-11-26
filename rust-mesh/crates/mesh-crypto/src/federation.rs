@@ -57,6 +57,9 @@ pub fn check_agreement(ag: &FederationAgreement, now: Option<u64>) -> Result<()>
         if m.name.is_empty() || m.name.chars().count() > 64 || m.name.chars().any(|c| c.is_control()) {
             return Err(bad("nom de mesh invalide"));
         }
+        if m.seeds.len() > mesh_core::federation::MAX_SEEDS || m.seeds.iter().any(|s| !mesh_core::federation::valid_seed(s)) {
+            return Err(bad("points d'entrée du mesh invalides"));
+        }
     }
     Ok(())
 }
@@ -194,7 +197,7 @@ mod tests {
 
     fn mref(seed: u8, name: &str, v4: &str, ula: &str) -> (MeshRef, DeviceIdentity) {
         let id = DeviceIdentity::from_seed([seed; 32]);
-        (MeshRef { mesh_id: MeshId([seed; 16]), name: name.into(), authority_key: id.public(), ipv4_range: v4.parse().unwrap(), ula_prefix: ula.parse().unwrap() }, id)
+        (MeshRef { mesh_id: MeshId([seed; 16]), name: name.into(), authority_key: id.public(), ipv4_range: v4.parse().unwrap(), ula_prefix: ula.parse().unwrap(), seeds: vec![] }, id)
     }
 
     fn agreement() -> (FederationAgreement, DeviceIdentity, DeviceIdentity) {
@@ -324,5 +327,19 @@ mod tests {
         let mut r = sign_agreement_revocation(&ia, &ag, 2_000).unwrap();
         r.revocation.revoked_at = 3;
         assert!(verify_agreement_revocation(&r, &ag).is_err());
+    }
+
+    #[test]
+    fn points_d_entree_invalides_refuses() {
+        let (mut a, _) = mref(1, "a", "10.70.0.0/16", "fd00:1::/48");
+        let (b, _) = mref(2, "b", "10.71.0.0/16", "fd00:2::/48");
+        let mut ag = FederationAgreement { serial: 1, a: a.clone(), b: b.clone(), exports_a: Default::default(), exports_b: Default::default(), not_before: 1, not_after: 100, signed_by_a: None, signed_by_b: None };
+        a.seeds = vec!["ok.example:51820".into()];
+        ag.a = a.clone();
+        assert!(check_agreement(&ag, None).is_ok());
+        ag.a.seeds = vec!["pas valide".into()];
+        assert!(check_agreement(&ag, None).is_err());
+        ag.a.seeds = (0..9).map(|i| format!("h{i}.example:1")).collect();
+        assert!(check_agreement(&ag, None).is_err(), "trop de points d'entrée");
     }
 }

@@ -25,6 +25,34 @@ pub struct MeshRef {
     pub authority_key: Key32,
     pub ipv4_range: Ipv4Net,
     pub ula_prefix: Ipv6Net,
+    /// Points d'entrée UDP (`hôte:port`) de ce mesh pour l'autre côté (Contrats v33) : sert à la découverte des nœuds
+    /// exportés. Signés avec l'accord ; absents de l'encodage quand ils sont vides (accords v32 inchangés).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seeds: Vec<String>,
+}
+
+impl MeshRef {
+    /// Même mesh (identité, plages) sans tenir compte des points d'entrée, qui peuvent changer sans changer le mesh.
+    pub fn same_mesh(&self, o: &MeshRef) -> bool {
+        self.mesh_id == o.mesh_id
+            && self.name == o.name
+            && self.authority_key == o.authority_key
+            && self.ipv4_range == o.ipv4_range
+            && self.ula_prefix == o.ula_prefix
+    }
+}
+
+/// Nombre maximal de points d'entrée par mesh dans un accord, et longueur maximale de chacun.
+pub const MAX_SEEDS: usize = 8;
+pub const MAX_SEED_LEN: usize = 128;
+
+/// Point d'entrée plausible : `hôte:port` sans espace ni caractère de contrôle.
+pub fn valid_seed(s: &str) -> bool {
+    let Some((host, port)) = s.rsplit_once(':') else { return false };
+    s.len() <= MAX_SEED_LEN
+        && !host.is_empty()
+        && port.parse::<u16>().is_ok_and(|p| p != 0)
+        && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '[' | ']'))
 }
 
 /// Ce qu'un côté met à disposition de l'autre. Vide = rien.
@@ -47,6 +75,18 @@ pub struct Exports {
 impl Exports {
     pub fn is_empty(&self) -> bool {
         self.roles.is_empty() && self.nodes.is_empty() && self.subnets.is_empty() && !self.exits
+    }
+
+    /// Le nœud (nom et rôles de son certificat) est-il exporté par ses rôles ou par son nom ? (insensible à la casse ;
+    /// aucun joker : une liste vide n'exporte rien). Les sorties (`exits`) sont traitées à part.
+    pub fn covers_node(&self, name: &str, roles: &[String]) -> bool {
+        self.nodes.iter().any(|n| n.trim().eq_ignore_ascii_case(name))
+            || self.roles.iter().any(|r| roles.iter().any(|x| x.eq_ignore_ascii_case(r.trim())))
+    }
+
+    /// Le sous-réseau IPv4 `net` est-il contenu dans un des sous-réseaux exportés ?
+    pub fn covers_subnet(&self, net: &Ipv4Net) -> bool {
+        self.subnets.iter().any(|s| matches!(s, IpNet::V4(v) if v.contains(net)))
     }
 }
 
@@ -182,6 +222,40 @@ pub struct FederationView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exports_par_role_ou_nom_sans_joker() {
+        let e = Exports { roles: vec!["Web".into()], nodes: vec!["nas".into()], subnets: vec!["192.168.1.0/24".parse().unwrap()], exits: false };
+        assert!(e.covers_node("x", &["web".into()]));
+        assert!(e.covers_node("NAS", &[]));
+        assert!(!e.covers_node("autre", &["db".into()]));
+        assert!(!Exports { roles: vec!["*".into()], ..Default::default() }.covers_node("x", &["web".into()]), "aucun joker");
+        assert!(!Exports::default().covers_node("x", &[]));
+        assert!(e.covers_subnet(&"192.168.1.128/25".parse().unwrap()));
+        assert!(!e.covers_subnet(&"192.168.0.0/16".parse().unwrap()), "un sous-réseau plus large n'est pas exporté");
+    }
+
+    #[test]
+    fn points_d_entree() {
+        for ok in ["a.example:51820", "192.0.2.1:1", "[2001:db8::1]:51820", "h-1.b_c:65535"] {
+            assert!(valid_seed(ok), "{ok}");
+        }
+        for bad in ["", "a.example", "a.example:0", "a.example:99999", ":51820", "a b:1", "a\n:1", &format!("{}:1", "a".repeat(200))] {
+            assert!(!valid_seed(bad), "{bad:?}");
+        }
+    }
+
+    /// Sans points d'entrée, l'encodage d'un accord est celui de la v32 (les accords existants restent valides).
+    #[test]
+    fn encodage_inchange_sans_points_d_entree() {
+        let m = MeshRef { mesh_id: MeshId([1; 16]), name: "a".into(), authority_key: Key32([2; 32]), ipv4_range: "10.70.0.0/16".parse().unwrap(), ula_prefix: "fd00:1::/48".parse().unwrap(), seeds: vec![] };
+        let bytes = to_cbor(&m).unwrap();
+        assert!(!bytes.windows(5).any(|w| w == b"seeds"));
+        let with = MeshRef { seeds: vec!["a:1".into()], ..m.clone() };
+        assert!(to_cbor(&with).unwrap().windows(5).any(|w| w == b"seeds"));
+        let back: MeshRef = crate::from_cbor(&bytes).unwrap();
+        assert_eq!(back, m);
+    }
 
     /// Un contexte écrit avant Contrats v32 (sans `federation`) se décode, avec une liste vide.
     #[test]

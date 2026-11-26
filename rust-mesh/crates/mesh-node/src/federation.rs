@@ -4,7 +4,7 @@
 //! (instantané) ; chaque écriture est une commande `AuthCmd::FedAdd` / `AuthCmd::FedRevoke` appliquée à l'identique par
 //! chaque réplique (Ed25519 déterministe, `now` dans la commande). L'accord et ses révocations sont ensuite repris dans le
 //! contexte signé du mesh (`MeshContext.federation`), donc diffusés à tous les nœuds comme la liste de révocation.
-//! Pas de confiance croisée dans le plan de données à ce stade (F3) : stockage, diffusion, affichage.
+//! La confiance croisée dans le plan de données (Contrats v33) est dans `mesh-dataplane::fedlink` ; l'autorité crée aussi la liste de révocation initiale. 
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -41,7 +41,41 @@ pub fn load_federation(dir: &Path) -> FederationState {
 /// Identité de CE mesh dans un accord : paramètres du mesh, préfixe ULA déduit du `mesh_id`.
 pub fn local_ref(dir: &Path) -> Result<MeshRef> {
     let mesh: MeshParams = read_toml(&dir.join(MESH_FILE))?;
-    Ok(mesh_ref(&mesh))
+    let mut r = mesh_ref(&mesh);
+    r.seeds = federation_seeds(dir);
+    Ok(r)
+}
+
+/// Points d'entrée annoncés dans un accord (Contrats v33) : `MESH_FEDERATION_SEEDS` (virgules), sinon `node.toml`
+/// `federation_seeds`. Les entrées invalides sont ignorées, au plus `MAX_SEEDS`.
+pub fn federation_seeds(dir: &Path) -> Vec<String> {
+    let raw: Vec<String> = match std::env::var("MESH_FEDERATION_SEEDS") {
+        Ok(v) if !v.trim().is_empty() => v.split([',', ' ']).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect(),
+        _ => read_toml::<crate::NodeConfig>(&dir.join("node.toml")).map(|c| c.federation_seeds).unwrap_or_default(),
+    };
+    let mut v: Vec<String> = Vec::new();
+    for s in raw {
+        if mesh_core::federation::valid_seed(&s) && !v.contains(&s) {
+            v.push(s);
+        }
+    }
+    v.truncate(mesh_core::federation::MAX_SEEDS);
+    v
+}
+
+/// Initialise une liste de révocation signée vide (version 1) si le mesh n'en a jamais eu (Contrats v33) : un nœud d'un mesh
+/// fédéré ne peut pas prouver « je ne suis pas révoqué » sans liste signée, et refuse sinon les pairs étrangers. Sans effet
+/// si une liste existe ou si ce nœud n'a pas la clé d'autorité.
+pub fn ensure_initial_crl(dir: &Path, now: u64) -> Result<()> {
+    let mesh: MeshParams = read_toml(&dir.join(MESH_FILE))?;
+    let (cur, _) = crate::load_revocations(dir, &mesh);
+    if cur.version > 0 {
+        return Ok(());
+    }
+    let id = load_authority_key(dir, &mesh).map_err(|_| anyhow!("ce nœud n'est pas l'autorité du mesh"))?;
+    let list = mesh_core::RevocationList { mesh_id: mesh.mesh_id, version: 1, entries: Vec::new(), issued_at: now };
+    let signed = mesh_crypto::sign_revocations(&id, &list)?;
+    write_toml(&dir.join(crate::REVOCATIONS_FILE), &signed)
 }
 
 pub fn mesh_ref(mesh: &MeshParams) -> MeshRef {
@@ -51,6 +85,7 @@ pub fn mesh_ref(mesh: &MeshParams) -> MeshRef {
         authority_key: mesh.authority_key,
         ipv4_range: mesh.address_space,
         ula_prefix: mesh_core::ipv6::mesh_prefix(&mesh.mesh_id),
+        seeds: Vec::new(),
     }
 }
 
@@ -70,7 +105,7 @@ pub fn add_agreement(dir: &Path, signed: SignedAgreement, peer_urls: Vec<String>
     fed::verify_agreement(&signed, Some(now)).map_err(|e| anyhow!("accord refusé : {e}"))?;
     let ag = &signed.agreement;
     let local = fed::local_side(ag, &mesh.mesh_id, &mesh.authority_key).ok_or_else(|| anyhow!("accord refusé : ce mesh n'en est pas une des parties"))?;
-    if *local != mesh_ref(&mesh) {
+    if !local.same_mesh(&mesh_ref(&mesh)) {
         bail!("accord refusé : la description de ce mesh ne correspond pas à son état");
     }
     let peer = ag.peer_of(&mesh.mesh_id).ok_or_else(|| anyhow!("accord sans pair"))?.clone();
@@ -131,7 +166,11 @@ pub fn add_revocation(dir: &Path, rev: SignedAgreementRevocation) -> Result<()> 
 /// Applique `AuthCmd::FedAdd` / `FedRevoke` (déterministe).
 pub(crate) fn apply(dir: &Path, cmd: AuthCmd) -> crate::AuthReply {
     let r = match cmd {
-        AuthCmd::FedAdd { signed, peer_urls, now } => add_agreement(dir, *signed, peer_urls, now),
+        AuthCmd::FedAdd { signed, peer_urls, now } => add_agreement(dir, *signed, peer_urls, now).inspect(|_| {
+            if let Err(e) = ensure_initial_crl(dir, now) {
+                tracing::warn!(error = %e, "liste de révocation initiale non créée");
+            }
+        }),
         AuthCmd::FedRevoke { rev, .. } => add_revocation(dir, rev),
         _ => Err(anyhow!("commande inattendue")),
     };

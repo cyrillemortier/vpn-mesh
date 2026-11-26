@@ -181,9 +181,12 @@ pub(crate) fn nft_script(ifname: &str, mesh_cidr: Ipv4Net, routes: &[Ipv4Net], e
     s.push_str(&format!("    iifname \"{ifname}\" accept\n    oifname \"{ifname}\" accept\n  }}\n"));
     s.push_str("  chain postrouting {\n    type nat hook postrouting priority srcnat; policy accept;\n");
     if exit {
-        // Nœud de sortie : tout le trafic issu du mesh qui ne repart pas dans le tunnel est masqueradé (IP source du
-        // lien montant). Cette règle englobe celle des sous-réseaux annoncés.
-        s.push_str(&format!("    ip saddr {mesh_cidr} oifname != \"{ifname}\" masquerade\n"));
+        // Nœud de sortie : tout le trafic entré par l'interface du mesh qui ne repart pas dans le tunnel est masqueradé (IP source
+        // du lien montant). Cette règle englobe celle des sous-réseaux annoncés. Elle vise l'interface et non la plage du mesh :
+        // les clients d'un mesh voisin fédéré (Contrats v33) ont une autre plage ; le moteur ne laisse passer que des sources
+        // légitimes (allowed IPs du pair, destinations publiques seulement pour un pair étranger).
+        let _ = mesh_cidr;
+        s.push_str(&format!("    iifname \"{ifname}\" oifname != \"{ifname}\" masquerade\n"));
     } else if !routes.is_empty() {
         let list: Vec<String> = routes.iter().map(|r| r.to_string()).collect();
         s.push_str(&format!(
@@ -277,7 +280,7 @@ mod tests {
         // jeu minimal et idempotent : table recréée, forward accepté, une seule règle de masquerade
         assert!(s.starts_with("table inet rust_mesh\ndelete table inet rust_mesh\n"));
         assert!(s.contains("iifname \"mesh0\" accept") && s.contains("oifname \"mesh0\" accept"));
-        assert!(s.contains("ip saddr 10.73.0.0/16 oifname != \"mesh0\" masquerade"));
+        assert!(s.contains("iifname \"mesh0\" oifname != \"mesh0\" masquerade"));
         assert_eq!(s.matches("masquerade").count(), 1);
         assert!(!s.contains("daddr"));
     }

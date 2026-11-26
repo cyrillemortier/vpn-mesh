@@ -53,6 +53,8 @@ pub struct PeerDto {
     /// Protocole et port d'écran annoncés par le pair (capacité `screen`, Contrats v30).
     pub screen_proto: Option<String>,
     pub screen_port: Option<u16>,
+    /// Mesh d'origine d'un pair étranger accepté par un accord de fédération (Contrats v33) ; `name` est alors `nom@mesh`.
+    pub mesh: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -171,6 +173,7 @@ pub fn to_dto(s: &Status) -> StatusDto {
                 ssh_port: p.ssh_port,
                 screen_proto: p.screen_proto.clone(),
                 screen_port: p.screen_port,
+                mesh: p.mesh.clone(),
             })
             .collect(),
     }

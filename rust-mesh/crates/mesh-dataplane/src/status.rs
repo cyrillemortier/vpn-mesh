@@ -153,6 +153,9 @@ pub struct ExitNodeStatus {
     /// Porte actuellement la route par défaut (élue, ou en ligne en répartition).
     #[serde(default)]
     pub elected: bool,
+    /// Mesh d'origine d'une sortie PARTAGÉE par un accord de fédération (Contrats v33) ; `name` est alors `nom@mesh`.
+    #[serde(default)]
+    pub mesh: Option<String>,
 }
 
 /// Arête de la topologie : `a` < `b` (node_id hexadécimaux).
@@ -239,6 +242,12 @@ pub struct PeerStatus {
     pub owner: Option<String>,
     #[serde(default)]
     pub owner_sub: Option<String>,
+    /// Mesh d'origine d'un pair ÉTRANGER accepté par un accord de fédération (Contrats v33) ; absent pour un pair du mesh.
+    #[serde(default)]
+    pub mesh: Option<String>,
+    /// Identifiant (UUID) du mesh d'origine d'un pair étranger.
+    #[serde(default)]
+    pub mesh_uuid: Option<String>,
 }
 
 /// Écrit tmp puis renomme.

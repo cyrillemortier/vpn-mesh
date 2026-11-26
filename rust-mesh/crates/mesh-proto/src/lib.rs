@@ -438,6 +438,18 @@ pub struct VerifiedHello {
 /// L'anti-rejeu fin (horodatage strictement croissant par émetteur) est à la
 /// charge de l'appelant, qui connaît l'historique.
 pub fn open(packet: &[u8], mesh: &MeshParams, now_ms: u64) -> Result<VerifiedHello> {
+    open_with(packet, mesh, now_ms, |_| None)
+}
+
+/// Comme [`open`], mais accepte aussi le certificat d'un AUTRE mesh (fédération, Contrats v33) : `foreign` donne la clé
+/// d'autorité à utiliser pour ce `mesh_id` (celle de l'accord, jamais celle du paquet), ou `None` pour le refuser. Le
+/// certificat d'un autre mesh n'est donc jamais vérifié avec la clé du mesh local ni avec une clé fournie par l'émetteur.
+pub fn open_with(
+    packet: &[u8],
+    mesh: &MeshParams,
+    now_ms: u64,
+    foreign: impl Fn(&mesh_core::MeshId) -> Option<mesh_core::Key32>,
+) -> Result<VerifiedHello> {
     if !is_control(packet) {
         return Err(ProtoError::NotControl);
     }
@@ -451,13 +463,16 @@ pub fn open(packet: &[u8], mesh: &MeshParams, now_ms: u64) -> Result<VerifiedHel
     else {
         return Err(ProtoError::Decode("message inattendu (Hello attendu)".into()));
     };
-    let cert = mesh_crypto::verify_cert(
-        &mesh.authority_key,
-        &mesh.mesh_id,
-        &hello.cert,
-        now_ms / 1000,
-    )
-    .map_err(ProtoError::Cert)?;
+    let claimed = hello.cert.decode_unverified().map_err(|e| ProtoError::Decode(e.to_string()))?;
+    let (authority_key, mesh_id) = if claimed.mesh_id == mesh.mesh_id {
+        (mesh.authority_key, mesh.mesh_id)
+    } else {
+        match foreign(&claimed.mesh_id) {
+            Some(k) => (k, claimed.mesh_id),
+            None => return Err(ProtoError::Cert(mesh_crypto::CryptoError::WrongMesh)),
+        }
+    };
+    let cert = mesh_crypto::verify_cert(&authority_key, &mesh_id, &hello.cert, now_ms / 1000).map_err(ProtoError::Cert)?;
     if cert.node_id != env.sender {
         return Err(ProtoError::SenderMismatch);
     }
@@ -584,6 +599,17 @@ pub fn open_revocations(
     let list = mesh_crypto::verify_revocations(&mesh.authority_key, &mesh.mesh_id, &signed)
         .map_err(|_| ProtoError::BadSignature)?;
     Ok((list, signed))
+}
+
+/// Liste de révocation d'un mesh QUELCONQUE reçue dans un message `Revocations`, SANS vérifier la signature de la liste
+/// (fédération, Contrats v33) : l'appelant la vérifie avec la clé d'autorité du mesh visé (celle de l'accord). L'enveloppe
+/// n'est pas authentifiée non plus (comme `open_revocations` : n'importe quel pair peut relayer une liste signée).
+pub fn open_revocations_any(packet: &[u8], now_ms: u64) -> Result<SignedRevocationList> {
+    let (_env, msg) = open_envelope(packet, now_ms)?;
+    let Message::Revocations(signed) = msg else {
+        return Err(ProtoError::Decode("Revocations attendu".into()));
+    };
+    Ok(signed)
 }
 
 /// Demande de renouvellement, signée par la clé d'identité du nœud (contexte RENEW).
