@@ -29,6 +29,10 @@ pub struct MeshRef {
     /// exportés. Signés avec l'accord ; absents de l'encodage quand ils sont vides (accords v32 inchangés).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seeds: Vec<String>,
+    /// URL du relais WSS de ce mesh pour l'autre côté (`wss://hôte/relay`, Contrats v35 E) : signée avec l'accord, donc un pair
+    /// ne peut pas être redirigé par un Hello. Absente de l'encodage quand elle est vide (accords v32 à v34 inchangés : pas de relais).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub relay_url: String,
 }
 
 impl MeshRef {
@@ -45,6 +49,11 @@ impl MeshRef {
 /// Nombre maximal de points d'entrée par mesh dans un accord, et longueur maximale de chacun.
 pub const MAX_SEEDS: usize = 8;
 pub const MAX_SEED_LEN: usize = 128;
+
+/// URL de relais plausible : `ws(s)://`, au plus 256 caractères, sans espace ni caractère de contrôle.
+pub fn valid_relay_url(u: &str) -> bool {
+    u.len() > 6 && u.len() <= 256 && (u.starts_with("wss://") || u.starts_with("ws://")) && u.chars().all(|c| c.is_ascii_graphic())
+}
 
 /// Point d'entrée plausible : `hôte:port` sans espace ni caractère de contrôle.
 pub fn valid_seed(s: &str) -> bool {
@@ -377,10 +386,30 @@ mod tests {
         }
     }
 
+    /// `relay_url` (Contrats v35 E) : absente de l'encodage quand elle est vide (accords v32 à v34 inchangés, donc leurs signatures
+    /// restent valides), présente et distincte sinon (elle est signée avec l'accord).
+    #[test]
+    fn url_de_relais_signee_et_absente_quand_vide() {
+        let m = MeshRef { mesh_id: MeshId([1; 16]), name: "a".into(), authority_key: Key32([2; 32]), ipv4_range: "10.70.0.0/16".parse().unwrap(), ula_prefix: "fd00:1::/48".parse().unwrap(), seeds: vec![], relay_url: String::new() };
+        let bytes = to_cbor(&m).unwrap();
+        assert!(!bytes.windows(9).any(|w| w == b"relay_url"));
+        let with = MeshRef { relay_url: "wss://r.example/relay".into(), ..m.clone() };
+        let b2 = to_cbor(&with).unwrap();
+        assert!(b2.windows(9).any(|w| w == b"relay_url") && b2 != bytes);
+        assert_eq!(crate::from_cbor::<MeshRef>(&b2).unwrap(), with);
+        assert_eq!(crate::from_cbor::<MeshRef>(&bytes).unwrap(), m, "un ancien encodage se relit avec une URL vide");
+        for ok in ["wss://r.example/relay", "ws://10.0.0.1:8081/relay"] {
+            assert!(valid_relay_url(ok), "{ok}");
+        }
+        for bad in ["", "wss://", "http://r/relay", "wss://r example/relay", "wss://r\n/relay", &format!("wss://{}", "a".repeat(300))] {
+            assert!(!valid_relay_url(bad), "{bad:?}");
+        }
+    }
+
     /// Sans points d'entrée, l'encodage d'un accord est celui de la v32 (les accords existants restent valides).
     #[test]
     fn encodage_inchange_sans_points_d_entree() {
-        let m = MeshRef { mesh_id: MeshId([1; 16]), name: "a".into(), authority_key: Key32([2; 32]), ipv4_range: "10.70.0.0/16".parse().unwrap(), ula_prefix: "fd00:1::/48".parse().unwrap(), seeds: vec![] };
+        let m = MeshRef { mesh_id: MeshId([1; 16]), name: "a".into(), authority_key: Key32([2; 32]), ipv4_range: "10.70.0.0/16".parse().unwrap(), ula_prefix: "fd00:1::/48".parse().unwrap(), seeds: vec![], relay_url: String::new() };
         let bytes = to_cbor(&m).unwrap();
         assert!(!bytes.windows(5).any(|w| w == b"seeds"));
         let with = MeshRef { seeds: vec!["a:1".into()], ..m.clone() };

@@ -39,6 +39,21 @@ pub trait PacketIo {
     fn relay_wss(&mut self, _dest: NodeId, _payload: &[u8]) -> bool {
         false
     }
+    /// Envoie une trame au relais WSS d'un mesh voisin (Contrats v35 E) ; faux si la connexion à ce relais n'est pas établie.
+    fn relay_wss_foreign(&mut self, _mesh: mesh_core::MeshId, _dest: NodeId, _payload: &[u8]) -> bool {
+        false
+    }
+}
+
+/// Connexion à tenir vers le relais d'un mesh voisin (Contrats v35 E) : le moteur la démarre, la remplace ou l'arrête.
+#[derive(Clone, Debug)]
+pub struct FedRelayWant {
+    pub mesh_id: mesh_core::MeshId,
+    pub url: String,
+    pub agreement: mesh_core::federation::SignedAgreement,
+    pub cert: SignedCert,
+    /// Numéro de série de notre certificat : un renouvellement relance la connexion (l'ancien certificat expirerait).
+    pub cert_serial: u64,
 }
 
 /// Destinataire spécial : « n'importe quel nœud du relais » (amorçage d'un client sans pair connu).
@@ -184,7 +199,23 @@ pub struct State {
     fed_seeds: Arc<crate::fedlink::FedSeeds>,
     /// Refus déjà journalisés (au plus un message par nœud et par minute).
     fed_refused: HashMap<NodeId, Instant>,
+    /// Relais entre meshes (Contrats v35 E) : meshes dont la connexion au relais du voisin est établie.
+    fed_relay_up: std::collections::HashSet<mesh_core::MeshId>,
+    /// Depuis quand aucun pair du mesh voisin n'est connecté (le relais n'est tenté qu'après un délai : repli seulement).
+    fed_relay_wait: HashMap<mesh_core::MeshId, Instant>,
+    /// Dernier Hello d'amorçage envoyé par le relais du voisin.
+    fed_relay_boot: HashMap<mesh_core::MeshId, Instant>,
+    /// Dernière vue publiée au relais de ce nœud.
+    fed_view_last: Option<crate::fedlink::FedView>,
+    /// Nœuds vus par un relais comme appartenant à un mesh voisin (message vérifié avec la clé de l'accord) : routés vers
+    /// le relais de ce mesh, même avant d'être des pairs (liste de révocation, Hello de réponse).
+    fed_relay_nodes: HashMap<NodeId, mesh_core::MeshId>,
 }
+
+/// Délai sans pair connecté d'un mesh voisin avant de tenter son relais (le direct a eu sa chance).
+const FED_RELAY_AFTER: Duration = Duration::from_secs(8);
+/// Écart entre deux Hello d'amorçage par le relais d'un voisin.
+const FED_RELAY_BOOT_GAP: Duration = Duration::from_secs(2);
 
 /// Nombre maximal de pairs étrangers simultanés.
 const MAX_FOREIGN_PEERS: usize = 256;
@@ -391,6 +422,11 @@ impl State {
             fed_punch: Vec::new(),
             fed_seeds: Arc::new(Default::default()),
             fed_refused: HashMap::new(),
+            fed_relay_up: Default::default(),
+            fed_relay_wait: HashMap::new(),
+            fed_relay_boot: HashMap::new(),
+            fed_view_last: None,
+            fed_relay_nodes: HashMap::new(),
         };
         if st.exit_offer.is_some() && !st.own.can_exit() {
             warn!("offre de sortie demandée mais le certificat n'a pas le rôle `exit` : rien n'est annoncé (`mesh grant <nœud> exit` sur l'autorité)");
@@ -574,6 +610,16 @@ impl State {
     /// Paquet écrit par ce nœud vers l'adresse virtuelle de `dest` : choisit le transport.
     pub fn route_out<I: PacketIo>(&mut self, dest: NodeId, data: &[u8], io: &mut I) {
         let me = self.node_id;
+        // Pair d'un autre mesh (Contrats v35 E) : jamais par le relais du mesh local ni par un porteur ; relais de ce nœud
+        // s'il y est accroché, sinon relais du mesh voisin.
+        let foreign_mesh = self.peers.get(&dest).and_then(|p| p.foreign.as_ref().map(|f| f.mesh_id)).or_else(|| self.fed_relay_nodes.get(&dest).copied());
+        if let Some(mesh) = foreign_mesh {
+            let sent = io.relay_hub_deliver(dest, me, data) || io.relay_wss_foreign(mesh, dest, data);
+            if sent && self.relay_tx_logged.insert(dest) {
+                info!(peer = %dest.short(), "premier paquet envoyé par le relais (mesh voisin)");
+            }
+            return;
+        }
         // Ordre (Contrats v26) : client accroché à CE relais, puis réplique qui détient le client (lien direct entre
         // répliques, même LAN), puis relais WSS distant. Un relais WSS derrière un répartiteur de charge peut
         // aboutir sur une réplique qui n'a pas le destinataire : il passe donc après le porteur connu.
@@ -591,6 +637,10 @@ impl State {
 
     /// Trame venant d'un client accroché à NOTRE relais WSS (commande du démon).
     pub fn forward_from_client<I: PacketIo>(&mut self, src: NodeId, dest: NodeId, payload: &[u8], io: &mut I) {
+        // Jamais vers un pair d'un autre mesh : ni un client local ni un étranger n'en fait un relais (Contrats v35 E).
+        if self.peers.get(&dest).is_some_and(|p| p.foreign.is_some()) {
+            return;
+        }
         if dest == self.node_id || dest == RELAY_ANY {
             io.relay_inject(src, payload);
         } else if self.direct_peer(&dest) {
@@ -1770,6 +1820,9 @@ impl State {
         self.fed_crls.retain(|m, _| alive.contains(m));
         self.fed_seed_addrs.retain(|(_, m)| alive.contains(m));
         self.fed_punch.retain(|(_, m, _)| alive.contains(m));
+        self.fed_relay_wait.retain(|m, _| alive.contains(m));
+        self.fed_relay_boot.retain(|m, _| alive.contains(m));
+        self.fed_relay_nodes.retain(|_, m| alive.contains(m));
         let seeds: Vec<(mesh_core::MeshId, String)> =
             self.fed_links.iter().flat_map(|l| l.peer.seeds.iter().map(|s| (l.peer.mesh_id, s.clone()))).collect();
         {
@@ -1823,6 +1876,95 @@ impl State {
         }
     }
 
+    // ---------------------------------------------- relais entre meshes (Contrats v35 E)
+
+    /// Relais des meshes voisins à joindre : un par accord actif dont le voisin annonce une URL de relais (signée dans l'accord).
+    pub fn fed_relay_wants(&self) -> Vec<FedRelayWant> {
+        self.fed_links
+            .iter()
+            .filter(|l| valid_relay_url(&l.peer.relay_url))
+            .filter_map(|l| {
+                let ag = self.ctx_federation.agreements.iter().find(|s| {
+                    s.agreement.serial == l.serial && s.agreement.peer_of(&self.mesh.mesh_id).is_some_and(|p| p.mesh_id == l.peer.mesh_id)
+                })?;
+                Some(FedRelayWant {
+                    mesh_id: l.peer.mesh_id,
+                    url: l.peer.relay_url.clone(),
+                    agreement: ag.clone(),
+                    cert: self.own_cert.clone(),
+                    cert_serial: self.own.serial,
+                })
+            })
+            .collect()
+    }
+
+    /// Meshes voisins dont la connexion au relais est établie (mise à jour par le moteur à chaque tick).
+    pub fn set_fed_relay_up(&mut self, up: std::collections::HashSet<mesh_core::MeshId>) {
+        self.fed_relay_up = up;
+    }
+
+    /// Pairs étrangers dont le mesh a un relais joignable : leur socket virtuel est créé d'avance.
+    pub fn fed_relay_peer_ids(&self) -> Vec<NodeId> {
+        self.peers.values().filter(|p| p.foreign.as_ref().is_some_and(|f| self.fed_relay_up.contains(&f.mesh_id))).map(|p| p.node_id).collect()
+    }
+
+    /// Vue de la fédération pour le relais WSS de CE nœud, seulement si elle a changé depuis la dernière publication.
+    pub fn fed_view(&mut self) -> Option<Arc<crate::fedlink::FedView>> {
+        let hosting: Vec<&crate::fedlink::Link> = self.fed_links.iter().filter(|l| !l.own_relay_url.is_empty()).collect();
+        if hosting.is_empty() && self.fed_view_last.is_none() {
+            return None;
+        }
+        let exported = |l: &crate::fedlink::Link, c: &MemberCert| {
+            l.exports_out.covers_node(&c.name, &c.roles)
+                || (l.exports_out.exits && c.can_exit())
+                || c.routes.iter().any(|r| l.exports_out.covers_subnet(r))
+        };
+        let mut v = crate::fedlink::FedView { own_mesh: Some(self.mesh.mesh_id), own_key: Some(self.mesh.authority_key), ..Default::default() };
+        for l in hosting {
+            let mut set: std::collections::BTreeSet<NodeId> =
+                self.peers.values().filter(|p| p.foreign.is_none() && exported(l, &p.cert)).map(|p| p.node_id).collect();
+            if exported(l, &self.own) {
+                set.insert(self.node_id);
+            }
+            v.exported.push((l.peer.mesh_id, set));
+            if let Some((crl, _)) = self.fed_crls.get(&l.peer.mesh_id) {
+                v.crls.push((l.peer.mesh_id, crl.clone()));
+            }
+            v.links.push(l.clone());
+        }
+        if self.fed_view_last.as_ref() == Some(&v) {
+            return None;
+        }
+        self.fed_view_last = Some(v.clone());
+        Some(Arc::new(v))
+    }
+
+    /// Hello d'amorçage par le relais d'un mesh voisin : seulement quand le relais est connecté, qu'aucun pair de ce mesh n'est
+    /// connecté et que le direct a eu `FED_RELAY_AFTER` pour aboutir (le relais est un repli).
+    fn fed_relay_bootstrap<I: PacketIo>(&mut self, io: &mut I) {
+        let now = Instant::now();
+        let meshes: Vec<mesh_core::MeshId> = self.fed_relay_up.iter().copied().collect();
+        for m in meshes {
+            let Some(l) = self.fed_link(&m).cloned() else { continue };
+            let connected = self.peers.values().any(|p| p.foreign.as_ref().is_some_and(|f| f.mesh_id == m) && p.is_connected(now));
+            if connected {
+                self.fed_relay_wait.remove(&m);
+                continue;
+            }
+            let since = *self.fed_relay_wait.entry(m).or_insert(now);
+            if now.saturating_duration_since(since) < FED_RELAY_AFTER
+                || self.fed_relay_boot.get(&m).is_some_and(|t| now.saturating_duration_since(*t) < FED_RELAY_BOOT_GAP)
+            {
+                continue;
+            }
+            if let Some(pkt) = self.build_hello_foreign(&l, false, None) {
+                self.fed_relay_boot.insert(m, now);
+                let sent = io.relay_wss_foreign(m, RELAY_ANY, &pkt);
+                debug!(mesh = %l.peer.name, sent, "amorçage par le relais du mesh voisin : Hello envoyé");
+            }
+        }
+    }
+
     /// Envoie notre liste de révocation signée à une adresse étrangère (information publique signée) : au plus une fois par
     /// 30 s et par version. C'est ainsi que le voisin sait qu'un nœud de ce mesh est révoqué (Contrats v33).
     fn send_fed_crl<I: PacketIo>(&mut self, dst: SocketAddr, io: &mut I) {
@@ -1858,8 +2000,13 @@ impl State {
             }
         };
         let name = link.peer.name.clone();
+        // Une liste reçue par le relais (Contrats v35 E) est aussi rendue par le relais : le voisin en a besoin pour nous accepter.
+        let reply_ok = self.is_fed_addr(&from) || self.fed_relay_addr(&from);
+        if let Some(id) = self.relay_addrs.get(&from).copied().filter(|_| self.fed_relay_addr(&from)) {
+            self.fed_note_relay_node(id, list.mesh_id);
+        }
         if self.fed_crls.get(&list.mesh_id).is_some_and(|(c, _)| c.version >= list.version) {
-            if self.is_fed_addr(&from) {
+            if reply_ok {
                 self.send_fed_crl(from, io);
             }
             return;
@@ -1877,10 +2024,22 @@ impl State {
             }
         }
         // En retour, notre liste à celui qui nous a envoyé la sienne (il en a besoin pour nous accepter).
-        if self.is_fed_addr(&from) {
+        if reply_ok {
             self.send_fed_crl(from, io);
         }
         self.fed_reevaluate();
+    }
+
+    fn fed_note_relay_node(&mut self, id: NodeId, mesh: mesh_core::MeshId) {
+        if self.fed_relay_nodes.len() >= 1024 {
+            self.fed_relay_nodes.clear();
+        }
+        self.fed_relay_nodes.insert(id, mesh);
+    }
+
+    /// Adresse virtuelle d'un relais utilisable pour un mesh voisin (au moins un accord actif prévoit un relais).
+    fn fed_relay_addr(&self, a: &SocketAddr) -> bool {
+        self.is_relay_addr(a) && self.fed_links.iter().any(|l| !l.own_relay_url.is_empty() || !l.peer.relay_url.is_empty())
     }
 
     /// Adresse d'un voisin connu : point d'entrée, adresse citée par un de ses nœuds, ou endpoint d'un pair étranger.
@@ -1915,10 +2074,16 @@ impl State {
     fn handle_foreign_hello<I: PacketIo>(&mut self, src: SocketAddr, v: VerifiedHello, out: &mut [u8], io: &mut I) {
         let now = Instant::now();
         let VerifiedHello { sender, cert, hello, .. } = v;
-        if self.is_relay_addr(&src) {
-            return; // pas de relais entre meshes : un Hello étranger n'arrive jamais par le relais du mesh local
-        }
         let Some(link) = self.fed_link(&cert.mesh_id).cloned() else { return };
+        // Par un relais (Contrats v35 E) : seulement si l'accord en prévoit un (le nôtre ou celui du voisin) et si l'identité
+        // que le relais impose à la trame est celle du certificat (un Hello rejoué sous une autre identité est refusé).
+        let via_relay = self.is_relay_addr(&src);
+        if via_relay && ((link.own_relay_url.is_empty() && link.peer.relay_url.is_empty()) || self.relay_addrs.get(&src) != Some(&sender)) {
+            return;
+        }
+        if via_relay {
+            self.fed_note_relay_node(sender, link.peer.mesh_id);
+        }
         // Notre liste de révocation d'abord (ce Hello est authentique : certificat signé par l'autorité de l'accord).
         self.send_fed_crl(src, io);
         if sender == self.node_id || self.peers.get(&sender).is_some_and(|p| p.foreign.is_none()) {
@@ -1962,6 +2127,7 @@ impl State {
                 self.by_index.insert(index, sender);
                 self.by_wg.insert(cert.wg_key.0, sender);
                 let mut peer = Peer::new(cert, index, tunn);
+                peer.shared.set_relay_ep(self.relay_eps.get(&sender).copied());
                 peer.foreign = Some(foreign);
                 self.peers.insert(sender, peer);
                 fresh = true;
@@ -1989,31 +2155,46 @@ impl State {
                 p.exit = offer;
             }
         }
-        if let Some(a) = hello.observed_addr {
+        if let Some(a) = hello.observed_addr
+            && !via_relay
+        {
             self.note_observed(a);
             self.nat_obs.note(sender, a, now);
         }
         {
             let Some(peer) = self.peers.get_mut(&sender) else { return };
-            let active = peer.endpoint_active(now);
-            peer.add_candidate(src);
+            let relay_ep = peer.shared.relay_ep();
+            // Un endpoint sur le relais ne compte pas comme un chemin direct actif : le direct reprend dès qu'il répond.
+            let on_relay = relay_ep.is_some() && peer.endpoint() == relay_ep;
+            let active = peer.endpoint_active(now) && !on_relay;
+            if !via_relay {
+                peer.add_candidate(src);
+            }
             peer.nat = crate::nat::NatKind::from_u8(hello.nat);
             for e in hello.local_endpoints.iter().take(MAX_ENDPOINTS) {
                 if valid_endpoint(e) {
                     peer.add_candidate(*e);
                 }
             }
-            if !active {
+            if via_relay {
+                // Repli seulement : le relais ne remplace jamais un chemin direct qui répond.
+                if !active && peer.endpoint() != Some(src) {
+                    info!(peer = %sender.short(), "pair étranger joint par le relais");
+                    peer.shared.set_endpoint(Some(src));
+                }
+            } else if !active {
                 if peer.endpoint() != Some(src) {
                     info!(peer = %sender.short(), endpoint = %src, "endpoint du pair étranger");
                 }
                 peer.shared.set_endpoint(Some(src));
-            } else if crate::nat::better_path(peer.endpoint(), true, None, src) {
+            } else if crate::nat::better_path(peer.endpoint(), true, relay_ep, src) {
                 info!(peer = %sender.short(), endpoint = %src, "meilleur chemin direct (pair étranger)");
                 peer.shared.set_endpoint(Some(src));
             }
             if peer.endpoint() == Some(src) {
-                peer.probe.reset();
+                if !via_relay {
+                    peer.probe.reset();
+                }
                 peer.shared.touch_seen(now);
             }
             if fresh
@@ -2037,7 +2218,7 @@ impl State {
         }
         self.refresh_routes();
         if !hello.reply
-            && let Some(pkt) = self.build_hello_foreign(&link, true, Some(src))
+            && let Some(pkt) = self.build_hello_foreign(&link, true, (!via_relay).then_some(src))
         {
             io.udp(src, &pkt);
         }
@@ -2301,7 +2482,9 @@ impl State {
                 if let Some(ep) = p.endpoint() {
                     push_f(ep);
                 }
-                if !p.endpoint_active(now) && p.probe.window(now) {
+                // Sur le relais du voisin : le direct est retenté périodiquement (recul exponentiel), comme dans le mesh local.
+                let on_relay = p.shared.relay_ep().is_some() && p.endpoint() == p.shared.relay_ep();
+                if (!p.endpoint_active(now) || on_relay) && p.probe.window(now) {
                     for c in &p.candidates {
                         push_f(*c);
                     }
@@ -2352,6 +2535,7 @@ impl State {
                 io.udp(*a, &pkt);
             }
         }
+        self.fed_relay_bootstrap(io);
         // Amorçage par le relais WSS : aucun pair connu ou aucun pair ne répond en direct.
         let boot = self.relay_up && !self.any_connected() && now.saturating_duration_since(self.relay_boot) >= Duration::from_secs(2);
         if targets.is_empty() && !boot {
@@ -3847,8 +4031,8 @@ mod tests {
         use mesh_core::federation::{Exports, FederationAgreement, FederationState, MeshRef, SignedAgreement};
         let (mut a, _b, auth, mesh) = mk_full(None);
         let peer_id = DeviceIdentity::generate().unwrap();
-        let me = MeshRef { mesh_id: mesh.mesh_id, name: mesh.name.clone(), authority_key: mesh.authority_key, ipv4_range: mesh.address_space, ula_prefix: mesh_core::ipv6::mesh_prefix(&mesh.mesh_id), seeds: vec![] };
-        let peer = MeshRef { mesh_id: mesh_core::MeshId([0x55; 16]), name: "voisin".into(), authority_key: peer_id.public(), ipv4_range: "172.31.0.0/16".parse().unwrap(), ula_prefix: "fd12:3456:789a::/48".parse().unwrap(), seeds: vec![] };
+        let me = MeshRef { mesh_id: mesh.mesh_id, name: mesh.name.clone(), authority_key: mesh.authority_key, ipv4_range: mesh.address_space, ula_prefix: mesh_core::ipv6::mesh_prefix(&mesh.mesh_id), seeds: vec![], relay_url: String::new() };
+        let peer = MeshRef { mesh_id: mesh_core::MeshId([0x55; 16]), name: "voisin".into(), authority_key: peer_id.public(), ipv4_range: "172.31.0.0/16".parse().unwrap(), ula_prefix: "fd12:3456:789a::/48".parse().unwrap(), seeds: vec![], relay_url: String::new() };
         let now = mesh_core::now_secs();
         let ag = FederationAgreement { serial: 1, a: me, b: peer, exports_a: Exports { exits: true, ..Default::default() }, exports_b: Exports::default(), not_before: now - 10, not_after: now + 3600, signed_by_a: None, signed_by_b: None };
         let signed = SignedAgreement { sig_a: Some(mesh_crypto::federation::sign_agreement(&auth, &ag).unwrap()), sig_b: Some(mesh_crypto::federation::sign_agreement(&peer_id, &ag).unwrap()), agreement: ag };

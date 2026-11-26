@@ -518,6 +518,17 @@ mod tests {
             let old = std::fs::read_to_string(&p).unwrap();
             std::fs::write(&p, format!("federation_seeds = {seeds}\n{old}")).unwrap();
         }
+        // URL du relais de A, annoncée et signée dans l'accord (Contrats v35 E) ; B n'en annonce pas ; une valeur invalide est ignorée
+        {
+            let pa = a.dir.join("node.toml");
+            let old = std::fs::read_to_string(&pa).unwrap();
+            std::fs::write(&pa, format!("federation_relay_url = \"wss://maison.example/relay\"\n{old}")).unwrap();
+            let pb = b.dir.join("node.toml");
+            let old = std::fs::read_to_string(&pb).unwrap();
+            std::fs::write(&pb, format!("federation_relay_url = \"pas une url\"\n{old}")).unwrap();
+        }
+        assert_eq!(mesh_node::federation::federation_relay_url(&a.dir), "wss://maison.example/relay");
+        assert_eq!(mesh_node::federation::federation_relay_url(&b.dir), "");
         let link = offer(&a, OFFER).await;
         assert!(link.contains("/f/") && link.contains("#ak="));
         // B colle le lien : aperçu de ce que A propose
@@ -550,6 +561,8 @@ mod tests {
             let (mine, theirs) = (ag.peer_of(&peer_id(peer)).unwrap(), ag.peer_of(&peer_id(me)).unwrap());
             assert_eq!(mine.seeds, mesh_node::federation::federation_seeds(&me.dir));
             assert_eq!(theirs.seeds, mesh_node::federation::federation_seeds(&peer.dir));
+            assert_eq!(mine.relay_url, mesh_node::federation::federation_relay_url(&me.dir));
+            assert_eq!(theirs.relay_url, mesh_node::federation::federation_relay_url(&peer.dir));
             // une liste de révocation signée existe (version 1, vide) : sans elle un nœud ne peut pas prouver qu'il n'est pas révoqué
             let mesh = mesh_node::federation::local_ref(&me.dir).unwrap();
             let params = mesh_node::mesh_params(&me.dir).unwrap();

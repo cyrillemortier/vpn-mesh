@@ -49,7 +49,18 @@ pub fn local_ref(dir: &Path) -> Result<MeshRef> {
     let mesh: MeshParams = read_toml(&dir.join(MESH_FILE))?;
     let mut r = mesh_ref(&mesh);
     r.seeds = federation_seeds(dir);
+    r.relay_url = federation_relay_url(dir);
     Ok(r)
+}
+
+/// URL du relais WSS annoncée dans un accord (Contrats v35 E) : `MESH_FEDERATION_RELAY_URL`, sinon `node.toml`
+/// `federation_relay_url`. Vide si absente ou invalide : pas de relais entre meshes (comportement des accords v32 à v34).
+pub fn federation_relay_url(dir: &Path) -> String {
+    let raw = match std::env::var("MESH_FEDERATION_RELAY_URL") {
+        Ok(v) if !v.trim().is_empty() => v.trim().to_string(),
+        _ => read_toml::<crate::NodeConfig>(&dir.join("node.toml")).map(|c| c.federation_relay_url).unwrap_or_default(),
+    };
+    if mesh_core::federation::valid_relay_url(&raw) { raw } else { String::new() }
 }
 
 /// Points d'entrée annoncés dans un accord (Contrats v33) : `MESH_FEDERATION_SEEDS` (virgules), sinon `node.toml`
@@ -92,6 +103,7 @@ pub fn mesh_ref(mesh: &MeshParams) -> MeshRef {
         ipv4_range: mesh.address_space,
         ula_prefix: mesh_core::ipv6::mesh_prefix(&mesh.mesh_id),
         seeds: Vec::new(),
+        relay_url: String::new(),
     }
 }
 

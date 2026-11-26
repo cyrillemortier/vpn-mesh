@@ -1,5 +1,6 @@
 //! Boucle principale : une tâche, tout l'état local, aucun verrou.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,6 +26,14 @@ struct NetIo<'a> {
     shims: &'a Arc<Shims>,
     hub: Option<&'a Arc<dyn RelayOut>>,
     wss: Option<&'a WssClient>,
+    /// Connexions aux relais des meshes voisins (Contrats v35 E), par mesh.
+    fwss: &'a HashMap<mesh_core::MeshId, FedWss>,
+}
+
+/// Connexion au relais d'un mesh voisin et ce qui l'a motivée (remplacée quand l'accord, l'URL ou notre certificat change).
+struct FedWss {
+    key: (String, u64, u64),
+    client: WssClient,
 }
 
 impl PacketIo for NetIo<'_> {
@@ -36,6 +45,9 @@ impl PacketIo for NetIo<'_> {
     }
     fn relay_wss(&mut self, dest: mesh_core::NodeId, payload: &[u8]) -> bool {
         self.wss.is_some_and(|w| *w.up.borrow() && w.tx.try_send((dest, payload.to_vec())).is_ok())
+    }
+    fn relay_wss_foreign(&mut self, mesh: mesh_core::MeshId, dest: mesh_core::NodeId, payload: &[u8]) -> bool {
+        self.fwss.get(&mesh).is_some_and(|f| *f.client.up.borrow() && f.client.tx.try_send((dest, payload.to_vec())).is_ok())
     }
     fn udp(&mut self, dst: SocketAddr, data: &[u8]) {
         let dst = crate::to_wire(dst, self.udp_v6);
@@ -81,6 +93,25 @@ async fn resolve_seeds(seeds: &[String], ipv4_only: bool) -> Vec<SocketAddr> {
     v
 }
 
+/// Aligne les connexions aux relais voisins sur les accords actifs : démarre, remplace (URL, accord ou certificat changés) ou arrête.
+fn sync_fed_wss(
+    cur: &mut HashMap<mesh_core::MeshId, FedWss>,
+    wants: Vec<crate::state::FedRelayWant>,
+    identity: &Arc<mesh_crypto::DeviceIdentity>,
+    incoming: &mpsc::Sender<(mesh_core::NodeId, Vec<u8>)>,
+) {
+    cur.retain(|m, _| wants.iter().any(|w| w.mesh_id == *m));
+    for w in wants {
+        let key = (w.url.clone(), w.agreement.agreement.serial, w.cert_serial);
+        if cur.get(&w.mesh_id).is_some_and(|f| f.key == key) {
+            continue;
+        }
+        info!(url = %w.url, mesh = %w.mesh_id.uuid(), "client relais WSS du mesh voisin démarré");
+        let params = WssParams { url: w.url, identity: identity.clone(), cert: w.cert, mesh_id: w.mesh_id, proof: Some(w.agreement) };
+        cur.insert(w.mesh_id, FedWss { key, client: WssClient::start(params, incoming.clone()) });
+    }
+}
+
 async fn next_cmd(rx: &mut Option<mpsc::UnboundedReceiver<EngineCmd>>) -> EngineCmd {
     match rx {
         Some(r) => match r.recv().await {
@@ -117,9 +148,10 @@ impl Engine {
         let status_file = cfg.status_file.clone();
         let mut cmd_rx = cfg.commands.take();
         let relay_hub = cfg.relay_out.clone();
+        let cfg_identity = cfg.identity.clone();
         let wss_mk = {
             let (identity, cert, mesh_id) = (cfg.identity.clone(), cfg.cert.clone(), cfg.mesh.mesh_id);
-            move |url: String| WssParams { url, identity: identity.clone(), cert: cert.clone(), mesh_id }
+            move |url: String| WssParams { url, identity: identity.clone(), cert: cert.clone(), mesh_id, proof: None }
         };
         let wss_params = cfg.relay_url.clone().map(&wss_mk);
         let mut state = State::new(cfg, routes, port, crate::local_endpoints_for(port, udp_v6))?;
@@ -136,6 +168,10 @@ impl Engine {
             None => info!("pas d'URL de relais (relay_url) : relais WSS client désactivé"),
         }
         let mut wss = wss_params.map(|p| WssClient::start(p, wss_in_tx.clone()));
+        // Relais des meshes voisins (Contrats v35 E) : un client par accord qui annonce un relais, en repli seulement (le moteur
+        // n'y envoie qu'à défaut de chemin direct ; voir `State::fed_relay_bootstrap`).
+        let mut fed_wss: HashMap<mesh_core::MeshId, FedWss> = HashMap::new();
+        let identity_fed = cfg_identity.clone();
 
         // Points d'entrée des meshes voisins (accords de fédération, Contrats v33) : résolus à part, dès qu'ils changent.
         let fed_seeds = state.fed_seeds_handle();
@@ -208,32 +244,32 @@ impl Engine {
                 tokio::select! {
                     r = tun.recv(&mut tun_buf), if !fast => match r {
                         Ok(n) => {
-                            let mut io = NetIo { udp: &udp, udp_v6, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref() };
+                            let mut io = NetIo { udp: &udp, udp_v6, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref(), fwss: &fed_wss };
                             state.on_tun(&tun_buf[..n], &mut out_buf, &mut io);
                         }
                         Err(e) => { io_err = Some(anyhow::anyhow!("lecture TUN : {e}")); break; }
                     },
                     r = udp.recv_from(&mut udp_buf), if !fast => match r {
                         Ok((n, src)) => {
-                            let mut io = NetIo { udp: &udp, udp_v6, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref() };
+                            let mut io = NetIo { udp: &udp, udp_v6, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref(), fwss: &fed_wss };
                             state.on_udp(crate::from_wire(src), &udp_buf[..n], &mut out_buf, &mut io);
                         }
                         Err(e) => debug!(error = %e, "lecture UDP"),
                     },
                     Some(e) = ev_rx.recv() => match e {
                         Event::Udp { src, data } => {
-                            let mut io = NetIo { udp: &udp, udp_v6, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref() };
+                            let mut io = NetIo { udp: &udp, udp_v6, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref(), fwss: &fed_wss };
                             state.on_udp(src, &data, &mut out_buf, &mut io);
                         }
                         Event::Roam { id, src } => state.on_roam(id, src),
                         Event::Dns(pkt) => {
-                            let mut io = NetIo { udp: &udp, udp_v6, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref() };
+                            let mut io = NetIo { udp: &udp, udp_v6, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref(), fwss: &fed_wss };
                             state.on_dns(&pkt, &mut io);
                         }
                         Event::Fatal(m) => { io_err = Some(anyhow::anyhow!(m)); break; }
                     },
                     _ = tick.tick() => {
-                        let mut io = NetIo { udp: &udp, udp_v6, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref() };
+                        let mut io = NetIo { udp: &udp, udp_v6, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref(), fwss: &fed_wss };
                         state.on_timer(&mut out_buf, &mut io);
                         // Contrats v9 : URL de relais apprise de l'autorité -> démarrage à chaud du client WSS.
                         // Contrats v24 : nouvelle URL alors qu'un client tourne -> on le remplace (l'ancien est arrêté en sortant de portée).
@@ -242,11 +278,18 @@ impl Engine {
                             wss = Some(WssClient::start(wss_mk(u), wss_in_tx.clone()));
                         }
                         state.set_relay_up(relay_hub.is_some() || wss.as_ref().is_some_and(|w| *w.up.borrow()));
+                        // Relais entre meshes : connexions voulues par les accords actifs, vue publiée au relais de ce nœud.
+                        sync_fed_wss(&mut fed_wss, state.fed_relay_wants(), &identity_fed, &wss_in_tx);
+                        state.set_fed_relay_up(fed_wss.iter().filter(|(_, f)| *f.client.up.borrow()).map(|(m, _)| *m).collect());
+                        if let Some(h) = &relay_hub && let Some(v) = state.fed_view() { h.set_federation(v); }
                         if let Some(h) = &relay_hub { state.set_my_relay_clients(h.attached()); }
                         if relay_hub.is_some() || wss.is_some() {
                             for id in state.peer_ids() {
                                 let _ = shims.get_or_create(id);
                             }
+                        }
+                        for id in state.fed_relay_peer_ids() {
+                            let _ = shims.get_or_create(id);
                         }
                         if last_status.elapsed() >= Duration::from_secs(2) {
                             last_status = Instant::now();
@@ -262,7 +305,7 @@ impl Engine {
                         let iv = if state.any_connected() && !state.any_relayed() { 5 } else { 2 };
                         if last_hello.elapsed() >= Duration::from_secs(iv) {
                             last_hello = Instant::now();
-                            let mut io = NetIo { udp: &udp, udp_v6, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref() };
+                            let mut io = NetIo { udp: &udp, udp_v6, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref(), fwss: &fed_wss };
                             state.on_hello_tick(&mut io);
                         }
                         if last_local.elapsed() >= Duration::from_secs(5) {
@@ -273,11 +316,11 @@ impl Engine {
                     Some(a) = seed_rx.recv() => state.set_seed_addrs(a),
                     Some(a) = fseed_rx.recv() => state.set_fed_seed_addrs(a),
                     Some((dest, data)) = shim_out_rx.recv() => {
-                        let mut io = NetIo { udp: &udp, udp_v6, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref() };
+                        let mut io = NetIo { udp: &udp, udp_v6, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref(), fwss: &fed_wss };
                         state.route_out(dest, &data, &mut io);
                     },
                     Some(pkt) = dns_back_rx.recv() => {
-                        let mut io = NetIo { udp: &udp, udp_v6, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref() };
+                        let mut io = NetIo { udp: &udp, udp_v6, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref(), fwss: &fed_wss };
                         io.tun(&pkt);
                     },
                     Some((src, data)) = wss_in_rx.recv() => {
@@ -290,14 +333,14 @@ impl Engine {
                     },
                     cmd = next_cmd(&mut cmd_rx) => match cmd {
                         EngineCmd::RelayFromClient { src, dest, payload } => {
-                            let mut io = NetIo { udp: &udp, udp_v6, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref() };
+                            let mut io = NetIo { udp: &udp, udp_v6, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref(), fwss: &fed_wss };
                             state.forward_from_client(src, dest, &payload, &mut io);
                         }
                         EngineCmd::SetExit(sel) => state.set_exit(sel),
                         EngineCmd::RenewNow => state.renew_now(),
                         EngineCmd::ReloadCert(c) => { if !state.reload_cert(c) { tracing::warn!("rechargement du certificat refusé"); } }
                         EngineCmd::Revocations(crl) => {
-                            let mut io = NetIo { udp: &udp, udp_v6, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref() };
+                            let mut io = NetIo { udp: &udp, udp_v6, tun: &tun, offload: fast, shims: &shims, hub: relay_hub.as_ref(), wss: wss.as_ref(), fwss: &fed_wss };
                             state.apply_crl(crl, None, &mut io);
                         }
                     },

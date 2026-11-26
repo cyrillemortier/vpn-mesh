@@ -68,6 +68,10 @@ pub struct NodeConfig {
     /// `MESH_FEDERATION_SEEDS` (liste séparée par des virgules) l'emporte.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub federation_seeds: Vec<String>,
+    /// URL du relais WSS que cette autorité annonce aux meshes fédérés dans un accord (Contrats v35 E) ;
+    /// `MESH_FEDERATION_RELAY_URL` l'emporte. Vide : pas de relais entre meshes.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub federation_relay_url: String,
     /// Ce nœud accepte un ordre de migration de l'autorité de son mesh (Contrats v35). Absent : oui, sauf si le nœud offre
     /// une sortie Internet ; `MESH_ALLOW_MIGRATION=on|off` l'emporte. Une réplique d'autorité ne migre jamais.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -379,6 +383,7 @@ fn ensure_node_config(dir: &Path, name: &str, port: u16) -> Result<NodeConfig> {
             mtu: default_mtu(),
             seeds: vec![],
             federation_seeds: vec![],
+            federation_relay_url: String::new(),
             allow_migration: None,
             persistent_keepalive: default_keepalive(),
             cert_ttl_secs: None,

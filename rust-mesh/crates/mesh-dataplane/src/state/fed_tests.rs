@@ -11,8 +11,32 @@ use mesh_crypto::federation::{sign_agreement, sign_agreement_revocation};
 struct TestIo {
     udp: Vec<(SocketAddr, Vec<u8>)>,
     tun: Vec<Vec<u8>>,
+    /// Relais entre meshes simulé (Contrats v35 E) : trames envoyées au relais d'un voisin, remises par le relais de ce nœud,
+    /// trames injectées par le relais (client accroché), clients accrochés au relais de ce nœud, relais voisins connectés.
+    fwss: Vec<(MeshId, NodeId, Vec<u8>)>,
+    hub_out: Vec<(NodeId, NodeId, Vec<u8>)>,
+    injected: Vec<(NodeId, Vec<u8>)>,
+    attached: Vec<NodeId>,
+    fwss_up: Vec<MeshId>,
 }
 impl PacketIo for TestIo {
+    fn relay_inject(&mut self, src: NodeId, payload: &[u8]) {
+        self.injected.push((src, payload.to_vec()));
+    }
+    fn relay_hub_deliver(&mut self, dest: NodeId, src: NodeId, payload: &[u8]) -> bool {
+        let ok = self.attached.contains(&dest);
+        if ok {
+            self.hub_out.push((dest, src, payload.to_vec()));
+        }
+        ok
+    }
+    fn relay_wss_foreign(&mut self, mesh: MeshId, dest: NodeId, payload: &[u8]) -> bool {
+        let ok = self.fwss_up.contains(&mesh);
+        if ok {
+            self.fwss.push((mesh, dest, payload.to_vec()));
+        }
+        ok
+    }
     fn udp(&mut self, dst: SocketAddr, data: &[u8]) {
         self.udp.push((dst, data.to_vec()));
     }
@@ -50,6 +74,8 @@ struct Mesh {
     octet: u8,
     auth: DeviceIdentity,
     params: MeshParams,
+    /// URL du relais de ce mesh dans l'accord (Contrats v35 E) ; vide : pas de relais.
+    relay_url: String,
 }
 
 impl Mesh {
@@ -64,7 +90,11 @@ impl Mesh {
             authority_key: auth.public(),
             created_at: 0,
         };
-        Self { byte, name, octet, auth, params }
+        Self { byte, name, octet, auth, params, relay_url: String::new() }
+    }
+    fn relay(mut self, url: &str) -> Self {
+        self.relay_url = url.into();
+        self
     }
     fn mref(&self) -> MeshRef {
         MeshRef {
@@ -74,6 +104,7 @@ impl Mesh {
             ipv4_range: self.params.address_space,
             ula_prefix: mesh_core::ipv6::mesh_prefix(&self.params.mesh_id),
             seeds: vec![],
+            relay_url: self.relay_url.clone(),
         }
     }
     fn node(&self, n: u8, name: &str, roles: &[&str]) -> Builder<'_> {
@@ -304,7 +335,10 @@ struct World {
 }
 
 fn world_with(ea: Exports, eb: Exports, a: impl FnOnce(&Mesh) -> Node, b: impl FnOnce(&Mesh) -> Node) -> World {
-    let (ma, mb) = (Mesh::new(1, "A", 70), Mesh::new(2, "B", 71));
+    world_meshes(Mesh::new(1, "A", 70), Mesh::new(2, "B", 71), ea, eb, a, b)
+}
+
+fn world_meshes(ma: Mesh, mb: Mesh, ea: Exports, eb: Exports, a: impl FnOnce(&Mesh) -> Node, b: impl FnOnce(&Mesh) -> Node) -> World {
     let ag = valid(&ma, &mb, ea, eb);
     let (mut na, mut nb) = (a(&ma), b(&mb));
     deliver(&mut na, &ma, 1, fed(&ag), ma.crl(1, &[]));
@@ -724,4 +758,209 @@ fn compteurs_par_accord_pour_un_pair_etranger() {
     deliver(&mut a, &ma, 1, FederationState::default(), ma.crl(1, &[]));
     let _ = mb;
     assert!(a.st.status().federations.is_empty());
+}
+
+// ---------------------------------------------------------------------- relais entre meshes (Contrats v35 E)
+
+const RELAY_B: &str = "wss://relais.b.example/relay";
+
+/// Adresse virtuelle (socket local du relais) d'un nœud distant, comme celle du moteur.
+fn shim_of(id: NodeId) -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 40000 + u16::from(id.0[0])))
+}
+
+/// Mesh B héberge le relais (sa vue sert de filtre) ; A s'y connecte en client. Aucun chemin direct : tout passe par `rpump`.
+struct RelayWorld {
+    w: World,
+    view: Option<Arc<crate::fedlink::FedView>>,
+    refused: usize,
+}
+
+fn relay_world() -> RelayWorld {
+    let mut w = world_meshes(
+        Mesh::new(1, "A", 70),
+        Mesh::new(2, "B", 71).relay(RELAY_B),
+        roles(&["web"]),
+        roles(&["srv"]),
+        |m| m.node(2, "n2a", &["web"]).build(),
+        |m| m.node(2, "n2b", &["srv"]).build(),
+    );
+    let (ida, mb) = (w.a.id, w.mb.params.mesh_id);
+    w.a.io.fwss_up = vec![mb];
+    w.a.st.set_fed_relay_up([mb].into());
+    w.b.io.attached = vec![ida]; // A est accroché au relais de B
+    RelayWorld { w, view: None, refused: 0 }
+}
+
+impl RelayWorld {
+    /// Fait circuler les paquets : sockets virtuels -> `route_out` ; A -> relais de B (filtre de la vue publiée par le moteur de B) ;
+    /// relais de B -> A (filtre de l'émetteur). Aucune trame ne passe sans que la vue de B l'autorise.
+    fn pump(&mut self) {
+        let mut out = vec![0u8; 65536];
+        let (a, b) = (&mut self.w.a, &mut self.w.b);
+        let (ma, mb, ida, idb) = (a.st.mesh.mesh_id, b.st.mesh.mesh_id, a.id, b.id);
+        for _ in 0..80 {
+            if let Some(v) = b.st.fed_view() {
+                self.view = Some(v);
+            }
+            let mut progress = false;
+            for (x, owner) in [(&mut *a, idb), (&mut *b, ida)] {
+                for (dst, d) in std::mem::take(&mut x.io.udp) {
+                    if dst == shim_of(owner) {
+                        x.st.route_out(owner, &d, &mut x.io);
+                        progress = true;
+                    }
+                }
+            }
+            for (mesh, dest, payload) in std::mem::take(&mut a.io.fwss) {
+                progress = true;
+                assert_eq!(mesh, mb);
+                let ok = self.view.as_ref().is_some_and(|v| dest == RELAY_ANY || v.may_reach(&ma, &dest));
+                if !ok {
+                    self.refused += 1;
+                    continue;
+                }
+                b.st.forward_from_client(a.id, dest, &payload, &mut b.io);
+                for (src, p) in std::mem::take(&mut b.io.injected) {
+                    b.st.register_relay_shim(src, shim_of(src));
+                    b.st.on_udp(shim_of(src), &p, &mut out, &mut b.io);
+                }
+            }
+            for (_dest, src, data) in std::mem::take(&mut b.io.hub_out) {
+                progress = true;
+                if !self.view.as_ref().is_some_and(|v| v.may_send(&ma, &src)) {
+                    self.refused += 1;
+                    continue;
+                }
+                a.st.register_relay_shim(src, shim_of(src));
+                a.st.on_udp(shim_of(src), &data, &mut out, &mut a.io);
+            }
+            if !progress {
+                return;
+            }
+        }
+    }
+
+    /// Le direct a eu son délai sans résultat : A tente le relais de B. Quelques tours (liste de révocation puis Hello).
+    fn connect(&mut self) {
+        let mb = self.w.mb.params.mesh_id;
+        self.w.a.st.fed_relay_wait.insert(mb, Instant::now() - Duration::from_secs(10));
+        for _ in 0..4 {
+            self.w.a.st.fed_relay_boot.clear();
+            self.w.a.st.on_hello_tick(&mut self.w.a.io);
+            self.pump();
+        }
+    }
+
+    fn send(&mut self, from_a: bool, pkt: &[u8]) -> bool {
+        let mut out = vec![0u8; 65536];
+        let before = if from_a { self.w.b.io.tun.len() } else { self.w.a.io.tun.len() };
+        if from_a {
+            self.w.a.st.on_tun(pkt, &mut out, &mut self.w.a.io);
+        } else {
+            self.w.b.st.on_tun(pkt, &mut out, &mut self.w.b.io);
+        }
+        self.pump();
+        (if from_a { self.w.b.io.tun.len() } else { self.w.a.io.tun.len() }) > before
+    }
+}
+
+#[test]
+fn relais_entre_meshes_paquets_de_bout_en_bout_puis_coupure_a_la_revocation() {
+    let mut r = relay_world();
+    let wants = r.w.a.st.fed_relay_wants();
+    assert_eq!((wants.len(), wants[0].url.as_str()), (1, RELAY_B), "A veut le relais annoncé par B dans l'accord");
+    assert!(r.w.b.st.fed_relay_wants().is_empty(), "B n'a pas de relais chez A");
+    r.connect();
+    assert_eq!((foreign_count(&r.w.a), foreign_count(&r.w.b)), (1, 1), "chaque côté accepte l'autre par le relais");
+    let (ia, ib) = (ip("10.70.0.2"), ip("10.71.0.2"));
+    assert!(r.send(true, &ipv4(ia, ib)), "A -> B par le relais");
+    assert!(r.send(false, &ipv4(ib, ia)), "B -> A par le relais");
+    assert_eq!(r.w.a.st.status().peers[0].path, "relay");
+    // le filtre du pair étranger s'applique toujours : un autre nœud de B n'est pas joignable
+    assert!(!r.send(true, &ipv4(ia, ip("10.71.0.77"))));
+    assert_eq!(r.refused, 0, "rien n'a été refusé par le relais jusque-là");
+
+    // B révoque l'accord : son moteur coupe, sa vue ne laisse plus rien passer ; A l'apprend de son autorité
+    let rev = sign_agreement_revocation(&r.w.mb.auth, &r.w.ag.agreement, now()).unwrap();
+    let st = FederationState { agreements: vec![r.w.ag.clone()], revocations: vec![rev], ..Default::default() };
+    let (ma, mb) = (r.w.ma.params.mesh_id, r.w.mb.params.mesh_id);
+    deliver(&mut r.w.b, &r.w.mb, 2, st.clone(), r.w.mb.crl(1, &[]));
+    r.pump();
+    let v = r.view.clone().unwrap();
+    assert!(v.links.is_empty() && !v.may_reach(&ma, &r.w.b.id) && !v.may_send(&ma, &r.w.b.id), "la vue de B ne dessert plus A");
+    assert!(!r.send(true, &ipv4(ia, ib)), "plus aucun paquet après la révocation");
+    assert!(r.refused > 0, "le relais a refusé les trames");
+    deliver(&mut r.w.a, &r.w.ma, 2, st, r.w.ma.crl(1, &[]));
+    assert_eq!((foreign_count(&r.w.a), foreign_count(&r.w.b)), (0, 0));
+    assert!(r.w.a.st.fed_relay_wants().is_empty(), "A ferme sa connexion au relais de B");
+    // le pair ne revient pas par de nouveaux Hello d'amorçage
+    r.connect();
+    assert_eq!((foreign_count(&r.w.a), foreign_count(&r.w.b)), (0, 0));
+    let _ = mb;
+}
+
+#[test]
+fn relais_repli_seulement_apres_echec_du_direct() {
+    let mut r = relay_world();
+    // avant le délai : aucun Hello d'amorçage par le relais (le direct a sa chance)
+    r.w.a.st.on_hello_tick(&mut r.w.a.io);
+    assert!(r.w.a.io.fwss.is_empty(), "pas de relais avant le délai");
+    // un pair du mesh voisin déjà connecté en direct : jamais de relais, même passé le délai
+    let mut w = world_meshes(
+        Mesh::new(1, "A", 70),
+        Mesh::new(2, "B", 71).relay(RELAY_B),
+        roles(&["web"]),
+        roles(&["srv"]),
+        |m| m.node(2, "n2a", &["web"]).build(),
+        |m| m.node(2, "n2b", &["srv"]).build(),
+    );
+    let mb = w.mb.params.mesh_id;
+    w.a.io.fwss_up = vec![mb];
+    w.a.st.set_fed_relay_up([mb].into());
+    link(&mut w.a, &mut w.b);
+    assert_eq!(foreign_count(&w.a), 1);
+    w.a.st.fed_relay_wait.insert(mb, Instant::now() - Duration::from_secs(60));
+    w.a.io.fwss.clear();
+    w.a.st.on_hello_tick(&mut w.a.io);
+    assert!(w.a.io.fwss.is_empty(), "un chemin direct existe : le relais n'est pas utilisé");
+    assert!(!w.a.st.fed_relay_wait.contains_key(&mb));
+    assert_eq!(w.a.st.status().peers[0].path, "internet");
+}
+
+#[test]
+fn accord_sans_relay_url_pas_de_relais() {
+    let mut w = world();
+    assert!(w.a.st.fed_relay_wants().is_empty() && w.b.st.fed_relay_wants().is_empty());
+    assert!(w.b.st.fed_view().is_none(), "aucune vue publiée : ce nœud n'héberge pas de relais pour ce voisin");
+    let (mb, ida) = (w.mb.params.mesh_id, w.a.id);
+    w.a.st.set_fed_relay_up([mb].into());
+    w.a.io.fwss_up = vec![mb];
+    w.a.st.fed_relay_wait.insert(mb, Instant::now() - Duration::from_secs(60));
+    w.a.st.on_hello_tick(&mut w.a.io);
+    // un Hello étranger qui arrive par une adresse de relais est ignoré (comportement v33 inchangé)
+    let l = w.a.st.fed_link(&mb).cloned().unwrap();
+    let hello = w.b.st.build_hello_foreign(&w.b.st.fed_link(&w.ma.params.mesh_id).cloned().unwrap(), false, None).unwrap();
+    let mut out = vec![0u8; 65536];
+    w.a.st.register_relay_shim(w.b.id, shim_of(w.b.id));
+    w.a.st.on_udp(shim_of(w.b.id), &hello, &mut out, &mut w.a.io);
+    assert_eq!(foreign_count(&w.a), 0);
+    assert!(l.own_relay_url.is_empty() && l.peer.relay_url.is_empty());
+    let _ = ida;
+}
+
+#[test]
+fn hello_par_le_relais_sous_une_autre_identite_refuse() {
+    let mut r = relay_world();
+    let mb = r.w.mb.params.mesh_id;
+    // le relais impose `src` : un Hello de A rejoué sous l'identité d'un autre nœud est refusé
+    r.w.a.st.fed_relay_wait.insert(mb, Instant::now() - Duration::from_secs(10));
+    r.w.a.st.on_hello_tick(&mut r.w.a.io);
+    let (_, _, hello) = r.w.a.io.fwss.pop().expect("Hello d'amorçage");
+    let mut out = vec![0u8; 65536];
+    let usurpe = NodeId([0x99; 16]);
+    r.w.b.st.register_relay_shim(usurpe, shim_of(usurpe));
+    r.w.b.st.on_udp(shim_of(usurpe), &hello, &mut out, &mut r.w.b.io);
+    assert_eq!(foreign_count(&r.w.b), 0);
+    assert!(r.w.b.io.hub_out.is_empty() && r.w.b.io.udp.is_empty(), "aucune réponse à une identité usurpée");
 }

@@ -14,7 +14,7 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use mesh_core::{MeshId, NodeId, SignedCert};
 use mesh_crypto::DeviceIdentity;
-use mesh_proto::relay::{NODE_ID_LEN, build_hello};
+use mesh_proto::relay::{NODE_ID_LEN, build_hello, build_hello_foreign};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
@@ -26,6 +26,9 @@ pub trait RelayOut: Send + Sync + 'static {
     fn deliver(&self, dest: NodeId, src: NodeId, payload: &[u8]) -> bool;
     /// Clients actuellement accrochés (annoncés dans le Hello).
     fn attached(&self) -> Vec<NodeId>;
+    /// Vue de la fédération (accords actifs, listes de révocation voisines, nœuds exportés), publiée par le moteur à chaque
+    /// changement (Contrats v35 E) : le relais n'admet un pair d'un autre mesh que d'après cette vue. Défaut : ignorée.
+    fn set_federation(&self, _view: Arc<crate::fedlink::FedView>) {}
 }
 
 /// Sockets virtuels : un par nœud distant.
@@ -108,6 +111,9 @@ pub struct WssParams {
     pub identity: Arc<DeviceIdentity>,
     pub cert: SignedCert,
     pub mesh_id: MeshId,
+    /// Connexion au relais d'un AUTRE mesh (Contrats v35 E) : l'accord de fédération qui sert de preuve ; `cert` est alors le
+    /// certificat de CE nœud dans son propre mesh et `mesh_id` celui du mesh du relais.
+    pub proof: Option<mesh_core::federation::SignedAgreement>,
 }
 
 impl WssClient {
@@ -259,7 +265,10 @@ async fn pump<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let hello = build_hello(&p.identity, &p.cert, &p.mesh_id, mesh_core::now_secs())?;
+    let hello = match &p.proof {
+        Some(ag) => build_hello_foreign(&p.identity, &p.cert, &p.mesh_id, mesh_core::now_secs(), ag)?,
+        None => build_hello(&p.identity, &p.cert, &p.mesh_id, mesh_core::now_secs())?,
+    };
     ws.send(Message::Binary(hello.into())).await?;
     match tokio::time::timeout(Duration::from_secs(5), ws.next()).await? {
         Some(Ok(Message::Binary(b))) if &b[..] == b"OK" => {}

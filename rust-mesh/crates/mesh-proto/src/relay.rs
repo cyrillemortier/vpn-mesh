@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use mesh_core::federation::SignedAgreement;
 use mesh_core::{ByteBuf, MeshId, Sig64, SignedCert, from_cbor, to_cbor};
 use mesh_crypto::DeviceIdentity;
 use serde::{Deserialize, Serialize};
@@ -9,7 +10,7 @@ use serde::{Deserialize, Serialize};
 /// Contexte de signature du défi (distinct de tous les autres contextes).
 pub const RELAY_CTX: &[u8] = b"rust-mesh/relay-auth/v1\0";
 /// Taille maximale du premier message.
-pub const MAX_HELLO_BYTES: usize = 4096;
+pub const MAX_HELLO_BYTES: usize = 8192;
 /// Charge utile maximale d'une trame (un paquet WireGuard tient dans un MTU).
 pub const MAX_PAYLOAD: usize = 2048;
 pub const NODE_ID_LEN: usize = 16;
@@ -24,6 +25,10 @@ pub struct ClientHello {
     pub ts: u64,
     pub nonce: ByteBuf,
     pub sig: Sig64,
+    /// Preuve d'un pair d'un AUTRE mesh (Contrats v35 E) : l'accord de fédération signé des deux côtés. Absente pour un membre du
+    /// mesh du relais (clients antérieurs inchangés) ; un relais antérieur ignore le champ et refuse le certificat étranger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agreement: Option<SignedAgreement>,
 }
 
 pub fn challenge_bytes(mesh_id: &MeshId, ts: u64, nonce: &[u8]) -> Vec<u8> {
@@ -38,7 +43,21 @@ pub fn challenge_bytes(mesh_id: &MeshId, ts: u64, nonce: &[u8]) -> Vec<u8> {
 pub fn build_hello(identity: &DeviceIdentity, cert: &SignedCert, mesh_id: &MeshId, ts: u64) -> mesh_core::Result<Vec<u8>> {
     let nonce = mesh_core::random_bytes::<16>()?.to_vec();
     let sig = identity.sign(RELAY_CTX, &challenge_bytes(mesh_id, ts, &nonce));
-    to_cbor(&ClientHello { cert: cert.clone(), ts, nonce: ByteBuf(nonce), sig })
+    to_cbor(&ClientHello { cert: cert.clone(), ts, nonce: ByteBuf(nonce), sig, agreement: None })
+}
+
+/// Premier message d'un pair d'un autre mesh : son certificat (signé par SON autorité), l'accord et le défi signé, lié à
+/// l'identifiant du mesh du relais (`relay_mesh_id`).
+pub fn build_hello_foreign(
+    identity: &DeviceIdentity,
+    cert: &SignedCert,
+    relay_mesh_id: &MeshId,
+    ts: u64,
+    agreement: &SignedAgreement,
+) -> mesh_core::Result<Vec<u8>> {
+    let nonce = mesh_core::random_bytes::<16>()?.to_vec();
+    let sig = identity.sign(RELAY_CTX, &challenge_bytes(relay_mesh_id, ts, &nonce));
+    to_cbor(&ClientHello { cert: cert.clone(), ts, nonce: ByteBuf(nonce), sig, agreement: Some(agreement.clone()) })
 }
 
 /// Décode un premier message (taille déjà contrôlée par l'appelant).
@@ -51,6 +70,63 @@ mod tests {
     use super::*;
     use crate::{RelayFrame, encode_relay_frame, open_relay_frame};
     use mesh_core::NodeId;
+
+    /// Compatibilité (Contrats v35 E) : un client antérieur (sans accord) se décode ; l'accord est facultatif et absent de
+    /// l'encodage d'un membre ; un relais antérieur (structure sans ce champ) lit encore le message d'un pair étranger.
+    #[test]
+    fn client_hello_accord_facultatif() {
+        #[derive(Serialize, Deserialize)]
+        struct OldHello {
+            cert: SignedCert,
+            ts: u64,
+            nonce: ByteBuf,
+            sig: Sig64,
+        }
+        let id = DeviceIdentity::generate().unwrap();
+        let cert = SignedCert { body: ByteBuf(vec![1]), signature: Sig64([0; 64]) };
+        let mesh = MeshId([7; 16]);
+        let member = build_hello(&id, &cert, &mesh, 5).unwrap();
+        assert!(decode_hello(&member).unwrap().agreement.is_none());
+        assert!(!member.windows(9).any(|w| w == b"agreement"));
+        let old: OldHello = from_cbor(&member).unwrap();
+        assert_eq!(old.ts, 5);
+        let ag = SignedAgreement {
+            agreement: mesh_core::federation::FederationAgreement {
+                serial: 1,
+                a: mesh_core::federation::MeshRef {
+                    mesh_id: mesh,
+                    name: "a".into(),
+                    authority_key: mesh_core::Key32([1; 32]),
+                    ipv4_range: "10.70.0.0/16".parse().unwrap(),
+                    ula_prefix: "fd00:1::/48".parse().unwrap(),
+                    seeds: vec![],
+                    relay_url: String::new(),
+                },
+                b: mesh_core::federation::MeshRef {
+                    mesh_id: MeshId([8; 16]),
+                    name: "b".into(),
+                    authority_key: mesh_core::Key32([2; 32]),
+                    ipv4_range: "10.71.0.0/16".parse().unwrap(),
+                    ula_prefix: "fd00:2::/48".parse().unwrap(),
+                    seeds: vec![],
+                    relay_url: String::new(),
+                },
+                exports_a: Default::default(),
+                exports_b: Default::default(),
+                not_before: 1,
+                not_after: 2,
+                signed_by_a: None,
+                signed_by_b: None,
+            },
+            sig_a: None,
+            sig_b: None,
+        };
+        let foreign = build_hello_foreign(&id, &cert, &mesh, 5, &ag).unwrap();
+        assert!(decode_hello(&foreign).unwrap().agreement.is_some());
+        let old: OldHello = from_cbor(&foreign).unwrap();
+        assert_eq!(old.ts, 5, "un relais antérieur ignore l'accord (puis refuse le certificat étranger)");
+        assert!(foreign.len() < MAX_HELLO_BYTES);
+    }
 
     #[test]
     fn relay_frame_fail_fast() {

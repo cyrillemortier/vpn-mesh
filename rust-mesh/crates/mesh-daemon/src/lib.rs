@@ -1547,6 +1547,9 @@ impl mesh_dataplane::RelayOut for HubOut {
     fn attached(&self) -> Vec<mesh_core::NodeId> {
         self.0.attached_nodes()
     }
+    fn set_federation(&self, view: Arc<mesh_dataplane::fedlink::FedView>) {
+        self.0.set_federation(view);
+    }
 }
 
 #[cfg(test)]

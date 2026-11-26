@@ -9,7 +9,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use ipnet::{Ipv4Net, Ipv6Net};
 use mesh_core::federation::{Exports, FederationState, MeshRef};
-use mesh_core::{Key32, MemberCert, MeshId, RevocationList};
+use mesh_core::federation::SignedAgreement;
+use mesh_core::{Key32, MemberCert, MeshId, RevocationList, SignedCert};
 use mesh_crypto::federation::{AgreementStatus, agreement_status, local_side};
 
 /// Accord actif vu depuis le mesh local.
@@ -22,6 +23,8 @@ pub struct Link {
     pub exports_in: Exports,
     /// Ce que nous exportons vers lui.
     pub exports_out: Exports,
+    /// URL du relais WSS de NOTRE côté dans l'accord (Contrats v35 E) : vide, ce mesh n'héberge pas de relais pour ce voisin.
+    pub own_relay_url: String,
 }
 
 impl Link {
@@ -43,7 +46,15 @@ pub fn links(state: &FederationState, me: &MeshId, my_key: &Key32, now: u64) -> 
         }
         let Some(peer) = ag.peer_of(me) else { continue };
         let (out, inn) = if &ag.a.mesh_id == me { (&ag.exports_a, &ag.exports_b) } else { (&ag.exports_b, &ag.exports_a) };
-        let l = Link { peer: peer.clone(), serial: ag.serial, not_after: ag.not_after, exports_in: inn.clone(), exports_out: out.clone() };
+        let own = if &ag.a.mesh_id == me { &ag.a } else { &ag.b };
+        let l = Link {
+            peer: peer.clone(),
+            serial: ag.serial,
+            not_after: ag.not_after,
+            exports_in: inn.clone(),
+            exports_out: out.clone(),
+            own_relay_url: own.relay_url.clone(),
+        };
         match v.iter().position(|o| o.peer.mesh_id == l.peer.mesh_id) {
             Some(i) if v[i].serial >= l.serial => {}
             Some(i) => v[i] = l,
@@ -54,6 +65,88 @@ pub fn links(state: &FederationState, me: &MeshId, my_key: &Key32, now: u64) -> 
     let keys: Vec<Key32> = v.iter().map(|l| l.peer.authority_key).collect();
     v.retain(|l| keys.iter().filter(|k| **k == l.peer.authority_key).count() == 1);
     v
+}
+
+/// Pourquoi le relais refuse un pair d'un autre mesh (Contrats v35 E).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelayRefusal {
+    /// Pas d'accord actif avec ce mesh sur ce relais (absent, révoqué, expiré, autre numéro) ou relais non offert dans l'accord.
+    NoAgreement,
+    /// Accord présenté invalide (signatures, forme) ou différent de l'accord actif.
+    BadAgreement,
+    /// Certificat non signé par l'autorité de l'accord, ou expiré.
+    BadCert,
+    /// Liste de révocation du mesh du pair inconnue : on ne peut pas prouver qu'il n'est pas révoqué.
+    NoCrl,
+    Revoked,
+    NotExported,
+}
+
+/// Vue de la fédération publiée par le moteur au relais WSS de CE nœud (Contrats v35 E) : accords actifs, listes de révocation
+/// des voisins et nœuds locaux exportés vers chacun. Le relais ne se fie qu'à cette vue (jamais à ce que le client affirme).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FedView {
+    pub own_mesh: Option<MeshId>,
+    pub own_key: Option<Key32>,
+    pub links: Vec<Link>,
+    /// Dernière liste de révocation connue de chaque mesh voisin.
+    pub crls: Vec<(MeshId, RevocationList)>,
+    /// Nœuds de CE mesh que l'accord exporte vers chaque voisin (par accord actif).
+    pub exported: Vec<(MeshId, std::collections::BTreeSet<mesh_core::NodeId>)>,
+}
+
+impl FedView {
+    fn link(&self, mesh: &MeshId) -> Option<&Link> {
+        self.links.iter().find(|l| &l.peer.mesh_id == mesh)
+    }
+
+    /// Admission d'un pair étranger au relais : accord présenté valide (deux signatures, période) ET identique à l'accord actif
+    /// connu du relais (donc non révoqué), accord offrant un relais pour ce voisin, certificat vérifié avec la clé d'autorité de
+    /// l'accord (jamais celle du mesh local), liste de révocation du voisin connue et ne citant pas le nœud, nœud exporté vers
+    /// nous. Ordre : du moins coûteux au plus coûteux. Le défi signé par le nœud reste à vérifier par l'appelant.
+    pub fn admit_relay(&self, ag: &SignedAgreement, cert: &SignedCert, now: u64) -> Result<MemberCert, RelayRefusal> {
+        let (Some(me), Some(my_key)) = (self.own_mesh, self.own_key) else { return Err(RelayRefusal::NoAgreement) };
+        mesh_crypto::federation::local_side(&ag.agreement, &me, &my_key).ok_or(RelayRefusal::BadAgreement)?;
+        let peer = ag.agreement.peer_of(&me).ok_or(RelayRefusal::BadAgreement)?;
+        let l = self.link(&peer.mesh_id).ok_or(RelayRefusal::NoAgreement)?;
+        if l.own_relay_url.is_empty() {
+            return Err(RelayRefusal::NoAgreement);
+        }
+        if l.serial != ag.agreement.serial || l.not_after != ag.agreement.not_after || l.peer != *peer {
+            return Err(RelayRefusal::BadAgreement);
+        }
+        mesh_crypto::federation::verify_agreement(ag, Some(now)).map_err(|_| RelayRefusal::BadAgreement)?;
+        let cert = mesh_crypto::verify_cert(&l.peer.authority_key, &l.peer.mesh_id, cert, now).map_err(|_| RelayRefusal::BadCert)?;
+        self.recheck(l, &cert)?;
+        Ok(cert)
+    }
+
+    fn recheck(&self, l: &Link, cert: &MemberCert) -> Result<(), RelayRefusal> {
+        let crl = self.crls.iter().find(|(m, _)| *m == l.peer.mesh_id).map(|(_, c)| c).ok_or(RelayRefusal::NoCrl)?;
+        match admit(l, Some(crl), cert) {
+            Ok(()) => Ok(()),
+            Err(Refusal::NoCrl) => Err(RelayRefusal::NoCrl),
+            Err(Refusal::Revoked) => Err(RelayRefusal::Revoked),
+            Err(Refusal::OutOfRange) => Err(RelayRefusal::BadCert),
+            Err(Refusal::NotExported) => Err(RelayRefusal::NotExported),
+        }
+    }
+
+    /// Un pair admis le reste-t-il ? (accord toujours actif, nœud ni révoqué ni retiré de l'export) : vérifié chaque seconde par
+    /// le relais et sur chaque trame ; sinon la session est coupée.
+    pub fn still_admitted(&self, mesh: &MeshId, cert: &MemberCert, serial: u64) -> bool {
+        self.link(mesh).is_some_and(|l| !l.own_relay_url.is_empty() && l.serial == serial && self.recheck(l, cert).is_ok())
+    }
+
+    /// Une trame d'un pair du mesh `mesh` peut-elle atteindre le nœud local `dest` ? Seuls les nœuds exportés (jamais un autre).
+    pub fn may_reach(&self, mesh: &MeshId, dest: &mesh_core::NodeId) -> bool {
+        self.exported.iter().any(|(m, s)| m == mesh && s.contains(dest))
+    }
+
+    /// Un nœud local `src` peut-il envoyer une trame à un pair du mesh `mesh` ? Seulement s'il est exporté vers ce mesh.
+    pub fn may_send(&self, mesh: &MeshId, src: &mesh_core::NodeId) -> bool {
+        self.may_reach(mesh, src)
+    }
 }
 
 /// Points d'entrée des meshes voisins à résoudre (hôte:port), partagés entre le moteur et la tâche de résolution.
@@ -210,7 +303,7 @@ mod tests {
 
     fn mref(seed: u8, name: &str, v4: &str, ula: &str) -> (MeshRef, DeviceIdentity) {
         let id = DeviceIdentity::from_seed([seed; 32]);
-        (MeshRef { mesh_id: MeshId([seed; 16]), name: name.into(), authority_key: id.public(), ipv4_range: v4.parse().unwrap(), ula_prefix: ula.parse().unwrap(), seeds: vec![] }, id)
+        (MeshRef { mesh_id: MeshId([seed; 16]), name: name.into(), authority_key: id.public(), ipv4_range: v4.parse().unwrap(), ula_prefix: ula.parse().unwrap(), seeds: vec![], relay_url: String::new() }, id)
     }
 
     pub fn signed(a: &(MeshRef, DeviceIdentity), b: &(MeshRef, DeviceIdentity), ea: Exports, eb: Exports, nb: u64, na: u64) -> SignedAgreement {
