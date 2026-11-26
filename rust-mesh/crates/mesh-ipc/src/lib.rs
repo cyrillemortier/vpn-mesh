@@ -101,6 +101,15 @@ pub enum Request {
         #[serde(default)]
         write: Option<bool>,
     },
+    /// Accès SSH par le mesh (Contrats v29) : `on`/`off` (capacité `ssh`, serveur SSH du système), port du serveur, liste d'accès
+    /// élargi (`allow`, remplace l'existante). Persistant ; le démon redémarre le moteur s'il tourne. L'état vient du statut.
+    ShareSsh {
+        on: bool,
+        #[serde(default)]
+        port: Option<u16>,
+        #[serde(default)]
+        allow: Option<Vec<String>>,
+    },
     /// Autorité : accorde (ou retire) un rôle (`exit`, `dns`, `invite`) à un nœud ; effectif à son prochain renouvellement.
     Grant {
         target: String,

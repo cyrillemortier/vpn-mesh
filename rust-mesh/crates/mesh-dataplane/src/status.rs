@@ -58,6 +58,11 @@ pub struct Status {
     /// Capacités offertes par CE nœud (Contrats v28), propriétaire de son certificat.
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// Capacité `ssh` de CE nœud (Contrats v29) : port du serveur SSH du système et clé d'hôte publique annoncée.
+    #[serde(default)]
+    pub ssh_port: Option<u16>,
+    #[serde(default)]
+    pub ssh_host_key: Option<String>,
     #[serde(default)]
     pub owner: Option<String>,
     #[serde(default)]
@@ -211,6 +216,11 @@ pub struct PeerStatus {
     /// Capacités annoncées par le pair (Contrats v28) : `files`, …
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// Port SSH et clé d'hôte publique annoncés par le pair (Contrats v29).
+    #[serde(default)]
+    pub ssh_port: Option<u16>,
+    #[serde(default)]
+    pub ssh_host_key: Option<String>,
     /// Propriétaire humain du pair (certificat, Contrats v4) : sert aux services entre appareils (même propriétaire).
     #[serde(default)]
     pub owner: Option<String>,

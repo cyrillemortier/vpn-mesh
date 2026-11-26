@@ -79,6 +79,8 @@ class PeerSample(
     val wirePath: String = "",
     /** Aucun signe de vie depuis plus de 10 minutes (Contrats v10) : grisé, non compté parmi les pairs joignables. */
     val offline: Boolean = false,
+    /** Port SSH annoncé quand le pair offre la capacité `ssh` (Contrats v29) ; `null` sinon. */
+    val sshPort: Int? = null,
 ) {
     val path: PathKind get() = PathKind.of(endpoint, state, handshakeSecs, wirePath)
 }
@@ -341,6 +343,9 @@ object TrafficMonitor {
         rxBytes = o.optLong("rx_bytes"),
         wirePath = o.optString("path"),
         offline = o.optBoolean("offline", false),
+        sshPort = o.optJSONArray("capabilities")?.let { caps ->
+            if ((0 until caps.length()).any { caps.optString(it) == "ssh" }) (if (o.isNull("ssh_port")) 22 else o.optInt("ssh_port", 22)) else null
+        },
     )
 
     // ------------------------------------------------------------ réseau sous-jacent

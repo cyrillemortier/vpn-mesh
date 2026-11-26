@@ -255,7 +255,8 @@ impl Rx<'_> {
             match g.decapsulate(Some(src.ip()), d, &mut self.outs[kk][OFF..]) {
                 TunnResult::WriteToTunnelV4(p, sip) => {
                     authed = Some(pi);
-                    if ip_allowed(&table.peers[pi].allowed, sip) {
+                    // Contrats v29 : SSH de ce nœud réservé aux pairs autorisés (paquet abandonné sinon).
+                    if ip_allowed(&table.peers[pi].allowed, sip) && !table.ssh_denied(pi, p) {
                         let m = p.len();
                         self.outs[kk].truncate(OFF + m);
                         self.k += 1;
@@ -264,7 +265,7 @@ impl Rx<'_> {
                 TunnResult::WriteToTunnelV6(p, sip) => {
                     authed = Some(pi);
                     // Anti-usurpation IPv6 (Contrats v21) : seule source admise, l'IPv6 déduite du certificat du pair.
-                    if table.peers[pi].ip6 == Some(sip) {
+                    if table.peers[pi].ip6 == Some(sip) && !table.ssh_denied(pi, p) {
                         let m = p.len();
                         self.outs[kk].truncate(OFF + m);
                         self.k += 1;

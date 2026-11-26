@@ -48,6 +48,8 @@ pub struct PeerDto {
     pub nat_type: mesh_dataplane::nat::NatKind,
     /// Capacités annoncées par le pair (Contrats v28) : `files`, …
     pub capabilities: Vec<String>,
+    /// Port SSH annoncé par le pair (capacité `ssh`, Contrats v29).
+    pub ssh_port: Option<u16>,
 }
 
 #[derive(Serialize)]
@@ -94,6 +96,9 @@ pub struct StatusDto {
     pub dns_use_shared: bool,
     /// Capacités offertes par CE nœud (Contrats v28).
     pub capabilities: Vec<String>,
+    /// Port SSH annoncé par CE nœud (capacité `ssh`, Contrats v29) et empreinte de sa clé d'hôte publique.
+    pub ssh_port: Option<u16>,
+    pub ssh_fingerprint: Option<String>,
 }
 
 pub use mesh_dataplane::path_kind;
@@ -130,6 +135,8 @@ pub fn to_dto(s: &Status) -> StatusDto {
         dns_share_own: s.dns_share_own.clone(),
         dns_use_shared: s.dns_use_shared,
         capabilities: s.capabilities.clone(),
+        ssh_port: s.ssh_port,
+        ssh_fingerprint: s.ssh_host_key.as_deref().and_then(|k| mesh_proto::ssh::SshHostKey::parse(k).ok()).map(|k| k.fingerprint()),
         peers: s
             .peers
             .iter()
@@ -150,6 +157,7 @@ pub fn to_dto(s: &Status) -> StatusDto {
                 last_seen_secs: p.last_seen_secs,
                 nat_type: p.nat,
                 capabilities: p.capabilities.clone(),
+                ssh_port: p.ssh_port,
             })
             .collect(),
     }
@@ -286,14 +294,19 @@ mod tests {
     #[test]
     fn dto_expose_les_capacites() {
         let s = Status {
-            capabilities: vec!["files".into()],
-            peers: vec![mesh_dataplane::PeerStatus { name: "tel".into(), capabilities: vec!["files".into()], ..Default::default() }, mesh_dataplane::PeerStatus::default()],
+            capabilities: vec!["files".into(), "ssh".into()],
+            ssh_port: Some(2222),
+            ssh_host_key: Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f".into()),
+            peers: vec![mesh_dataplane::PeerStatus { name: "tel".into(), capabilities: vec!["files".into(), "ssh".into()], ssh_port: Some(22), ..Default::default() }, mesh_dataplane::PeerStatus::default()],
             ..Default::default()
         };
         let v = serde_json::to_value(to_dto(&s)).unwrap();
-        assert_eq!(v["capabilities"], serde_json::json!(["files"]));
-        assert_eq!(v["peers"][0]["capabilities"], serde_json::json!(["files"]));
+        assert_eq!(v["capabilities"], serde_json::json!(["files", "ssh"]));
+        assert_eq!(v["peers"][0]["capabilities"], serde_json::json!(["files", "ssh"]));
         assert_eq!(v["peers"][1]["capabilities"], serde_json::json!([]));
+        // Contrats v29 : port SSH et empreinte (jamais la clé complète, ni rien de privé)
+        assert_eq!((&v["ssh_port"], &v["peers"][0]["ssh_port"], &v["peers"][1]["ssh_port"]), (&serde_json::json!(2222), &serde_json::json!(22), &serde_json::Value::Null));
+        assert!(v["ssh_fingerprint"].as_str().unwrap().starts_with("SHA256:"));
     }
 
     async fn run(cidr: &str) -> (SocketAddr, watch::Sender<bool>, watch::Sender<Status>) {

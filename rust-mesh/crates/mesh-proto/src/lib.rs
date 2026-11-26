@@ -10,6 +10,7 @@
 //! transporte son certificat de membre signé par l'autorité du mesh.
 
 pub mod relay;
+pub mod ssh;
 use std::net::SocketAddr;
 
 use mesh_core::{
@@ -200,10 +201,18 @@ pub struct Hello {
     /// assaini à la réception (`sanitize_capabilities`). Absent chez les nœuds <= 0.8.0.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
+    /// Port SSH local de l'émetteur, annoncé avec la capacité `ssh` (Contrats v29). Absent chez les nœuds <= 0.8.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_port: Option<u16>,
+    /// Clé d'hôte SSH PUBLIQUE de l'émetteur (`ssh-ed25519 AAAA…`, Contrats v29) : sert à générer des `known_hosts`. Assainie à la réception.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_host_key: Option<String>,
 }
 
 /// Capacité « partage de fichiers » (Contrats v28).
 pub const CAP_FILES: &str = "files";
+/// Capacité « accès SSH » (Contrats v29).
+pub const CAP_SSH: &str = "ssh";
 
 /// Nombre maximal de capacités retenues et longueur maximale d'un nom (un Hello est signé, mais pas de confiance aveugle).
 const MAX_CAPABILITIES: usize = 16;
@@ -687,6 +696,8 @@ mod tests {
             nat: None,
             dns_share: Vec::new(),
             capabilities: Vec::new(),
+            ssh_port: None,
+            ssh_host_key: None,
         })
     }
 
@@ -847,6 +858,42 @@ mod tests {
         assert_eq!(open(&pkt, &mesh, 1_000_500).unwrap().hello.capabilities, vec!["files".to_string()]);
         h.capabilities.clear();
         assert!(!String::from_utf8_lossy(&to_cbor(&h).unwrap()).contains("capabilities"));
+    }
+
+    /// Contrats v29 : `ssh_port` et `ssh_host_key` voyagent dans le Hello ; un nœud 0.8.0 (et un Hello 0.8.0) s'en passent.
+    #[test]
+    fn hello_ssh_compatible() {
+        #[derive(Serialize, Deserialize)]
+        struct HelloV080 {
+            cert: SignedCert,
+            reply: bool,
+            observed_addr: Option<SocketAddr>,
+            local_endpoints: Vec<SocketAddr>,
+            hints: Vec<PeerHint>,
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            capabilities: Vec<String>,
+        }
+        let (_a, mesh, node, cert, id) = setup();
+        let Message::Hello(mut h) = hello(cert) else { unreachable!() };
+        assert!(!String::from_utf8_lossy(&to_cbor(&h).unwrap()).contains("ssh_"), "champs vides non émis");
+        h.capabilities = vec![CAP_SSH.to_string()];
+        h.ssh_port = Some(2222);
+        h.ssh_host_key = Some(ssh::SshHostKey::parse(&format!("{}\n", {
+            let mut b = Vec::new();
+            b.extend_from_slice(&11u32.to_be_bytes());
+            b.extend_from_slice(b"ssh-ed25519");
+            b.extend_from_slice(&32u32.to_be_bytes());
+            b.extend([9u8; 32]);
+            use base64::Engine as _;
+            format!("ssh-ed25519 {}", base64::engine::general_purpose::STANDARD.encode(b))
+        })).unwrap().line());
+        let old: HelloV080 = from_cbor(&to_cbor(&h).unwrap()).expect("0.8.0 ignore ssh_*");
+        assert_eq!(old.capabilities, vec!["ssh".to_string()]);
+        let back: Hello = from_cbor(&to_cbor(&old).unwrap()).unwrap();
+        assert_eq!((back.ssh_port, back.ssh_host_key), (None, None), "Hello ancien : pas de SSH");
+        let pkt = encode_hello(&node, id, 1_000_000, h.clone()).unwrap();
+        let got = open(&pkt, &mesh, 1_000_500).unwrap().hello;
+        assert_eq!((got.ssh_port, got.ssh_host_key.clone()), (Some(2222), h.ssh_host_key.clone()));
     }
 
     #[test]

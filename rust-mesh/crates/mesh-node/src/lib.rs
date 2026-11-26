@@ -141,6 +141,42 @@ pub struct CapabilitiesConfig {
     /// Taille maximale d'un dépôt, en octets (défaut : 2 Gio).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files_max_bytes: Option<u64>,
+    /// Offre l'accès SSH par le mesh (Contrats v29, défaut : non) : s'appuie sur le serveur SSH du SYSTÈME ; le moteur filtre
+    /// l'accès à son port depuis l'interface mesh. Annoncé dans le Hello (`ssh`).
+    #[serde(default)]
+    pub ssh: bool,
+    /// Port du serveur SSH du système (défaut 22).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_port: Option<u16>,
+    /// Accès SSH élargi : noms de nœuds (insensible à la casse), `*` = tout membre. Par défaut, seuls les nœuds du MÊME propriétaire.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ssh_allow: Vec<String>,
+    /// Fichier de clé d'hôte PUBLIQUE (`.pub`) à annoncer (défaut : `/etc/ssh/ssh_host_ed25519_key.pub`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_host_key: Option<String>,
+}
+
+/// Fichier de clé d'hôte publique par défaut du serveur SSH du système.
+pub fn default_ssh_host_key_path() -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into())).join("ssh").join("ssh_host_ed25519_key.pub")
+    } else {
+        PathBuf::from("/etc/ssh/ssh_host_ed25519_key.pub")
+    }
+}
+
+/// Lit la clé d'hôte PUBLIQUE ed25519 d'un fichier `.pub` (jamais une clé privée : nom en `.pub` exigé, taille bornée, contenu analysé
+/// strictement par `mesh_proto::ssh`). Renvoie la forme canonique `ssh-ed25519 AAAA…`.
+pub fn read_ssh_host_key(path: &Path) -> Result<String> {
+    use std::io::Read;
+    if path.extension().and_then(|e| e.to_str()) != Some("pub") {
+        bail!("{} : seule une clé PUBLIQUE (fichier .pub) peut être lue", path.display());
+    }
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(mesh_proto::ssh::MAX_KEY_FILE as u64 + 1).read_to_string(&mut text))
+        .with_context(|| format!("lecture de {}", path.display()))?;
+    Ok(mesh_proto::ssh::SshHostKey::parse(&text).with_context(|| path.display().to_string())?.line())
 }
 
 impl CapabilitiesConfig {
@@ -1471,6 +1507,24 @@ pub fn set_files_share(dir: &Path, on: bool, share_dir: Option<String>, allow: O
     Ok(cfg.capabilities)
 }
 
+/// Active ou coupe l'accès SSH par le mesh (`node.toml` `[capabilities]`, Contrats v29). `port` : port du serveur SSH du système,
+/// `allow` : remplace la liste d'accès élargi. Pris en compte au prochain démarrage du moteur.
+pub fn set_ssh_share(dir: &Path, on: bool, port: Option<u16>, allow: Option<Vec<String>>) -> Result<CapabilitiesConfig> {
+    if port == Some(0) {
+        bail!("port SSH invalide : 0");
+    }
+    let cfg = update_node_config(dir, |c| {
+        c.capabilities.ssh = on;
+        if let Some(p) = port {
+            c.capabilities.ssh_port = (p != mesh_proto::ssh::DEFAULT_SSH_PORT).then_some(p);
+        }
+        if let Some(a) = allow {
+            c.capabilities.ssh_allow = a;
+        }
+    })?;
+    Ok(cfg.capabilities)
+}
+
 /// Active ou coupe le DNS du mesh sur cet appareil (`node.toml` `dns`) ; `suffix` : `Some(None)` efface le suffixe imposé.
 /// Pris en compte au prochain démarrage du démon.
 pub fn set_dns(dir: &Path, on: bool, suffix: Option<Option<String>>) -> Result<()> {
@@ -1873,6 +1927,7 @@ impl LoadedNode {
             dns: self.dns_config(),
             ipv6: self.config.ipv6,
             capabilities: self.capabilities(),
+            ssh: self.ssh_config(),
         }
     }
 
@@ -1916,6 +1971,28 @@ impl LoadedNode {
             v.push(mesh_proto::CAP_FILES.to_string());
         }
         v
+    }
+
+    /// Capacité SSH (Contrats v29) : `None` si `[capabilities] ssh = false`. La clé d'hôte publique est lue ici ; si elle est
+    /// illisible, la capacité reste annoncée (et filtrée) sans clé : `mesh ssh known-hosts` ignorera ce nœud.
+    pub fn ssh_config(&self) -> Option<mesh_dataplane::SshConfig> {
+        let c = &self.config.capabilities;
+        if !c.ssh {
+            return None;
+        }
+        let path = c.ssh_host_key.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(default_ssh_host_key_path);
+        let host_key = match read_ssh_host_key(&path) {
+            Ok(k) => Some(k),
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "clé d'hôte SSH publique indisponible : annoncée sans clé");
+                None
+            }
+        };
+        Some(mesh_dataplane::SshConfig {
+            port: c.ssh_port.filter(|p| *p != 0).unwrap_or(mesh_proto::ssh::DEFAULT_SSH_PORT),
+            host_key,
+            allow: c.ssh_allow.clone(),
+        })
     }
 
     /// Dossier partagé effectif : `share_dir` de `node.toml`, sinon `<dossier d'état>/partage`.
@@ -3104,6 +3181,39 @@ mod tests {
         let legacy: String = text.lines().take_while(|l| !l.starts_with("[capabilities]")).map(|l| format!("{l}\n")).collect();
         std::fs::write(b.join(NODE_FILE), legacy).unwrap();
         assert!(load(&b).unwrap().capabilities().is_empty(), "node.toml 0.8.0 sans [capabilities]");
+
+        // capacité SSH (Contrats v29) : défaut sans SSH, opt-in persisté, clé d'hôte PUBLIQUE seulement
+        assert!(load(&b).unwrap().ssh_config().is_none() && load(&b).unwrap().engine_config(None).ssh.is_none());
+        assert!(set_ssh_share(&b, true, Some(0), None).is_err(), "port 0 refusé");
+        let pubkey = b.join("hote.pub");
+        let ligne = {
+            use base64::Engine as _;
+            let mut blob = vec![0, 0, 0, 11];
+            blob.extend_from_slice(b"ssh-ed25519");
+            blob.extend_from_slice(&[0, 0, 0, 32]);
+            blob.extend([4u8; 32]);
+            format!("ssh-ed25519 {}", base64::engine::general_purpose::STANDARD.encode(blob))
+        };
+        std::fs::write(&pubkey, format!("{ligne} root@h\n")).unwrap();
+        update_node_config(&b, |c| c.capabilities.ssh_host_key = Some(pubkey.to_string_lossy().to_string())).unwrap();
+        set_ssh_share(&b, true, Some(2222), Some(vec!["portable".into()])).unwrap();
+        let s = load(&b).unwrap().engine_config(None).ssh.expect("ssh annoncé");
+        assert_eq!((s.port, s.host_key.as_deref(), s.allow.clone()), (2222, Some(ligne.as_str()), vec!["portable".to_string()]));
+        set_ssh_share(&b, true, Some(22), None).unwrap();
+        assert_eq!(load(&b).unwrap().ssh_config().unwrap().port, 22, "port 22 : valeur par défaut, non écrite");
+        assert!(!std::fs::read_to_string(b.join(NODE_FILE)).unwrap().contains("ssh_port"));
+        // clé privée ou fichier sans `.pub` : jamais lu ; fichier absent : annoncé sans clé
+        let privee = b.join("ssh_host_ed25519_key");
+        std::fs::write(&privee, "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n").unwrap();
+        assert!(read_ssh_host_key(&privee).is_err(), "sans extension .pub : refusé sans lecture");
+        let faux = b.join("faux.pub");
+        std::fs::write(&faux, std::fs::read_to_string(&privee).unwrap()).unwrap();
+        assert!(format!("{:#}", read_ssh_host_key(&faux).unwrap_err()).contains("PRIVÉE"));
+        update_node_config(&b, |c| c.capabilities.ssh_host_key = Some(b.join("absente.pub").to_string_lossy().to_string())).unwrap();
+        assert_eq!(load(&b).unwrap().ssh_config().unwrap().host_key, None);
+        set_ssh_share(&b, false, None, None).unwrap();
+        assert!(load(&b).unwrap().ssh_config().is_none());
+        update_node_config(&b, |c| c.capabilities = CapabilitiesConfig::default()).unwrap();
 
         // rôle `exit` : accordé par l'autorité, repris au renouvellement (nouvelle série)
         assert!(!cert.roles.iter().any(|r| r == "exit"));

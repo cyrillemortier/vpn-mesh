@@ -139,19 +139,29 @@ enum Cmd {
     },
     /// Redemande tout de suite le certificat de ce nœud à l'autorité (prise en compte d'un rôle accordé)
     Renew,
-    /// Partage de fichiers de CE nœud (capacité `files`, dans le mesh seulement) : `mesh share on|off`, sans argument : état
+    /// Partage de CE nœud dans le mesh : fichiers (`mesh share on|off`) ou SSH (`mesh share ssh on|off`), sans argument : état
     Share {
-        /// `on` ou `off` ; absent : affiche l'état
+        /// `on` ou `off` (fichiers), ou `ssh` suivi de `on` ou `off` ; absent : affiche l'état
         state: Option<String>,
+        /// Avec `ssh` : `on` ou `off`
+        sub: Option<String>,
+        /// Avec `ssh` : port du serveur SSH du système (défaut 22)
+        #[arg(long)]
+        port: Option<u16>,
         /// Dossier partagé (défaut : ~/rust-mesh-partage, créé)
         #[arg(long)]
         dir: Option<PathBuf>,
-        /// Nœuds autorisés EN PLUS du même propriétaire : noms séparés par des virgules, `*` = tout membre du mesh (`--allow ''` : aucun)
+        /// Nœuds autorisés EN PLUS du même propriétaire (fichiers, ou SSH avec `ssh`) : noms séparés par des virgules, `*` = tout membre du mesh (`--allow ''` : aucun)
         #[arg(long)]
         allow: Option<String>,
         /// Autorise les pairs à supprimer des fichiers du dossier partagé
         #[arg(long)]
         write: Option<bool>,
+    },
+    /// SSH vers les nœuds du mesh sans gérer de clés d'hôte : `mesh ssh known-hosts`, `mesh ssh [utilisateur@]<nœud> [-- args ssh]`
+    Ssh {
+        #[command(subcommand)]
+        cmd: SshCmd,
     },
     /// Fichiers des autres appareils du mesh : `ls <nœud>[:/chemin]`, `get <nœud>:<chemin> [dest]`, `put <fichier> <nœud>[:/chemin]`
     Files {
@@ -216,6 +226,15 @@ enum DnsCmd {
         /// `on` ou `off`
         state: String,
     },
+}
+
+#[derive(Subcommand)]
+enum SshCmd {
+    /// Écrit sur la sortie standard les lignes `known_hosts` des nœuds qui annoncent la capacité `ssh` (clés publiques du mesh)
+    KnownHosts,
+    /// `mesh ssh [utilisateur@]<nœud> [-- args ssh]` : lance `ssh` vers l'IP mesh du nœud, avec les clés d'hôte du mesh
+    #[command(external_subcommand)]
+    Connect(Vec<String>),
 }
 
 #[derive(Subcommand)]
@@ -499,7 +518,12 @@ fn run(cli: Cli) -> Result<()> {
             eprintln!("Renouvellement demandé (suivre les journaux du démon ; `mesh show` affiche les rôles).");
             Ok(())
         }
-        Cmd::Share { state, dir, allow, write } => share_cmd(&ep, state, dir, allow, write),
+        Cmd::Share { state, sub, port, dir, allow, write } => match state.as_deref() {
+            Some("ssh") => share_ssh_cmd(&ep, sub, port, allow),
+            _ if sub.is_some() || port.is_some() => bail!("usage : `mesh share on|off` (fichiers) ou `mesh share ssh on|off [--port N]`"),
+            _ => share_cmd(&ep, state, dir, allow, write),
+        },
+        Cmd::Ssh { cmd } => ssh_cmd(&ep, cmd),
         Cmd::Files { cmd } => files_cmd(&ep, cmd),
         Cmd::Exit { cmd } => exit_cmd(&ep, cmd),
         Cmd::Dns { cmd } => dns_cmd(&ep, cmd),
@@ -960,6 +984,162 @@ fn share_cmd(ep: &str, state: Option<String>, dir: Option<PathBuf>, allow: Optio
     Ok(())
 }
 
+fn share_ssh_cmd(ep: &str, sub: Option<String>, port: Option<u16>, allow: Option<String>) -> Result<()> {
+    let on = match sub.as_deref() {
+        None => {
+            let ds = ipc(ep, Request::Status)?.status.context("réponse sans statut")?;
+            match ds.mesh.as_ref().filter(|m| m.capabilities.iter().any(|c| c == "ssh")) {
+                Some(m) => println!(
+                    "SSH par le mesh : actif, port {}{} (`mesh share ssh off` pour l'arrêter)",
+                    m.ssh_port.unwrap_or(22),
+                    m.ssh_host_key.as_deref().and_then(|k| mesh_proto::ssh::SshHostKey::parse(k).ok()).map(|k| format!(", clé d'hôte {}", k.fingerprint())).unwrap_or_else(|| ", SANS clé d'hôte lisible (voir `ssh_host_key` de node.toml)".into())
+                ),
+                None => println!("SSH par le mesh : inactif (`mesh share ssh on` pour l'activer)"),
+            }
+            return Ok(());
+        }
+        Some("on") => true,
+        Some("off") => false,
+        Some(s) => bail!("`on` ou `off` attendu après `ssh`, pas « {s} »"),
+    };
+    if port == Some(0) {
+        bail!("port SSH invalide : 0");
+    }
+    let allow = allow.map(|a| a.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect::<Vec<_>>());
+    ipc(ep, Request::ShareSsh { on, port, allow })?;
+    if on {
+        eprintln!("SSH par le mesh activé : le serveur SSH du système (sshd) reste à lancer ; le port n'est joignable par le mesh que par les appareils du même propriétaire (ou `--allow`).");
+    } else {
+        eprintln!("SSH par le mesh désactivé.");
+    }
+    Ok(())
+}
+
+/// Nom et adresses d'un nœud qui annonce `ssh` avec sa clé d'hôte (soi-même ou un pair).
+struct SshHost {
+    name: String,
+    ip4: Option<Ipv4Addr>,
+    ip6: Option<std::net::Ipv6Addr>,
+    port: u16,
+    key: String,
+}
+
+/// Nœuds du statut (ce nœud compris) qui annoncent `ssh` et portent une clé d'hôte publique valide (forme canonique).
+fn ssh_hosts(st: &mesh_dataplane::Status) -> Vec<SshHost> {
+    let key = |k: &Option<String>| k.as_deref().and_then(mesh_proto::ssh::sanitize_host_key);
+    let mut v = Vec::new();
+    if st.capabilities.iter().any(|c| c == "ssh") && let Some(key) = key(&st.ssh_host_key) {
+        v.push(SshHost { name: st.node_name.clone(), ip4: st.mesh_ip, ip6: st.mesh_ip6, port: st.ssh_port.unwrap_or(22), key });
+    }
+    for p in &st.peers {
+        if p.capabilities.iter().any(|c| c == "ssh") && let Some(key) = key(&p.ssh_host_key) {
+            v.push(SshHost { name: p.name.clone(), ip4: p.mesh_ip, ip6: p.mesh_ip6, port: p.ssh_port.unwrap_or(22), key });
+        }
+    }
+    v
+}
+
+/// Lignes `known_hosts` : `<nom>.<suffixe>,<ip4>,<ip6> ssh-ed25519 AAAA…` (forme `[hôte]:port` si le port n'est pas 22).
+fn known_hosts_lines(st: &mesh_dataplane::Status) -> Vec<String> {
+    ssh_hosts(st)
+        .into_iter()
+        .map(|h| {
+            let mut names = vec![if st.dns_suffix.is_empty() { h.name.to_lowercase() } else { format!("{}.{}", h.name.to_lowercase(), st.dns_suffix) }];
+            names.extend(h.ip4.map(|i| i.to_string()));
+            names.extend(h.ip6.map(|i| i.to_string()));
+            let pat: Vec<String> = names.into_iter().map(|n| if h.port == 22 { n } else { format!("[{n}]:{}", h.port) }).collect();
+            format!("{} {}", pat.join(","), h.key)
+        })
+        .collect()
+}
+
+/// Arguments de `ssh` pour joindre `target` (`[utilisateur@]nœud`) : IP mesh, clés d'hôte du mesh seulement, vérification stricte.
+fn ssh_args(st: &mesh_dataplane::Status, target: &str, extra: &[String], known_hosts: &std::path::Path) -> Result<Vec<String>> {
+    let (user, node) = match target.rsplit_once('@') {
+        Some((u, n)) if !u.is_empty() => (Some(u), n),
+        _ => (None, target),
+    };
+    let node = node.strip_suffix(&format!(".{}", st.dns_suffix)).filter(|_| !st.dns_suffix.is_empty()).unwrap_or(node);
+    if node.is_empty() || node.starts_with('-') {
+        bail!("nœud invalide : « {target} »");
+    }
+    let known: Vec<SshHost> = ssh_hosts(st);
+    let host = known.iter().find(|h| h.name.eq_ignore_ascii_case(node)).with_context(|| {
+        let annonce = st.peers.iter().find(|p| p.name.eq_ignore_ascii_case(node)).map(|p| p.capabilities.iter().any(|c| c == "ssh"));
+        match annonce {
+            None if !st.node_name.eq_ignore_ascii_case(node) => format!("nœud « {node} » inconnu (`mesh status` liste les pairs)"),
+            Some(true) => format!("« {node} » annonce ssh mais sans clé d'hôte publique lisible : impossible de vérifier son identité"),
+            _ => format!("« {node} » n'offre pas SSH par le mesh (`mesh share ssh on` sur ce nœud)"),
+        }
+    })?;
+    let ip = host.ip4.map(|i| i.to_string()).or_else(|| host.ip6.map(|i| i.to_string())).with_context(|| format!("« {node} » n'a pas d'IP mesh"))?;
+    let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let mut a = vec![
+        "-o".to_string(),
+        format!("UserKnownHostsFile={}", known_hosts.display()),
+        "-o".into(),
+        format!("GlobalKnownHostsFile={null}"),
+        "-o".into(),
+        "StrictHostKeyChecking=yes".into(),
+        "-o".into(),
+        "HostKeyAlgorithms=ssh-ed25519".into(),
+    ];
+    if host.port != 22 {
+        a.extend(["-p".to_string(), host.port.to_string()]);
+    }
+    a.push(match user {
+        Some(u) => format!("{u}@{ip}"),
+        None => ip,
+    });
+    // Les arguments de l'utilisateur viennent après la destination (comportement d'ssh : options puis commande).
+    a.extend(extra.iter().cloned());
+    Ok(a)
+}
+
+fn ssh_cmd(ep: &str, cmd: SshCmd) -> Result<()> {
+    let st = || -> Result<mesh_dataplane::Status> {
+        ipc(ep, Request::Status)?.status.context("réponse sans statut")?.mesh.context("le mesh n'est pas démarré (`mesh up`)")
+    };
+    match cmd {
+        SshCmd::KnownHosts => {
+            let lines = known_hosts_lines(&st()?);
+            if lines.is_empty() {
+                eprintln!("Aucun nœud n'annonce SSH avec une clé d'hôte (`mesh share ssh on` sur le nœud concerné).");
+            }
+            for l in lines {
+                println!("{l}");
+            }
+            Ok(())
+        }
+        SshCmd::Connect(args) => {
+            let (target, rest) = args.split_first().context("usage : mesh ssh [utilisateur@]<nœud> [-- args ssh]")?;
+            let rest: Vec<String> = match rest.first().map(String::as_str) {
+                Some("--") => rest[1..].to_vec(),
+                _ => rest.to_vec(),
+            };
+            let st = st()?;
+            // Fichier known_hosts éphémère (droits 0600), supprimé à la fin de la session.
+            let path = std::env::temp_dir().join(format!("mesh-known-hosts-{}", std::process::id()));
+            let ssh_args = ssh_args(&st, target, &rest, &path)?;
+            {
+                use std::io::Write;
+                let mut o = std::fs::OpenOptions::new();
+                o.write(true).create_new(true);
+                #[cfg(unix)]
+                std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+                let mut f = o.open(&path).with_context(|| format!("création de {}", path.display()))?;
+                for l in known_hosts_lines(&st) {
+                    writeln!(f, "{l}")?;
+                }
+            }
+            let status = std::process::Command::new("ssh").args(&ssh_args).status();
+            let _ = std::fs::remove_file(&path);
+            let status = status.context("lancement de `ssh` (est-il installé ?)")?;
+            std::process::exit(status.code().unwrap_or(255));
+        }
+    }
+}
+
 /// Résout un nom de nœud en adresse du serveur de fichiers (via le statut du démon) ; refuse un pair qui n'annonce pas `files`.
 fn files_peer(ep: &str, node: &str) -> Result<std::net::SocketAddr> {
     let ds = ipc(ep, Request::Status)?.status.context("réponse sans statut")?;
@@ -1139,6 +1319,10 @@ fn status(endpoint: &str, json: bool) -> Result<()> {
     if !st.capabilities.is_empty() {
         println!("Capacités offertes : {}", st.capabilities.join(", "));
     }
+    if st.capabilities.iter().any(|c| c == "ssh") {
+        let fp = st.ssh_host_key.as_deref().and_then(|k| mesh_proto::ssh::SshHostKey::parse(k).ok()).map(|k| k.fingerprint());
+        println!("SSH  : port {}, clé d'hôte {}", st.ssh_port.unwrap_or(22), fp.as_deref().unwrap_or("indisponible"));
+    }
     if st.dns_enabled {
         println!("DNS  : <nom>.{} via {}", st.dns_suffix, st.dns_ip.map(|i| i.to_string()).unwrap_or_default());
     }
@@ -1163,7 +1347,12 @@ fn status(endpoint: &str, json: bool) -> Result<()> {
         let hs = p.last_handshake_secs.map(human_age).unwrap_or_else(|| "jamais".into());
         let state = if p.offline { "hors ligne" } else { p.state.as_str() };
         let ip6 = p.mesh_ip6.map(|i| i.to_string()).unwrap_or_else(|| "-".into());
-        let caps = if p.capabilities.is_empty() { "-".to_string() } else { p.capabilities.join(",") };
+        let caps = if p.capabilities.is_empty() {
+            "-".to_string()
+        } else {
+            // `ssh:<port>` : le port SSH annoncé (Contrats v29).
+            p.capabilities.iter().map(|c| if c == "ssh" { format!("ssh:{}", p.ssh_port.unwrap_or(22)) } else { c.clone() }).collect::<Vec<_>>().join(",")
+        };
         println!("{:<16} {:<15} {:<22} {:<12} {:<16} {:>10} {:>10}  {:<39} {}", p.name, ip, ep, state, hs, human_bytes(p.rx_bytes), human_bytes(p.tx_bytes), ip6, caps);
     }
     Ok(())
@@ -1254,6 +1443,100 @@ mod tests {
         assert!(p(&["files", "get"]).is_err());
         assert!(matches!(p(&["share", "on", "--allow", "*"]).unwrap(), Cmd::Share { state: Some(_), allow: Some(_), .. }));
         assert!(matches!(p(&["share"]).unwrap(), Cmd::Share { state: None, .. }));
+    }
+
+    fn cle_ssh(n: u8) -> String {
+        let mut blob = vec![0, 0, 0, 11];
+        blob.extend_from_slice(b"ssh-ed25519");
+        blob.extend_from_slice(&[0, 0, 0, 32]);
+        blob.extend([n; 32]);
+        let t = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut o = String::new();
+        for c in blob.chunks(3) {
+            let v = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+            for i in 0..4 {
+                if i <= c.len() { o.push(t[((v >> (18 - 6 * i)) & 63) as usize] as char) } else { o.push('=') }
+            }
+        }
+        format!("ssh-ed25519 {o}")
+    }
+
+    fn statut_ssh() -> mesh_dataplane::Status {
+        let pair = |name: &str, ip: u8, caps: &[&str], port: Option<u16>, key: Option<String>| mesh_dataplane::PeerStatus {
+            name: name.into(),
+            mesh_ip: Some(Ipv4Addr::new(10, 73, 0, ip)),
+            mesh_ip6: Some(format!("fd00::{ip}").parse().unwrap()),
+            capabilities: caps.iter().map(|c| c.to_string()).collect(),
+            ssh_port: port,
+            ssh_host_key: key,
+            ..Default::default()
+        };
+        mesh_dataplane::Status {
+            node_name: "moi".into(),
+            mesh_ip: Some(Ipv4Addr::new(10, 73, 0, 1)),
+            dns_suffix: "homelab.mesh".into(),
+            peers: vec![
+                pair("Serveur", 2, &["ssh", "files"], None, Some(format!("{} root@serveur", cle_ssh(2)))),
+                pair("alt", 3, &["ssh"], Some(2222), Some(cle_ssh(3))),
+                pair("sanscle", 4, &["ssh"], Some(22), None),
+                pair("nossh", 5, &["files"], None, Some(cle_ssh(5))),
+                pair("fausse", 6, &["ssh"], None, Some("ssh-ed25519 !!!".into())),
+            ],
+            ..Default::default()
+        }
+    }
+
+    /// Contrats v29 : `known_hosts` ne couvre que les pairs qui annoncent ssh AVEC une clé publique valide ; port non standard entre crochets.
+    #[test]
+    fn known_hosts_des_pairs_ssh() {
+        let l = known_hosts_lines(&statut_ssh());
+        assert_eq!(l.len(), 2, "{l:?}");
+        assert_eq!(l[0], format!("serveur.homelab.mesh,10.73.0.2,fd00::2 {}", cle_ssh(2)), "commentaire retiré, nom en minuscules");
+        assert_eq!(l[1], format!("[alt.homelab.mesh]:2222,[10.73.0.3]:2222,[fd00::3]:2222 {}", cle_ssh(3)));
+        let mut st = statut_ssh();
+        st.dns_suffix.clear();
+        assert!(known_hosts_lines(&st)[0].starts_with("serveur,10.73.0.2,"));
+        // ce nœud lui-même, s'il annonce ssh
+        st.capabilities = vec!["ssh".into()];
+        st.ssh_host_key = Some(cle_ssh(1));
+        assert_eq!(known_hosts_lines(&st).len(), 3);
+    }
+
+    /// Contrats v29 : `mesh ssh` vise l'IP mesh, impose le known_hosts généré et la vérification stricte ; refuse un nœud sans ssh.
+    #[test]
+    fn ssh_arguments_et_refus() {
+        let st = statut_ssh();
+        let kh = std::path::Path::new("/tmp/kh");
+        let a = ssh_args(&st, "root@serveur", &[], kh).unwrap();
+        assert_eq!(a.last().unwrap(), "root@10.73.0.2");
+        assert!(a.contains(&"UserKnownHostsFile=/tmp/kh".to_string()) && a.contains(&"StrictHostKeyChecking=yes".to_string()));
+        assert!(a.contains(&"HostKeyAlgorithms=ssh-ed25519".to_string()) && !a.contains(&"-p".to_string()));
+        let a = ssh_args(&st, "ALT.homelab.mesh", &["-L".into(), "8080:localhost:80".into()], kh).unwrap();
+        assert_eq!(&a[a.len() - 5..], ["-p", "2222", "10.73.0.3", "-L", "8080:localhost:80"]);
+        let err = |t: &str| format!("{:#}", ssh_args(&st, t, &[], kh).unwrap_err());
+        assert!(err("nossh").contains("n'offre pas SSH"));
+        assert!(err("sanscle").contains("sans clé d'hôte"));
+        assert!(err("fausse").contains("sans clé d'hôte"));
+        assert!(err("inconnu").contains("inconnu"));
+        assert!(err("-oProxyCommand=x").contains("invalide"), "pas d'injection d'option par le nom du nœud");
+    }
+
+    /// Contrats v29 : analyse de `mesh ssh …` et `mesh share ssh …`.
+    #[test]
+    fn cli_ssh() {
+        let p = |a: &[&str]| Cli::try_parse_from(std::iter::once("mesh").chain(a.iter().copied())).map(|c| c.cmd);
+        assert!(matches!(p(&["ssh", "known-hosts"]).unwrap(), Cmd::Ssh { cmd: SshCmd::KnownHosts }));
+        match p(&["ssh", "root@portable", "--", "-p", "2200", "ls"]).unwrap() {
+            Cmd::Ssh { cmd: SshCmd::Connect(a) } => assert_eq!(a, ["root@portable", "--", "-p", "2200", "ls"]),
+            _ => panic!("ssh <nœud> attendu"),
+        }
+        match p(&["share", "ssh", "on", "--port", "2222", "--allow", "a,b"]).unwrap() {
+            Cmd::Share { state, sub, port, allow, .. } => assert_eq!((state.as_deref(), sub.as_deref(), port, allow.as_deref()), (Some("ssh"), Some("on"), Some(2222), Some("a,b"))),
+            _ => panic!("share ssh attendu"),
+        }
+        assert!(matches!(p(&["share", "ssh"]).unwrap(), Cmd::Share { sub: None, .. }));
+        assert!(p(&["share", "on"]).is_ok());
+        assert!(p(&["ssh"]).is_err());
     }
 
     #[test]

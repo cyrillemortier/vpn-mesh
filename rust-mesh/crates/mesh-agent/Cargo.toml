@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 mesh-core.workspace = true
+mesh-proto.workspace = true
 mesh-node.workspace = true
 mesh-dataplane.workspace = true
 mesh-platform.workspace = true

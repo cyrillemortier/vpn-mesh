@@ -181,6 +181,11 @@ pub struct Peer {
     pub dns_share_raw: Vec<mesh_core::dns::DnsRoute>,
     /// Capacités annoncées par ce pair (Contrats v28), assainies.
     pub capabilities: Vec<String>,
+    /// Port SSH et clé d'hôte publique annoncés par ce pair (Contrats v29), assainis.
+    pub ssh_port: Option<u16>,
+    pub ssh_host_key: Option<String>,
+    /// Ce pair peut joindre le SSH de CE nœud (même propriétaire ou `ssh_allow`, Contrats v29) ; recalculé avec les routes.
+    pub ssh_ok: bool,
 }
 
 /// Initiation de handshake WireGuard (type 1, 148 octets).
@@ -215,6 +220,9 @@ impl Peer {
             dns_share: Vec::new(),
             dns_share_raw: Vec::new(),
             capabilities: Vec::new(),
+            ssh_port: None,
+            ssh_host_key: None,
+            ssh_ok: false,
         }
     }
 

@@ -769,6 +769,19 @@ class MainActivity : Activity() {
                 "Débit : ↑ ${Format.rate(p.upBps)}  ↓ ${Format.rate(p.downBps)}"
         })
         box.addView(Sparkline(this).also { it.setData(hist) }, LinearLayout.LayoutParams(-1, dp(36)))
+        p.sshPort?.let { port ->
+            // Capacité `ssh` du pair (Contrats v29) : pas de client SSH dans l'application, on copie la commande (Termux, ConnectBot…).
+            val cmd = "ssh " + (if (port != 22) "-p $port " else "") + "utilisateur@${p.meshIp}"
+            box.addView(TextView(this).apply { text = "SSH : $cmd" })
+            box.addView(Button(this).apply {
+                text = "Copier la commande ssh"
+                setOnClickListener {
+                    val cm = getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                    cm.setPrimaryClip(android.content.ClipData.newPlainText("ssh", cmd))
+                    Toast.makeText(this@MainActivity, "Commande copiée", Toast.LENGTH_SHORT).show()
+                }
+            })
+        }
         return box
     }
 

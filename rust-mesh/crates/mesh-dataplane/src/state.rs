@@ -159,6 +159,10 @@ pub struct State {
     dns_share_port: u16,
     /// Capacités annoncées par CE nœud (Contrats v28).
     capabilities: Vec<String>,
+    /// Capacité SSH de CE nœud (Contrats v29) : port, clé d'hôte publique, nœuds autorisés.
+    ssh: Option<crate::ssh::SshConfig>,
+    /// Filtre SSH appliqué aux paquets reçus (Contrats v29) ; recalculé avec les routes.
+    ssh_guard: Option<crate::ssh::SshGuard>,
     /// Membres du dernier contexte du mesh adopté (noms connus même sans pair établi).
     ctx_members: Vec<mesh_core::ContextMember>,
 }
@@ -333,7 +337,19 @@ impl State {
             dns_back: None,
             sink_dns_domains: None,
             dns_share_port: 53,
-            capabilities: mesh_proto::sanitize_capabilities(&cfg.capabilities),
+            capabilities: {
+                let mut c = cfg.capabilities.clone();
+                if cfg.ssh.is_some() {
+                    c.push(mesh_proto::CAP_SSH.to_string());
+                }
+                mesh_proto::sanitize_capabilities(&c)
+            },
+            ssh: cfg.ssh.clone().map(|mut s| {
+                s.host_key = s.host_key.as_deref().and_then(mesh_proto::ssh::sanitize_host_key);
+                s.port = mesh_proto::ssh::sanitize_ssh_port(s.port).unwrap_or(mesh_proto::ssh::DEFAULT_SSH_PORT);
+                s
+            }),
+            ssh_guard: None,
             ctx_members: Vec::new(),
         };
         if st.exit_offer.is_some() && !st.own.can_exit() {
@@ -917,6 +933,7 @@ impl State {
             }
         };
         let peer_ip6 = self.peers.get(&id).and_then(|p| self.ip6_of(p.cert.mesh_ip));
+        let ssh_guard = self.ssh_guard;
         let Some(peer) = self.peers.get_mut(&id) else { return };
         let ip = src.ip();
         let mut authed = false;
@@ -945,10 +962,12 @@ impl State {
                 }
                 TunnResult::WriteToTunnelV4(pkt, sip) => {
                     authed = true;
-                    if ip_allowed(&peer.allowed, sip) {
-                        io.tun(pkt);
-                    } else {
+                    if !ip_allowed(&peer.allowed, sip) {
                         debug!(peer = %id.short(), %sip, "source usurpée, paquet rejeté");
+                    } else if !peer.ssh_ok && ssh_guard.is_some_and(|g| g.targets_ssh(pkt)) {
+                        debug!(peer = %id.short(), %sip, "SSH : pair non autorisé, paquet abandonné");
+                    } else {
+                        io.tun(pkt);
                     }
                     break;
                 }
@@ -956,10 +975,12 @@ impl State {
                     authed = true;
                     // Anti-usurpation IPv6 (Contrats v21) : la seule source admise est l'IPv6 déduite du certificat du pair
                     // (les routes annoncées restent IPv4) ; IPv6 coupé : paquet ignoré.
-                    if peer_ip6 == Some(sip) {
-                        io.tun(pkt);
-                    } else {
+                    if peer_ip6 != Some(sip) {
                         debug!(peer = %id.short(), %sip, "source IPv6 usurpée, paquet rejeté");
+                    } else if !peer.ssh_ok && ssh_guard.is_some_and(|g| g.targets_ssh(pkt)) {
+                        debug!(peer = %id.short(), %sip, "SSH : pair non autorisé, paquet abandonné");
+                    } else {
+                        io.tun(pkt);
                     }
                     break;
                 }
@@ -1499,6 +1520,9 @@ impl State {
             if p.capabilities != caps {
                 p.capabilities = caps;
             }
+            // Contrats v29 : port SSH et clé d'hôte publique (assainis ; clé invalide ignorée).
+            p.ssh_port = hello.ssh_port.and_then(mesh_proto::ssh::sanitize_ssh_port);
+            p.ssh_host_key = hello.ssh_host_key.as_deref().and_then(mesh_proto::ssh::sanitize_host_key);
         }
 
         // Contrats v25 : DNS partagés, retenus si le certificat porte `dns` et si les serveurs sont joignables par ce pair.
@@ -1644,16 +1668,24 @@ impl State {
                 entries.push((*n, p.node_id));
             }
         }
+        // Contrats v29 : qui peut joindre le SSH de ce nœud (recalculé à chaque changement de pair ou de certificat).
+        let (own, ssh) = (self.own.clone(), self.ssh.clone());
+        for p in self.peers.values_mut() {
+            p.ssh_ok = ssh.as_ref().is_some_and(|s| crate::ssh::peer_allowed(&own, &p.cert, &s.allow));
+        }
+        self.ssh_guard = ssh.map(|s| crate::ssh::SshGuard { port: s.port, ip4: own.mesh_ip, ip6: self.ip6_of(own.mesh_ip) });
         let v6: Vec<(Ipv6Addr, NodeId)> =
             self.peers.values().filter_map(|p| self.ip6_of(p.cert.mesh_ip).map(|a| (a, p.node_id))).collect();
         self.table = RouteTable::from_entries(entries).with_v6(v6);
         let mut dp = Vec::new();
         let mut idx = Vec::new();
         for p in self.peers.values() {
-            dp.push(DataPeer { id: p.node_id, shared: p.shared.clone(), allowed: p.allowed.clone(), ip6: self.ip6_of(p.cert.mesh_ip) });
+            dp.push(DataPeer { id: p.node_id, shared: p.shared.clone(), allowed: p.allowed.clone(), ip6: self.ip6_of(p.cert.mesh_ip), ssh_ok: p.ssh_ok });
             idx.push(p.index);
         }
-        self.publish.set(DataTable::new(dp, idx, self.table.iter()));
+        let mut table = DataTable::new(dp, idx, self.table.iter());
+        table.ssh = self.ssh_guard;
+        self.publish.set(table);
         let routes = compute_sink_routes(
             self.peers.values().flat_map(|p| p.cert.routes.iter()),
             &self.mesh.address_space,
@@ -1722,6 +1754,8 @@ impl State {
             nat: Some(self.nat_kind(now).as_u8()).filter(|n| *n != mesh_proto::NAT_UNKNOWN),
             dns_share: crate::dnsshare::validate(&self.own, &self.dns.share).0,
             capabilities: self.capabilities.clone(),
+            ssh_port: self.ssh.as_ref().map(|s| s.port),
+            ssh_host_key: self.ssh.as_ref().and_then(|s| s.host_key.clone()),
         };
         let ts = self.next_ts();
         match mesh_proto::encode_hello(&self.identity, self.node_id, ts, msg) {
@@ -1945,6 +1979,8 @@ impl State {
                     roles: p.cert.roles.clone(),
                     nat: p.nat,
                     capabilities: p.capabilities.clone(),
+                    ssh_port: p.ssh_port,
+                    ssh_host_key: p.ssh_host_key.clone(),
                     owner: p.cert.owner.clone(),
                     owner_sub: p.cert.owner_sub.clone(),
                 }
@@ -1992,6 +2028,8 @@ impl State {
             internal_network: self.inside,
             exit_offering: self.exit_offer.is_some() && self.own.can_exit(),
             capabilities: self.capabilities.clone(),
+            ssh_port: self.ssh.as_ref().map(|s| s.port),
+            ssh_host_key: self.ssh.as_ref().and_then(|s| s.host_key.clone()),
             owner: self.own.owner.clone(),
             owner_sub: self.own.owner_sub.clone(),
             exit_nodes: self.exit_nodes(now),
@@ -2292,7 +2330,7 @@ mod tests {
                 internal_cidrs: vec![],
                 relay_out: None,
                 exit_offer: None,
-                exit: Default::default(), exit_route_assumed: false, dns: Default::default(), ipv6: true, capabilities: Vec::new(),
+                exit: Default::default(), exit_route_assumed: false, dns: Default::default(), ipv6: true, capabilities: Vec::new(), ssh: None,
                 authority_signer: None,
             };
             let st = State::new(cfg, Arc::new(NoRoutes), port, vec![addr]).unwrap();
@@ -2709,7 +2747,7 @@ mod tests {
             announce_relay_url: None,
             authority_cert,
             internal_cidrs: vec![],
-            relay_out: None, exit_offer: None, exit: Default::default(), exit_route_assumed: false, dns: Default::default(), ipv6: true, capabilities: Vec::new(),
+            relay_out: None, exit_offer: None, exit: Default::default(), exit_route_assumed: false, dns: Default::default(), ipv6: true, capabilities: Vec::new(), ssh: None,
             authority_signer: None,
         };
         let st = State::new(cfg, Arc::new(NoRoutes), 1000, vec![addr]).unwrap();
@@ -3285,7 +3323,7 @@ mod tests {
             mesh: mesh.clone(), node_id: nid, identity: Arc::new(id), wg,
             cert: mesh_crypto::sign_cert(&auth, &cert).unwrap(), seeds: vec![], persistent_keepalive: 0,
             status_file: None, admission: None, revocations: Some(crl(&auth, &mesh, 1, &[nid])),
-            persist: None, commands: None, relay_url: None, announce_relay_url: None, authority_cert: None, internal_cidrs: vec![], relay_out: None, authority_signer: None, exit_offer: None, exit: Default::default(), exit_route_assumed: false, dns: Default::default(), ipv6: true, capabilities: Vec::new(),
+            persist: None, commands: None, relay_url: None, announce_relay_url: None, authority_cert: None, internal_cidrs: vec![], relay_out: None, authority_signer: None, exit_offer: None, exit: Default::default(), exit_route_assumed: false, dns: Default::default(), ipv6: true, capabilities: Vec::new(), ssh: None,
         };
         let st = State::new(cfg, Arc::new(NoRoutes), 1, vec![]).unwrap();
         assert_eq!(st.self_revoked(), Some("test"));
@@ -3396,6 +3434,96 @@ mod tests {
         pump(&mut a, &mut b);
         a.st.on_timer(&mut out, &mut a.io);
         (a, b, rec)
+    }
+
+    fn tcp4(src: Ipv4Addr, dst: Ipv4Addr, port: u16) -> Vec<u8> {
+        let mut p = ipv4(src, dst);
+        p[9] = 6;
+        p[22..24].copy_from_slice(&port.to_be_bytes());
+        p
+    }
+
+    fn tcp6(src: Ipv6Addr, dst: Ipv6Addr, port: u16) -> Vec<u8> {
+        let mut p = ipv6(src, dst);
+        p[6] = 6;
+        p[42..44].copy_from_slice(&port.to_be_bytes());
+        p
+    }
+
+    /// Contrats v29 : le nœud qui annonce `ssh` abandonne les paquets TCP vers son port SSH venant d'un pair non autorisé
+    /// (IPv4 et IPv6), sans toucher aux autres ports ; la liste `allow` ouvre l'accès ; sans capacité, aucun filtrage.
+    #[test]
+    fn ssh_filtre_les_pairs_non_autorises() {
+        let (mut a, mut b) = connected_pair();
+        let (ipa, ipb) = (Ipv4Addr::new(10, 73, 0, 1), Ipv4Addr::new(10, 73, 0, 2));
+        let (a6, b6) = (a.st.ip6_of(ipa).unwrap(), a.st.ip6_of(ipb).unwrap());
+        let mut out = vec![0u8; 65536];
+        let mut envoie = |a: &mut Node, b: &mut Node, pkt: &[u8]| -> bool {
+            let avant = b.io.tun.len();
+            a.st.on_tun(pkt, &mut out, &mut a.io);
+            pump(a, b);
+            b.io.tun.len() > avant
+        };
+        // sans capacité : tout passe
+        assert!(envoie(&mut a, &mut b, &tcp4(ipa, ipb, 22)));
+        // B annonce ssh (port 22), A n'est ni du même propriétaire ni dans la liste
+        b.st.ssh = Some(crate::ssh::SshConfig { port: 22, host_key: None, allow: vec![] });
+        b.st.refresh_routes();
+        assert!(!envoie(&mut a, &mut b, &tcp4(ipa, ipb, 22)), "IPv4 vers le port SSH : abandonné");
+        assert!(!envoie(&mut a, &mut b, &tcp6(a6, b6, 22)), "IPv6 vers le port SSH : abandonné");
+        assert!(envoie(&mut a, &mut b, &tcp4(ipa, ipb, 8090)), "autre port TCP : non affecté");
+        assert!(envoie(&mut a, &mut b, &tcp6(a6, b6, 8090)), "autre port IPv6 : non affecté");
+        assert!(envoie(&mut a, &mut b, &ipv4(ipa, ipb)), "UDP : non affecté");
+        // autorisé par nom (`ssh_allow`)
+        let nom = a.st.own.name.clone();
+        b.st.ssh = Some(crate::ssh::SshConfig { port: 22, host_key: None, allow: vec![nom.to_uppercase()] });
+        b.st.refresh_routes();
+        assert!(envoie(&mut a, &mut b, &tcp4(ipa, ipb, 22)), "pair nommé : accepté (IPv4)");
+        assert!(envoie(&mut a, &mut b, &tcp6(a6, b6, 22)), "pair nommé : accepté (IPv6)");
+        // autre port SSH annoncé : le 22 n'est plus filtré, le nouveau port l'est
+        b.st.ssh = Some(crate::ssh::SshConfig { port: 2222, host_key: None, allow: vec![] });
+        b.st.refresh_routes();
+        assert!(envoie(&mut a, &mut b, &tcp4(ipa, ipb, 22)));
+        assert!(!envoie(&mut a, &mut b, &tcp4(ipa, ipb, 2222)));
+        // le filtre est aussi publié pour les threads de données
+        assert_eq!(b.st.publish.snapshot().ssh.map(|g| g.port), Some(2222));
+        b.st.ssh = None;
+        b.st.refresh_routes();
+        assert!(b.st.publish.snapshot().ssh.is_none());
+        assert!(envoie(&mut a, &mut b, &tcp4(ipa, ipb, 2222)));
+    }
+
+    /// Contrats v29 : port SSH et clé d'hôte publique voyagent dans le Hello jusqu'au statut du pair ; une clé invalide est ignorée.
+    #[test]
+    fn ssh_annonce_dans_le_statut() {
+        let (mut a, mut b) = mk_nodes();
+        let cle = format!("ssh-ed25519 {}", {
+            use base64::Engine as _;
+            let mut blob = vec![0, 0, 0, 11];
+            blob.extend_from_slice(b"ssh-ed25519");
+            blob.extend_from_slice(&[0, 0, 0, 32]);
+            blob.extend([5u8; 32]);
+            base64::engine::general_purpose::STANDARD.encode(blob)
+        });
+        b.st.ssh = Some(crate::ssh::SshConfig { port: 2200, host_key: Some(format!("{cle} root@b")), allow: vec![] });
+        b.st.capabilities = vec!["ssh".to_string()];
+        let (sb, h) = (b.st.status(), b.st.build_hello(false, None).unwrap());
+        assert_eq!((sb.ssh_port, sb.ssh_host_key.clone()), (Some(2200), Some(format!("{cle} root@b"))), "le statut local reprend la config brute");
+        let v = mesh_proto::open(&h, &b.st.mesh, mesh_core::now_millis()).unwrap();
+        assert_eq!(v.hello.ssh_port, Some(2200));
+        b.io.udp.push((a.addr, h));
+        pump(&mut b, &mut a);
+        let p = &a.st.status().peers[0];
+        assert_eq!((p.ssh_port, p.ssh_host_key.as_deref()), (Some(2200), Some(cle.as_str())), "clé assainie : sans commentaire");
+        assert_eq!(p.capabilities, vec!["ssh".to_string()]);
+        // Hello d'un nœud sans SSH : l'annonce disparaît
+        b.st.ssh = None;
+        b.st.capabilities.clear();
+        let h = b.st.build_hello(false, None).unwrap();
+        b.io.udp.push((a.addr, h));
+        pump(&mut b, &mut a);
+        let p = &a.st.status().peers[0];
+        assert_eq!((p.ssh_port, p.ssh_host_key.clone()), (None, None));
     }
 
     /// Contrats v28 : les capacités annoncées dans le Hello sont retenues (assainies) et exposées dans le statut du pair,

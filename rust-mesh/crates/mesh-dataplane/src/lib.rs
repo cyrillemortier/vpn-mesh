@@ -9,6 +9,7 @@ mod peer;
 mod pump;
 mod relay;
 mod routing;
+pub mod ssh;
 mod state;
 mod status;
 mod table;
@@ -22,6 +23,7 @@ pub use engine::Engine;
 pub use exit::{ExitMode, ExitRouting, ExitSelection};
 pub use mesh_proto::ExitOffer;
 pub use relay::RelayOut;
+pub use ssh::{SshConfig, SshGuard};
 pub use status::{Edge, ExitNodeStatus, PeerStatus, SharedDnsStatus, Status, path_kind};
 
 pub struct EngineConfig {
@@ -67,6 +69,8 @@ pub struct EngineConfig {
     pub ipv6: bool,
     /// Capacités annoncées dans le Hello (Contrats v28) : `files`, … Décidé par `mesh-node` (`node.toml` `[capabilities]`).
     pub capabilities: Vec<String>,
+    /// Capacité SSH (Contrats v29) : port, clé d'hôte publique, nœuds autorisés. `None` : ni annonce ni filtrage.
+    pub ssh: Option<SshConfig>,
 }
 
 pub enum EngineCmd {
