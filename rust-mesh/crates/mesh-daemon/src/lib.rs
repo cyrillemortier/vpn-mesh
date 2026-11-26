@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub mod fleet;
 pub mod k8s_admission;
 pub mod k8s_anchor;
 pub mod k8s_leader;
@@ -190,8 +191,18 @@ struct JoinTask {
     done: watch::Sender<Option<std::result::Result<(), String>>>,
 }
 
-struct Daemon {
+/// Appelé quand une adhésion en ligne a réussi (Contrats v31) : adopte le répertoire d'adhésion dans `meshes/<uuid>/` et démarre le mesh.
+pub(crate) type OnJoined = Arc<dyn Fn(Arc<Daemon>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> + Send + Sync>;
+/// Autre mesh de l'appareil qui a une sortie Internet active (Contrats v31) : `(répertoire de ce mesh, seulement les meshes démarrés)`.
+pub(crate) type ExitGuard = Arc<dyn Fn(&Path, bool) -> Option<String> + Send + Sync>;
+
+pub(crate) struct Daemon {
     dir: PathBuf,
+    /// Adhésion terminée : adoption par le gestionnaire de meshes ; absent en mode mono-mesh (état à la racine).
+    on_joined: Option<OnJoined>,
+    exit_guard: Option<ExitGuard>,
+    /// Vrai tant que le moteur de ce mesh tourne (lu sans verrou par les autres meshes).
+    up: std::sync::atomic::AtomicBool,
     env: EnvConfig,
     inner: Mutex<Inner>,
     /// Sérialise les commandes de changement d'état.
@@ -244,6 +255,37 @@ fn write_want_up(dir: &Path, want_up: bool) {
 }
 
 impl Daemon {
+    /// Crée le démon d'un mesh (répertoire `dir`) et la tâche qui traite ses demandes de redémarrage.
+    pub(crate) fn spawn_new(dir: PathBuf, env: EnvConfig, on_joined: Option<OnJoined>, exit_guard: Option<ExitGuard>) -> Arc<Self> {
+        let (restart_tx, mut restart_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let d = Arc::new(Daemon {
+            codes: Arc::new(mesh_web::codes::CodeStore::open_in(&dir)),
+            dir,
+            on_joined,
+            exit_guard,
+            up: std::sync::atomic::AtomicBool::new(false),
+            env,
+            inner: Mutex::new(Inner { st: St::Stopped, engine: None, generation: 0, joining: None, join_error: None, recovery: None }),
+            cmd: Mutex::new(()),
+            portal: std::sync::Mutex::new(None),
+            relay_hub: std::sync::Mutex::new(None),
+            raft: std::sync::Mutex::new(None),
+            label_stop: std::sync::Mutex::new(None),
+            joined_quorum: std::sync::atomic::AtomicBool::new(false),
+            restart: restart_tx,
+        });
+        let dr = d.clone();
+        tokio::spawn(async move {
+            while restart_rx.recv().await.is_some() {
+                dr.stop().await;
+                if let Err(e) = dr.start().await {
+                    warn!(error = %e, "redémarrage après réception de la clé d'autorité");
+                }
+            }
+        });
+        d
+    }
+
     /// État partagé du portail / de l'API d'invitation ; `None` si ce nœud n'est pas l'autorité.
     /// `mesh_ip` : adresse du serveur mesh (URL de repli des liens quand `MESH_PUBLIC_URL` est absent).
     /// Relais WSS de ce nœud (`MESH_RELAY_WS=on` + `MESH_RELAY_ADDR`), créé une fois le mesh connu.
@@ -315,6 +357,21 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
         };
         let raft = self.raft.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| raft_info(r));
         DaemonStatus { state: state.into(), pending_auth, error: err, is_authority, mesh, raft }
+    }
+
+    /// Fiche de ce mesh pour `mesh meshes` (Contrats v31) ; `None` tant que le nœud n'en a pas rejoint.
+    pub(crate) async fn mesh_info(&self) -> Option<mesh_ipc::MeshInfo> {
+        let e = mesh_node::meshes::MeshEntry::read(&self.dir).ok()?;
+        let st = self.status().await;
+        Some(mesh_ipc::MeshInfo {
+            name: e.params.name.clone(),
+            uuid: e.uuid,
+            range: e.params.address_space.to_string(),
+            mesh_ip: Some(e.mesh_ip),
+            interface: e.interface.or_else(mesh_platform::default_interface_name),
+            state: st.state.clone(),
+            status: Some(st),
+        })
     }
 
     /// Prépare TUN/UDP/routes puis lance le moteur. L'appelant tient `cmd`.
@@ -395,6 +452,16 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
         if cfg.exit.node.is_some() && !mesh_platform::exit_supported() {
             warn!("sortie Internet choisie mais non prise en charge sur cet OS : ignorée");
             cfg.exit.node = None;
+        }
+        // Une seule sortie Internet sur l'appareil, tous meshes confondus (Contrats v31) : le mesh qui démarre en second la perd.
+        if (cfg.exit.node.is_some() || cfg.exit.all || !cfg.exit.names.is_empty())
+            && let Some(g) = &self.exit_guard
+            && let Some(other) = g(&self.dir, true)
+        {
+            warn!(mesh = %other, "sortie Internet ignorée : déjà active sur un autre mesh de l'appareil (une seule sortie par appareil)");
+            cfg.exit.node = None;
+            cfg.exit.all = false;
+            cfg.exit.names.clear();
         }
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         cfg.commands = Some(cmd_rx);
@@ -478,6 +545,7 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
                     Ok(()) => {
                         if matches!(inner.st, St::Running) {
                             inner.st = St::Stopped;
+                            me.up.store(false, std::sync::atomic::Ordering::Relaxed);
                         }
                     }
                     Err(e) if e.downcast_ref::<mesh_dataplane::Revoked>().is_some() => {
@@ -493,6 +561,7 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
         });
         inner.engine = Some(RunningEngine { stop: stop_tx, done, status: status_rx, cmd: cmd_tx });
         inner.st = St::Running;
+        self.up.store(true, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
@@ -618,6 +687,7 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
     }
 
     async fn stop(&self) {
+        self.up.store(false, std::sync::atomic::Ordering::Relaxed);
         let eng = {
             let mut inner = self.inner.lock().await;
             let e = inner.engine.take();
@@ -818,9 +888,14 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
         let out: std::result::Result<(), String> = match res {
             Ok(cert) => {
                 info!("mesh rejoint : {} -> {}", cert.name, cert.mesh_ip);
-                let _g = self.cmd.lock().await;
-                write_want_up(&self.dir, true);
-                self.start().await.map_err(|e| format!("{e:#}"))
+                if let Some(h) = self.on_joined.clone() {
+                    // Plusieurs meshes (Contrats v31) : adoption dans meshes/<uuid>/ (refus des chevauchements), puis démarrage.
+                    h(self.clone()).await.map_err(|e| format!("{e:#}"))
+                } else {
+                    let _g = self.cmd.lock().await;
+                    write_want_up(&self.dir, true);
+                    self.start().await.map_err(|e| format!("{e:#}"))
+                }
             }
             Err(e) => Err(format!("{e:#}")),
         };
@@ -908,10 +983,21 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
 
     async fn handle(self: Arc<Self>, req: Request) -> Response {
         // Status et Join (qui attend l'humain) ne tiennent pas le verrou de commande.
-        let _g = if matches!(req, Request::Status | Request::Join { .. }) { None } else { Some(self.cmd.lock().await) };
+        let _g = if matches!(req, Request::Status | Request::Join { .. } | Request::Meshes | Request::OnMesh { .. }) { None } else { Some(self.cmd.lock().await) };
         let r: Result<Response> = async {
             match req {
-                Request::Status => Ok(Response { ok: true, status: Some(self.status().await), ..Default::default() }),
+                Request::Status => Ok(Response { ok: true, status: Some(self.status().await), meshes: self.mesh_info().await.map(|m| vec![m]), ..Default::default() }),
+                Request::Meshes => Ok(Response { ok: true, meshes: Some(self.mesh_info().await.into_iter().collect()), ..Default::default() }),
+                Request::OnMesh { mesh, req } => {
+                    // Mode mono-mesh : le seul mesh est celui de ce démon ; un autre nom est une erreur claire.
+                    match self.mesh_info().await {
+                        Some(m) if m.name == mesh || m.uuid == mesh.to_ascii_lowercase() || (mesh.len() >= 4 && m.uuid.starts_with(&mesh.to_ascii_lowercase())) => {
+                            Ok(Box::pin(self.clone().handle(*req)).await)
+                        }
+                        Some(m) => bail!("aucun mesh « {mesh} » sur cet appareil (mesh : {})", m.name),
+                        None => bail!("aucun mesh : rejoignez-en un avec `mesh join <lien>`"),
+                    }
+                }
                 Request::Up => {
                     self.start().await?;
                     write_want_up(&self.dir, true);
@@ -922,7 +1008,7 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
                     write_want_up(&self.dir, false);
                     Ok(Response::ok())
                 }
-                Request::Join { invite, name } => {
+                Request::Join { invite, name, .. } => {
                     let task = {
                         let _g = self.cmd.lock().await;
                         self.begin_join(invite, name).await?
@@ -977,6 +1063,10 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
                 Request::ExitUse { target } => {
                     if !mesh_platform::exit_supported() {
                         bail!("choisir une sortie Internet n'est pas pris en charge sur cet OS (Linux et Android seulement)");
+                    }
+                    let off = matches!(target.trim().to_ascii_lowercase().as_str(), "off" | "none" | "aucune");
+                    if !off && let Some(g) = &self.exit_guard && let Some(other) = g(&self.dir, false) {
+                        bail!("une sortie Internet est déjà active sur le mesh « {other} » : au plus une sortie par appareil, tous meshes confondus (`mesh exit off --mesh {other}` d'abord)");
                     }
                     let (names, all, mode) = self.resolve_exit_choice(&target).await?;
                     let sel = mesh_node::set_exit_choice(&self.dir, names, all, mode)?;
@@ -1183,7 +1273,17 @@ fn authority_from_status_file(path: &Path, port: u16) -> Option<std::net::Socket
 }
 
 /// Exécute le démon jusqu'à ce que `shutdown` passe à `true`.
-pub async fn run(opts: DaemonOptions, mut shutdown: watch::Receiver<bool>) -> Result<()> {
+pub async fn run(opts: DaemonOptions, shutdown: watch::Receiver<bool>) -> Result<()> {
+    if fleet::single_mesh_mode(&opts.env) {
+        run_single(opts, shutdown).await
+    } else {
+        fleet::run_multi(opts, shutdown).await
+    }
+}
+
+/// Mode mono-mesh (état à la racine du répertoire d'état) : déploiements serveur (autorité, Raft, Kubernetes, portail, relais,
+/// console, fondation par variables d'environnement), qui restent à un seul mesh (Contrats v31).
+async fn run_single(opts: DaemonOptions, mut shutdown: watch::Receiver<bool>) -> Result<()> {
     // Les sockets TCP sortants du démon (relais WSS) contournent le tunnel : sinon ils y bouclent quand une sortie est active.
     #[cfg(unix)]
     mesh_dataplane::set_socket_protect(Arc::new(mesh_platform::protect_socket));
@@ -1195,29 +1295,7 @@ pub async fn run(opts: DaemonOptions, mut shutdown: watch::Receiver<bool>) -> Re
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
     }
-    let (restart_tx, mut restart_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-    let d = Arc::new(Daemon {
-        dir: dir.clone(),
-        env: env.clone(),
-        inner: Mutex::new(Inner { st: St::Stopped, engine: None, generation: 0, joining: None, join_error: None, recovery: None }),
-        cmd: Mutex::new(()),
-        portal: std::sync::Mutex::new(None),
-        relay_hub: std::sync::Mutex::new(None),
-        raft: std::sync::Mutex::new(None),
-        codes: Arc::new(mesh_web::codes::CodeStore::open_in(&dir)),
-        label_stop: std::sync::Mutex::new(None),
-        joined_quorum: std::sync::atomic::AtomicBool::new(false),
-        restart: restart_tx,
-    });
-    let dr = d.clone();
-    tokio::spawn(async move {
-        while restart_rx.recv().await.is_some() {
-            dr.stop().await;
-            if let Err(e) = dr.start().await {
-                warn!(error = %e, "redémarrage après réception de la clé d'autorité");
-            }
-        }
-    });
+    let d = Daemon::spawn_new(dir.clone(), env.clone(), None, None);
 
     // IPC d'abord : les clients peuvent interroger l'état pendant l'amorçage.
     let (ipc_stop_tx, ipc_stop_rx) = watch::channel(false);

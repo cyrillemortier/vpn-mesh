@@ -34,6 +34,7 @@ pub mod prune;
 pub mod k8s;
 pub mod context;
 pub mod create;
+pub mod meshes;
 pub use context::{load_context_info, context_version, load_context, save_context, verify_member_in_context, ContextInfo};
 pub use authority::{AuthCmd, AuthReply, AuthorityBackend, ExtApplier};
 

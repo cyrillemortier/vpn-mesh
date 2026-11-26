@@ -516,6 +516,27 @@ mod tests {
         u16::from_be_bytes([m[6], m[7]])
     }
 
+    /// Deux meshes sur un appareil (Contrats v31) : un résolveur (une zone) par mesh, chacun garde son suffixe. Le même nom de
+    /// machine répond avec l'IP de SON mesh ; un nom du suffixe de l'autre mesh n'existe pas ici (NXDOMAIN, jamais l'IP de l'autre).
+    #[test]
+    fn deux_meshes_deux_suffixes() {
+        let maison = zone();
+        let bureau = Zone::build("bureau.mesh", vec![entry(1, "Latitude7330", "10.71.0.7", 1)]);
+        let ip = |z: &Zone, name: &str| {
+            let r = reply(answer(z, &query(name, 1), false));
+            (rcode(&r), ancount(&r), r[r.len() - 4..].to_vec())
+        };
+        assert_eq!(ip(&maison, "latitude7330.homelab.mesh"), (0, 1, vec![10, 73, 0, 2]));
+        assert_eq!(ip(&bureau, "latitude7330.bureau.mesh"), (0, 1, vec![10, 71, 0, 7]));
+        assert!(maison.covers("x.homelab.mesh") && !maison.covers("x.bureau.mesh"));
+        assert!(bureau.covers("x.bureau.mesh") && !bureau.covers("x.homelab.mesh"));
+        // le suffixe d'un mesh interrogé chez l'autre : ni réponse ni fuite d'adresse
+        let r = reply(answer(&maison, &query("latitude7330.bureau.mesh", 1), false));
+        assert_eq!(ancount(&r), 0);
+        let r = reply(answer(&bureau, &query("latitude7330.homelab.mesh", 1), false));
+        assert_eq!(ancount(&r), 0);
+    }
+
     #[test]
     fn reponse_a() {
         let q = query("Latitude7330.Homelab.Mesh", 1);

@@ -2307,10 +2307,15 @@ mod tests {
 
     /// Nœud 1 = autorité (clé SEED), nœud 2 = membre ; `validity` = (issued_at, expires_at) du nœud 2.
     fn mk_full(validity: Option<(u64, u64)>) -> (Node, Node, DeviceIdentity, MeshParams) {
-        let authority = DeviceIdentity::from_seed(SEED);
+        mk_full_in(1, SEED, 1000, validity)
+    }
+
+    /// Comme `mk_full`, pour un mesh distinct (`mesh_byte` : identifiant du mesh, `seed` : clé de son autorité, `port` : port UDP).
+    fn mk_full_in(mesh_byte: u8, seed: [u8; 32], port: u16, validity: Option<(u64, u64)>) -> (Node, Node, DeviceIdentity, MeshParams) {
+        let authority = DeviceIdentity::from_seed(seed);
         let mesh = MeshParams {
             version: 1,
-            mesh_id: MeshId([1; 16]),
+            mesh_id: MeshId([mesh_byte; 16]),
             name: "t".into(),
             epoch: 1,
             address_space: "10.73.0.0/16".parse().unwrap(),
@@ -2318,7 +2323,7 @@ mod tests {
             created_at: 0,
         };
         let mk = |n: u8, ip: Ipv4Addr, port: u16| {
-            let id = if n == 1 { DeviceIdentity::from_seed(SEED) } else { DeviceIdentity::generate().unwrap() };
+            let id = if n == 1 { DeviceIdentity::from_seed(seed) } else { DeviceIdentity::generate().unwrap() };
             let wg = WgKeys::generate().unwrap();
             let node_id = NodeId([n; 16]);
             let (issued_at, expires_at) = match (n, validity) {
@@ -2368,7 +2373,7 @@ mod tests {
             Node { st, io: TestIo::default(), addr }
         };
         let _ = Key32([0; 32]);
-        (mk(1, Ipv4Addr::new(10, 73, 0, 1), 1000), mk(2, Ipv4Addr::new(10, 73, 0, 2), 1000), authority, mesh)
+        (mk(1, Ipv4Addr::new(10, 73, 0, 1), port), mk(2, Ipv4Addr::new(10, 73, 0, 2), port), authority, mesh)
     }
 
     fn mk_nodes() -> (Node, Node) {
@@ -2442,6 +2447,56 @@ mod tests {
         // des deux côtés (initiateur et répondeur).
         assert!(s.peers[0].last_handshake_secs.is_some(), "A : last_handshake_secs absent");
         assert!(b.st.status().peers[0].last_handshake_secs.is_some(), "B : last_handshake_secs absent");
+    }
+
+    /// Deux meshes sur le même appareil (Contrats v31) : deux moteurs, même plan d'adresses (10.73.0.0/16, mêmes IP, mêmes
+    /// identifiants de nœud), autorités différentes. Rien ne passe d'un mesh à l'autre, dans aucun sens.
+    #[test]
+    fn deux_meshes_sur_un_appareil_ne_se_melangent_pas() {
+        let (mut a1, mut b1, _, m1) = mk_full_in(1, [42; 32], 1000, None);
+        let (mut a2, mut b2, _, m2) = mk_full_in(2, [43; 32], 2000, None);
+        assert_ne!(m1.mesh_id, m2.mesh_id);
+        let mut out = vec![0u8; 65536];
+
+        // chaque mesh établit son propre pair
+        let h = a1.st.build_hello(false, None).unwrap();
+        a1.io.udp.push((b1.addr, h));
+        pump(&mut a1, &mut b1);
+        let h = a2.st.build_hello(false, None).unwrap();
+        a2.io.udp.push((b2.addr, h));
+        pump(&mut a2, &mut b2);
+        assert_eq!((a1.st.peer_count(), b1.st.peer_count(), a2.st.peer_count(), b2.st.peer_count()), (1, 1, 1, 1));
+
+        // trafic du mesh 1 : arrive chez b1 et jamais vers un pair (port) du mesh 2 ; et réciproquement
+        let p = ipv4(Ipv4Addr::new(10, 73, 0, 1), Ipv4Addr::new(10, 73, 0, 2));
+        a1.st.on_tun(&p, &mut out, &mut a1.io);
+        assert!(!a1.io.udp.is_empty() && a1.io.udp.iter().all(|(d, _)| d.port() == 1000), "émis vers le mesh 1 seulement");
+        pump(&mut a1, &mut b1);
+        assert_eq!(b1.io.tun, vec![p.clone()]);
+        a2.st.on_tun(&p, &mut out, &mut a2.io);
+        assert!(!a2.io.udp.is_empty() && a2.io.udp.iter().all(|(d, _)| d.port() == 2000), "émis vers le mesh 2 seulement");
+        pump(&mut a2, &mut b2);
+        assert_eq!(b2.io.tun, vec![p.clone()]);
+
+        // un datagramme du mesh 1 injecté dans les moteurs du mesh 2 (et inversement) n'a aucun effet
+        let b2_tun = b2.io.tun.len();
+        a1.st.on_tun(&p, &mut out, &mut a1.io);
+        for (_, d) in std::mem::take(&mut a1.io.udp) {
+            b2.st.on_udp(a1.addr, &d, &mut out, &mut b2.io);
+            a2.st.on_udp(a1.addr, &d, &mut out, &mut a2.io);
+        }
+        let h1 = a1.st.build_hello(false, None).unwrap();
+        b2.st.on_udp(a1.addr, &h1, &mut out, &mut b2.io);
+        a2.st.on_udp(b1.addr, &h1, &mut out, &mut a2.io);
+        assert_eq!((b2.io.tun.len(), b2.st.peer_count(), a2.st.peer_count()), (b2_tun, 1, 1));
+        let h2 = a2.st.build_hello(false, None).unwrap();
+        let b1_tun = b1.io.tun.len();
+        b1.st.on_udp(a2.addr, &h2, &mut out, &mut b1.io);
+        a1.st.on_udp(b2.addr, &h2, &mut out, &mut a1.io);
+        assert_eq!((b1.io.tun.len(), b1.st.peer_count(), a1.st.peer_count()), (b1_tun, 1, 1));
+        // chaque moteur n'a jamais émis qu'à son propre mesh
+        assert!(b2.io.udp.iter().chain(a2.io.udp.iter()).all(|(d, _)| d.port() == 2000));
+        assert!(b1.io.udp.iter().chain(a1.io.udp.iter()).all(|(d, _)| d.port() == 1000));
     }
 
     fn ipv6(src: Ipv6Addr, dst: Ipv6Addr) -> Vec<u8> {

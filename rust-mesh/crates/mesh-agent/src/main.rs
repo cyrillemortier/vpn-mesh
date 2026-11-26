@@ -18,6 +18,9 @@ struct Cli {
     /// Journaux plus bavards (-v : debug, -vv : trace)
     #[arg(short, long, global = true, action = clap::ArgAction::Count)]
     verbose: u8,
+    /// Mesh visé (nom, uuid ou préfixe d'uuid) quand l'appareil en a rejoint plusieurs ; sans option : le seul mesh
+    #[arg(long, global = true, value_name = "NOM|UUID")]
+    mesh: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -69,9 +72,20 @@ enum Cmd {
         invite: String,
         #[arg(long)]
         name: Option<String>,
+        /// Remplace le mesh unique de l'appareil au lieu d'en ajouter un (ancien comportement)
+        #[arg(long)]
+        replace: bool,
     },
-    /// Quitte le mesh (oublie mesh.toml/cert.toml, garde les clés)
-    Leave,
+    /// Liste les meshes rejoints par cet appareil (nom, uuid, plage, IP, état)
+    Meshes {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Quitte un mesh (oublie mesh.toml/cert.toml) ; avec plusieurs meshes : `mesh leave <nom|uuid>`
+    Leave {
+        /// Nom, uuid ou préfixe d'uuid du mesh à quitter (équivaut à --mesh)
+        target: Option<String>,
+    },
     /// Démarre le mesh (via le démon)
     Up,
     /// Arrête le mesh (via le démon)
@@ -398,6 +412,7 @@ fn run(cli: Cli) -> Result<()> {
         .or_else(|| std::env::var_os("MESH_STATE_DIR").filter(|s| !s.is_empty()).map(PathBuf::from))
         .unwrap_or_else(mesh_platform::default_state_dir);
     let ep = mesh_ipc::default_endpoint();
+    let _ = MESH_SEL.set(cli.mesh.clone().filter(|s| !s.trim().is_empty()));
     match cli.cmd {
         Cmd::Init { mesh_name, cidr, name, port, routes } => {
             let node_name = name.unwrap_or_else(mesh_daemon::hostname);
@@ -427,13 +442,13 @@ fn run(cli: Cli) -> Result<()> {
             eprintln!("Lancez `mesh up` pour démarrer le mesh.");
             Ok(())
         }
-        Cmd::Join { invite, name } => {
+        Cmd::Join { invite, name, replace } => {
             if invite.trim().starts_with(mesh_core::ADMISSION_PREFIX) {
                 let cert = mesh_node::join(&dir, &invite)?;
                 eprintln!("Mesh rejoint : {} -> {}", cert.name, cert.mesh_ip);
                 return Ok(());
             }
-            let r = ipc(&ep, Request::Join { invite: invite.trim().to_string(), name })?;
+            let r = ipc(&ep, Request::Join { invite: invite.trim().to_string(), name, replace })?;
             if let Some(p) = r.prompt {
                 // Adhésion en attente de l'humain : le démon continue en arrière-plan.
                 eprintln!("Authentification requise. Ouvrez dans un navigateur :");
@@ -442,7 +457,7 @@ fn run(cli: Cli) -> Result<()> {
                 eprintln!("En attente de l'authentification…");
                 loop {
                     std::thread::sleep(std::time::Duration::from_secs(1));
-                    let st = ipc(&ep, Request::Status)?.status.context("réponse sans statut")?;
+                    let st = ipc_all(&ep, Request::Status)?.status.context("réponse sans statut")?;
                     if st.state != "joining" {
                         if let Some(e) = st.error.filter(|_| st.state == "needs-join" || st.state == "error") {
                             bail!("{e}");
@@ -454,8 +469,12 @@ fn run(cli: Cli) -> Result<()> {
             eprintln!("Mesh rejoint et démarré.");
             Ok(())
         }
-        Cmd::Leave => {
-            ipc(&ep, Request::Leave)?;
+        Cmd::Meshes { json } => meshes_cmd(&ep, json),
+        Cmd::Leave { target } => {
+            match target.or_else(|| MESH_SEL.get().cloned().flatten()) {
+                Some(m) => ipc_all(&ep, Request::OnMesh { mesh: m, req: Box::new(Request::Leave) })?,
+                None => ipc_all(&ep, Request::Leave)?,
+            };
             eprintln!("Mesh quitté.");
             Ok(())
         }
@@ -540,8 +559,8 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Exit { cmd } => exit_cmd(&ep, cmd),
         Cmd::Dns { cmd } => dns_cmd(&ep, cmd),
         Cmd::Nodes { json } => nodes(&ep, json),
-        Cmd::Show { node: None } => show(&dir),
-        Cmd::Show { node: Some(t) } => show_node(&dir, &t),
+        Cmd::Show { node: None } => show(&mesh_state_dir(&dir)?),
+        Cmd::Show { node: Some(t) } => show_node(&mesh_state_dir(&dir)?, &t),
         Cmd::Status { json } => status(&ep, json),
         Cmd::Ready => ready(&ep),
         Cmd::Daemon => daemon(dir, ep),
@@ -611,12 +630,93 @@ fn parse_ttl(s: &str) -> Result<u64> {
 }
 
 /// Appel IPC ; une réponse `ok: false` devient une erreur.
+/// Mesh visé par `--mesh` (Contrats v31), posé une fois au démarrage.
+static MESH_SEL: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// Appel du démon qui vise UN mesh : `--mesh` enveloppe la requête (`OnMesh`) ; sans option, le démon applique la commande au
+/// seul mesh, et un statut qui montre plusieurs meshes est refusé comme ambigu (erreur claire qui les nomme).
 fn ipc(endpoint: &str, req: Request) -> Result<Response> {
+    let sel = MESH_SEL.get().cloned().flatten();
+    let is_status = matches!(req, Request::Status);
+    let req = wrap_for_mesh(sel.as_deref(), req);
+    let targeted = matches!(req, Request::OnMesh { .. });
+    let r = ipc_all(endpoint, req)?;
+    if is_status && !targeted {
+        reject_ambiguous(&r)?;
+    }
+    Ok(r)
+}
+
+/// `--mesh` enveloppe la requête (`OnMesh`) ; l'adhésion, la liste et les requêtes déjà ciblées restent telles quelles.
+fn wrap_for_mesh(sel: Option<&str>, req: Request) -> Request {
+    match sel {
+        Some(m) if !matches!(req, Request::Join { .. } | Request::Meshes | Request::OnMesh { .. }) => Request::OnMesh { mesh: m.to_string(), req: Box::new(req) },
+        _ => req,
+    }
+}
+
+/// Un statut qui montre plusieurs meshes sans sélection est ambigu pour une commande qui vise un mesh.
+fn reject_ambiguous(r: &Response) -> Result<()> {
+    if let Some(m) = r.meshes.as_ref().filter(|m| m.len() > 1) {
+        let names: Vec<&str> = m.iter().map(|x| x.name.as_str()).collect();
+        bail!("plusieurs meshes sur cet appareil ({}) : précisez --mesh <nom|uuid>", names.join(", "));
+    }
+    Ok(())
+}
+
+/// Appel du démon sans sélection de mesh (statut de tous les meshes, adhésion, liste).
+fn ipc_all(endpoint: &str, req: Request) -> Result<Response> {
     let r = mesh_ipc::call_blocking(endpoint, &req)?;
     if !r.ok {
         bail!("{}", r.error.unwrap_or_else(|| "échec".into()));
     }
     Ok(r)
+}
+
+/// Répertoire d'état du mesh visé pour les commandes hors ligne (`mesh show`) : celui de `meshes/<uuid>/` quand l'appareil a
+/// des meshes (Contrats v31), sinon la racine (ancien état).
+fn mesh_state_dir(root: &std::path::Path) -> Result<PathBuf> {
+    let list = mesh_node::meshes::list_meshes(root);
+    if list.is_empty() {
+        return Ok(root.to_path_buf());
+    }
+    let sel = MESH_SEL.get().cloned().flatten();
+    let e = match sel.as_deref() {
+        Some(s) => mesh_node::meshes::resolve(&list, s)?,
+        None => mesh_node::meshes::default_mesh(&list)?,
+    };
+    Ok(e.dir.clone())
+}
+
+/// `mesh meshes` : meshes rejoints (nom, uuid, plage, IP, état).
+fn meshes_cmd(ep: &str, json: bool) -> Result<()> {
+    let r = ipc_all(ep, Request::Meshes)?;
+    let list = r.meshes.unwrap_or_default();
+    if json {
+        let v: Vec<_> = list
+            .iter()
+            .map(|m| serde_json::json!({"name": m.name, "uuid": m.uuid, "range": m.range, "mesh_ip": m.mesh_ip, "interface": m.interface, "state": m.state}))
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&v)?);
+        return Ok(());
+    }
+    if list.is_empty() {
+        println!("Aucun mesh : `mesh join <lien>`.");
+        return Ok(());
+    }
+    println!("{:<20} {:<36} {:<18} {:<15} {:<8} ÉTAT", "NOM", "UUID", "PLAGE", "IP", "IFACE");
+    for m in &list {
+        println!(
+            "{:<20} {:<36} {:<18} {:<15} {:<8} {}",
+            m.name,
+            m.uuid,
+            m.range,
+            m.mesh_ip.map(|i| i.to_string()).unwrap_or_else(|| "-".into()),
+            m.interface.as_deref().unwrap_or("-"),
+            m.state
+        );
+    }
+    Ok(())
 }
 
 fn dns_cmd(ep: &str, cmd: DnsCmd) -> Result<()> {
@@ -1399,12 +1499,41 @@ fn ready(endpoint: &str) -> Result<()> {
 }
 
 fn status(endpoint: &str, json: bool) -> Result<()> {
-    let r = ipc(endpoint, Request::Status)?;
+    // Sans --mesh, tous les meshes sont affichés (Contrats v31).
+    let sel = MESH_SEL.get().cloned().flatten();
+    let r = if sel.is_some() { ipc(endpoint, Request::Status)? } else { ipc_all(endpoint, Request::Status)? };
+    if sel.is_none() && let Some(list) = r.meshes.as_ref().filter(|m| m.len() > 1) {
+        if json {
+            let v: Vec<_> = list.iter().map(|m| serde_json::json!({"name": m.name, "uuid": m.uuid, "status": m.status})).collect();
+            println!("{}", serde_json::to_string_pretty(&v)?);
+            return Ok(());
+        }
+        for (i, m) in list.iter().enumerate() {
+            if i > 0 {
+                println!();
+            }
+            println!("=== Mesh « {} » ({}) ===", m.name, m.uuid);
+            if let Some(ds) = m.status.clone() {
+                print_status(ds)?;
+            }
+        }
+        // Adhésion en cours ou échouée pendant que d'autres meshes tournent.
+        if let Some(ds) = r.status.filter(|d| d.state == "joining" || d.state == "needs-join") {
+            println!();
+            println!("=== Adhésion ===");
+            print_status(ds)?;
+        }
+        return Ok(());
+    }
     let ds = r.status.context("réponse sans statut")?;
     if json {
         println!("{}", serde_json::to_string_pretty(&ds)?);
         return Ok(());
     }
+    print_status(ds)
+}
+
+fn print_status(ds: mesh_ipc::DaemonStatus) -> Result<()> {
     let label = match ds.state.as_str() {
         "needs-join" => "aucun mesh : `mesh join <invitation>`",
         "joining" if ds.pending_auth.is_some() => "en attente d'authentification",
@@ -1844,3 +1973,49 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod federation_tests {
+    use super::*;
+    use clap::Parser;
+
+    fn info(n: &str) -> mesh_ipc::MeshInfo {
+        mesh_ipc::MeshInfo { name: n.into(), uuid: format!("uuid-{n}"), range: "10.0.0.0/16".into(), state: "running".into(), ..Default::default() }
+    }
+
+    #[test]
+    fn mesh_option_globale_et_join_replace() {
+        let c = Cli::try_parse_from(["mesh", "--mesh", "maison", "exit", "status"]).unwrap();
+        assert_eq!(c.mesh.as_deref(), Some("maison"));
+        let c = Cli::try_parse_from(["mesh", "status", "--mesh", "bureau"]).unwrap();
+        assert_eq!(c.mesh.as_deref(), Some("bureau"));
+        assert!(matches!(Cli::try_parse_from(["mesh", "join", "lien", "--replace"]).unwrap().cmd, Cmd::Join { replace: true, .. }));
+        assert!(matches!(Cli::try_parse_from(["mesh", "join", "lien"]).unwrap().cmd, Cmd::Join { replace: false, .. }));
+        assert!(matches!(Cli::try_parse_from(["mesh", "meshes"]).unwrap().cmd, Cmd::Meshes { json: false }));
+        assert!(matches!(Cli::try_parse_from(["mesh", "leave", "maison"]).unwrap().cmd, Cmd::Leave { target: Some(_) }));
+    }
+
+    #[test]
+    fn selection_enveloppe_la_requete_sauf_join_et_liste() {
+        assert_eq!(wrap_for_mesh(None, Request::Nodes), Request::Nodes);
+        match wrap_for_mesh(Some("m"), Request::Nodes) {
+            Request::OnMesh { mesh, req } => assert!(mesh == "m" && *req == Request::Nodes),
+            r => panic!("{r:?}"),
+        }
+        assert_eq!(wrap_for_mesh(Some("m"), Request::Meshes), Request::Meshes);
+        assert!(matches!(wrap_for_mesh(Some("m"), Request::Join { invite: "x".into(), name: None, replace: false }), Request::Join { .. }));
+        // sérialisation IPC aller-retour (forme sur le fil)
+        let j = serde_json::to_string(&wrap_for_mesh(Some("m"), Request::Renew)).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&j).unwrap(), wrap_for_mesh(Some("m"), Request::Renew));
+    }
+
+    #[test]
+    fn plusieurs_meshes_sans_option_est_ambigu() {
+        let r = Response { ok: true, meshes: Some(vec![info("maison"), info("bureau")]), ..Default::default() };
+        let e = reject_ambiguous(&r).unwrap_err().to_string();
+        assert!(e.contains("--mesh") && e.contains("maison") && e.contains("bureau"), "{e}");
+        let one = Response { ok: true, meshes: Some(vec![info("maison")]), ..Default::default() };
+        assert!(reject_ambiguous(&one).is_ok());
+        assert!(reject_ambiguous(&Response::ok()).is_ok());
+    }
+}

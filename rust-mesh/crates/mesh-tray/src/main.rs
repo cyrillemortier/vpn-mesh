@@ -261,7 +261,7 @@ mod win {
                     if token.starts_with("rminv1.") {
                         spawn_action(
                             tx.clone(),
-                            Request::Join { invite: token, name: None },
+                            Request::Join { invite: token, name: None, replace: false },
                             Some("Réseau rejoint."),
                         );
                     } else {

@@ -20,8 +20,13 @@ pub enum Request {
     Status,
     Up,
     Down,
-    Join { invite: String, name: Option<String> },
+    /// `replace` (Contrats v31) : l'ancien comportement (remplace le mesh unique) ; sinon le mesh s'ajoute aux meshes rejoints.
+    Join { invite: String, name: Option<String>, #[serde(default)] replace: bool },
     Leave,
+    /// Liste des meshes rejoints par cet appareil (Contrats v31) ; réponse : `meshes`.
+    Meshes,
+    /// Vise un mesh précis (nom, uuid ou préfixe d'uuid, Contrats v31) : la requête interne s'applique à ce mesh seulement.
+    OnMesh { mesh: String, req: Box<Request> },
     InviteCreate {
         ttl_secs: u64,
         max_uses: u32,
@@ -170,8 +175,28 @@ pub struct OidcInfo {
     pub emails: Vec<String>,
 }
 
+/// Un mesh rejoint par l'appareil (Contrats v31).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MeshInfo {
+    pub name: String,
+    pub uuid: String,
+    /// Plage IPv4 du mesh (CIDR).
+    pub range: String,
+    pub mesh_ip: Option<std::net::Ipv4Addr>,
+    /// Interface TUN du mesh (`mesh0`, `mesh1`…), si connue.
+    #[serde(default)]
+    pub interface: Option<String>,
+    /// État du démon pour ce mesh (`running`, `stopped`, `joining`, …).
+    pub state: String,
+    #[serde(default)]
+    pub status: Option<DaemonStatus>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Response {
+    /// Meshes rejoints (Contrats v31) : réponse de `Meshes`, et de `Status` sans sélection.
+    #[serde(default)]
+    pub meshes: Option<Vec<MeshInfo>>,
     pub ok: bool,
     #[serde(default)]
     pub error: Option<String>,
@@ -488,7 +513,7 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        let r = call(&ep, &Request::Join { invite: "abc".into(), name: None }).await.unwrap();
+        let r = call(&ep, &Request::Join { invite: "abc".into(), name: None, replace: false }).await.unwrap();
         assert!(r.ok);
         assert_eq!(r.token.as_deref(), Some("abc"));
         let r = call(&ep, &Request::Status).await.unwrap();
