@@ -281,6 +281,38 @@ async fn fed_overview(State(st): State<ConsoleState>, ConnectInfo(peer): Connect
     }
 }
 
+async fn mig_overview(State(st): State<ConsoleState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap) -> Response {
+    match guard(&st, peer, &h, false) {
+        Ok(p) => fed_run(p, crate::migration::overview).await,
+        Err(r) => r,
+    }
+}
+
+async fn mig_campaign(State(st): State<ConsoleState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap, body: Bytes) -> Response {
+    let p = match guard(&st, peer, &h, true) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Ok(n) = serde_json::from_slice::<crate::migration::NewCampaign>(&body) else { return generic_error(StatusCode::BAD_REQUEST) };
+    fed_run(p, move |p| crate::migration::create_campaign(p, n)).await
+}
+
+async fn mig_start(State(st): State<ConsoleState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap, body: Bytes) -> Response {
+    let p = match guard(&st, peer, &h, true) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Ok(n) = serde_json::from_slice::<crate::migration::StartMigration>(&body) else { return generic_error(StatusCode::BAD_REQUEST) };
+    fed_run(p, move |p| crate::migration::start(p, n)).await
+}
+
+async fn mig_cancel(State(st): State<ConsoleState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap) -> Response {
+    match guard(&st, peer, &h, true) {
+        Ok(p) => fed_run(p, crate::migration::cancel).await,
+        Err(r) => r,
+    }
+}
+
 async fn fed_offer(State(st): State<ConsoleState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap, body: Bytes) -> Response {
     let p = match guard(&st, peer, &h, true) {
         Ok(p) => p,
@@ -355,6 +387,9 @@ pub fn console_router(portal: LocalPortal) -> Router {
         .route("/api/console/login/start", post(login_start))
         .route("/api/console/login/{id}", get(login_status))
         .route("/api/console/federation", get(fed_overview))
+        .route("/api/console/migration", get(mig_overview).delete(mig_cancel))
+        .route("/api/console/migration/campaigns", post(mig_campaign))
+        .route("/api/console/migration/start", post(mig_start))
         .route("/api/console/federation/offers", post(fed_offer))
         .route("/api/console/federation/offers/{id}", delete(fed_offer_delete))
         .route("/api/console/federation/preview", post(fed_preview))

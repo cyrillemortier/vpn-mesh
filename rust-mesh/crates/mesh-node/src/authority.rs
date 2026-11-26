@@ -91,6 +91,10 @@ pub enum AuthCmd {
     FedAdd { signed: Box<mesh_core::federation::SignedAgreement>, peer_urls: Vec<String>, now: u64 },
     /// Révocation d'un accord de fédération, signée par l'une ou l'autre autorité (Contrats v32).
     FedRevoke { rev: mesh_core::federation::SignedAgreementRevocation, now: u64 },
+    /// Ordre de migration des membres vers un mesh fédéré (ou son retrait avec `None`) (Contrats v35).
+    MigrationSet { order: Option<mesh_core::federation::MigrationOrder>, now: u64 },
+    /// Rapport d'état d'un nœud pendant la migration, signé par le nœud (Contrats v35).
+    MigrationReport { signed: Box<mesh_core::federation::SignedMigrationReport>, now: u64 },
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -203,7 +207,7 @@ const STATE_FILES: [&str; 8] = [
 pub fn apply_cmd(dir: &Path, cmd: AuthCmd) -> AuthReply {
     let _g = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let now = match &cmd {
-        AuthCmd::Admit { now, .. } | AuthCmd::Revoke { now, .. } | AuthCmd::Renew { now, .. } | AuthCmd::SetRole { now, .. } | AuthCmd::SetContext { now, .. } | AuthCmd::PruneRevoked { now, .. } | AuthCmd::FedAdd { now, .. } | AuthCmd::FedRevoke { now, .. } => Some(*now),
+        AuthCmd::Admit { now, .. } | AuthCmd::Revoke { now, .. } | AuthCmd::Renew { now, .. } | AuthCmd::SetRole { now, .. } | AuthCmd::SetContext { now, .. } | AuthCmd::PruneRevoked { now, .. } | AuthCmd::FedAdd { now, .. } | AuthCmd::FedRevoke { now, .. } | AuthCmd::MigrationSet { now, .. } | AuthCmd::MigrationReport { now, .. } => Some(*now),
         AuthCmd::Files { .. } | AuthCmd::Ext { .. } => None,
     };
     let reply = apply_inner(dir, cmd);
@@ -262,7 +266,7 @@ fn apply_inner(dir: &Path, cmd: AuthCmd) -> AuthReply {
             Ok(()) => AuthReply::default(),
             Err(e) => AuthReply::err(e),
         },
-        c @ (AuthCmd::FedAdd { .. } | AuthCmd::FedRevoke { .. }) => super::federation::apply(dir, c),
+        c @ (AuthCmd::FedAdd { .. } | AuthCmd::FedRevoke { .. } | AuthCmd::MigrationSet { .. } | AuthCmd::MigrationReport { .. }) => super::federation::apply(dir, c),
         AuthCmd::Ext { kind, payload } => match ext_applier(dir) {
             Some(a) => match a.apply(&kind, &payload) {
                 Ok(ext) => AuthReply { ext, ..Default::default() },

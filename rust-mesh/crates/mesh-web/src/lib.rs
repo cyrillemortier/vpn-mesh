@@ -15,6 +15,7 @@ pub mod files_client;
 pub mod identity;
 pub mod k8s_join;
 pub mod mesh_api;
+pub mod migration;
 pub mod oidc_login;
 mod pages;
 pub mod portal;

@@ -55,6 +55,11 @@ pub struct CodeEntry {
 
 /// Type des codes d'offre de fédération (usage unique, 15 minutes) : jamais listés avec les invitations.
 pub const KIND_FEDERATION: &str = "federation";
+/// Code d'une campagne d'accueil (Contrats v35) : un code multi-usage, borné en nombre et en durée, à usage unique PAR appareil.
+pub const KIND_CAMPAIGN: &str = "campaign";
+pub const MAX_CAMPAIGN_USES: u32 = 500;
+pub const MAX_CAMPAIGN_TTL: u64 = 30 * 86_400;
+
 /// Durée de vie d'un code d'offre de fédération.
 pub const FEDERATION_CODE_TTL: u64 = 900;
 
@@ -392,6 +397,43 @@ impl CodeStore {
         }
     }
 
+    /// Campagne d'accueil (Contrats v35) : UN code, `uses` appareils au plus (1 à 500), valable `ttl_secs` (au plus 30 jours).
+    /// Un appareil déjà admis qui réessaie (réponse perdue) ne consomme pas un second usage (v18, `redeemed_by`). Jamais listée
+    /// avec les invitations ordinaires.
+    pub fn create_campaign(&self, owner: &str, note: &str, ttl_secs: u64, uses: u32, grant_invite: bool, now: u64) -> Result<CodeEntry, CodeError> {
+        if ttl_secs == 0 || ttl_secs > MAX_CAMPAIGN_TTL || !(1..=MAX_CAMPAIGN_USES).contains(&uses) {
+            return Err(CodeError::Param("durée ou nombre d'appareils invalide"));
+        }
+        let entry = CodeEntry {
+            id: random_id()?,
+            code: random_code()?,
+            owner: owner.to_string(),
+            owner_name: owner.to_string(),
+            note: note.trim().chars().filter(|c| !c.is_control()).take(MAX_NOTE).collect(),
+            kind: KIND_CAMPAIGN.to_string(),
+            created_at: now,
+            expires_at: now.saturating_add(ttl_secs),
+            max_uses: uses,
+            uses_left: uses,
+            revoked: false,
+            grant_invite,
+            redeemed_by: Vec::new(),
+            payload: None,
+            require_login: false,
+        };
+        match self.dispatch(CodeOp::Insert { entry, now })? {
+            CodeReply::Entry(e) => Ok(e),
+            _ => Err(CodeError::Io("réponse inattendue".into())),
+        }
+    }
+
+    /// Campagnes d'accueil actives.
+    pub fn list_campaigns(&self, now: u64) -> Vec<CodeEntry> {
+        let mut out: Vec<CodeEntry> = self.lock().iter().filter(|e| e.kind == KIND_CAMPAIGN && e.is_active(now)).cloned().collect();
+        out.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+        out
+    }
+
     /// Code d'offre de fédération : usage unique, 15 minutes, `payload` = jeton de l'offre (Contrats v32).
     pub fn create_federation(&self, owner: &str, payload: String, now: u64) -> Result<CodeEntry, CodeError> {
         let entry = CodeEntry {
@@ -639,5 +681,24 @@ mod tests {
             mk(&s, 1, 900);
         }
         assert!(matches!(s.create("alice@x", "alice", "link", 900, 1, "", T), Err(CodeError::Limit(_))));
+    }
+
+    #[test]
+    fn campagne_un_usage_par_appareil_et_bornes() {
+        let s = CodeStore::in_memory();
+        assert!(s.create_campaign("console", "x", 3600, 0, false, T).is_err());
+        assert!(s.create_campaign("console", "x", 3600, MAX_CAMPAIGN_USES + 1, false, T).is_err());
+        assert!(s.create_campaign("console", "x", MAX_CAMPAIGN_TTL + 1, 5, false, T).is_err());
+        let c = s.create_campaign("console", "atelier", 3600, 3, false, T).unwrap();
+        assert_eq!((c.kind.as_str(), c.max_uses), (KIND_CAMPAIGN, 3));
+        assert!(s.list(None, T).is_empty(), "pas dans les invitations ordinaires");
+        assert_eq!(s.list_campaigns(T).len(), 1);
+        // le même appareil qui réessaie (réponse perdue) ne consomme pas un second usage
+        s.redeem_for(&c.code, Some("n1"), T).unwrap();
+        assert!(s.redeem_for(&c.code, Some("n1"), T).unwrap().retry);
+        s.redeem_for(&c.code, Some("n2"), T).unwrap();
+        s.redeem_for(&c.code, Some("n3"), T).unwrap();
+        assert_eq!(s.redeem_for(&c.code, Some("n4"), T), Err(CodeError::Invalid), "borné à 3 appareils");
+        assert_eq!(s.list_campaigns(T).len(), 0, "épuisée");
     }
 }

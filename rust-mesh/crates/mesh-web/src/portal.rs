@@ -441,6 +441,7 @@ pub fn public_router(st: Arc<PortalState>) -> Router {
         .route("/api/federation/offer/{code}", get(crate::federation::public_offer))
         .route("/api/federation/accept", post(crate::federation::public_accept))
         .route("/api/federation/revoke", post(crate::federation::public_revoke))
+        .route("/api/federation/migration/report", post(crate::migration::public_report))
         .route("/.well-known/assetlinks.json", get(assetlinks))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .with_state(st)

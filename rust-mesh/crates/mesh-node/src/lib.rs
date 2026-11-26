@@ -34,6 +34,7 @@ pub mod prune;
 pub mod k8s;
 pub mod context;
 pub mod federation;
+pub mod migration;
 pub mod create;
 pub mod meshes;
 pub use context::{load_context_info, context_version, load_context, save_context, verify_member_in_context, ContextInfo};
@@ -67,6 +68,10 @@ pub struct NodeConfig {
     /// `MESH_FEDERATION_SEEDS` (liste séparée par des virgules) l'emporte.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub federation_seeds: Vec<String>,
+    /// Ce nœud accepte un ordre de migration de l'autorité de son mesh (Contrats v35). Absent : oui, sauf si le nœud offre
+    /// une sortie Internet ; `MESH_ALLOW_MIGRATION=on|off` l'emporte. Une réplique d'autorité ne migre jamais.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_migration: Option<bool>,
     #[serde(default = "default_keepalive")]
     pub persistent_keepalive: u16,
     /// Autorité : durée de vie par défaut (secondes) des certificats émis. Absent : pas d'expiration
@@ -374,6 +379,7 @@ fn ensure_node_config(dir: &Path, name: &str, port: u16) -> Result<NodeConfig> {
             mtu: default_mtu(),
             seeds: vec![],
             federation_seeds: vec![],
+            allow_migration: None,
             persistent_keepalive: default_keepalive(),
             cert_ttl_secs: None,
             relay_url: None,

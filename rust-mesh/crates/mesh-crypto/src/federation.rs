@@ -5,7 +5,7 @@
 //! chevauchent pas et une période de validité ouverte. La révocation est signée par l'une OU l'autre autorité.
 
 use mesh_core::federation::{
-    AgreementRevocation, FederationAgreement, FederationState, FederationView, MAX_AGREEMENT_SECS, MAX_EXPORT_ITEMS, MeshRef, SignedAgreement,
+    AgreementRevocation, MigrationOrder, MigrationReport, SignedMigrationReport, MAX_MIGRATION_DETAIL, MAX_MIGRATION_LINK, MAX_MIGRATION_SECS, MIGRATION_STATES, FederationAgreement, FederationState, FederationView, MAX_AGREEMENT_SECS, MAX_EXPORT_ITEMS, MeshRef, SignedAgreement,
     SignedAgreementRevocation,
 };
 use mesh_core::{Key32, MeshId, Sig64, sig_context};
@@ -154,6 +154,58 @@ pub fn agreement_status(state: &FederationState, s: &SignedAgreement, now: u64) 
     }
 }
 
+/// Contrôles d'un ordre de migration reçu dans le contexte (signé) du mesh `me` (Contrats v35). Le contexte est déjà
+/// vérifié (signature de l'autorité) ; ici : l'ordre existe, n'est pas échu, a des bornes raisonnables, vise un mesh couvert
+/// par un accord ACTIF (deux signatures, non révoqué, dans sa période) avec la même clé d'autorité, et son lien d'accueil
+/// porte l'empreinte de cette clé. Refus sûr : toute différence est une erreur.
+pub fn verify_migration_order<'a>(state: &'a FederationState, me: &MeshId, now: u64) -> Result<&'a MigrationOrder> {
+    let o = state.migration.as_ref().ok_or_else(|| bad("aucun ordre de migration"))?;
+    if o.deadline <= now {
+        return Err(bad("ordre de migration échu"));
+    }
+    if o.issued_at > now.saturating_add(600) || o.deadline <= o.issued_at || o.deadline - o.issued_at > MAX_MIGRATION_SECS {
+        return Err(bad("ordre de migration : dates invalides"));
+    }
+    if o.join_link.len() > MAX_MIGRATION_LINK || o.report_url.len() > MAX_MIGRATION_LINK || o.join_link.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(bad("ordre de migration : lien invalide"));
+    }
+    if &o.to_mesh.mesh_id == me {
+        return Err(bad("ordre de migration vers le mesh lui-même"));
+    }
+    let ag = state
+        .agreements
+        .iter()
+        .find(|s| s.agreement.peer_of(me).is_some_and(|p| p.same_mesh(&o.to_mesh)) && agreement_status(state, s, now) == AgreementStatus::Active)
+        .ok_or_else(|| bad("aucun accord actif avec le mesh cible"))?;
+    let peer = ag.agreement.peer_of(me).ok_or_else(|| bad("accord sans rapport avec ce mesh"))?;
+    let fp = mesh_core::federation::link_fingerprint(&o.join_link).ok_or_else(|| bad("lien sans empreinte d'autorité"))?;
+    if !fp.eq_ignore_ascii_case(&mesh_core::authority_fingerprint(&peer.authority_key)) {
+        return Err(bad("l'empreinte du lien n'est pas celle de l'autorité de l'accord"));
+    }
+    Ok(o)
+}
+
+/// Rapport d'état signé par la clé d'identité du nœud (`cert` : son certificat courant).
+pub fn sign_migration_report(identity: &DeviceIdentity, cert: mesh_core::SignedCert, report: MigrationReport) -> Result<SignedMigrationReport> {
+    let sig = identity.sign(sig_context::MIGRATION_REPORT, &report.encode()?);
+    Ok(SignedMigrationReport { report, cert, sig })
+}
+
+/// Vérifie un rapport : certificat signé par `authority_key` pour `mesh_id` (et non expiré), rapport du même nœud, état et
+/// détail bornés, signature de la clé d'identité du certificat. Renvoie le certificat.
+pub fn verify_migration_report(authority_key: &Key32, mesh_id: &MeshId, s: &SignedMigrationReport, now: u64) -> Result<mesh_core::MemberCert> {
+    let cert = crate::verify_cert(authority_key, mesh_id, &s.cert, now)?;
+    let r = &s.report;
+    if &r.mesh_id != mesh_id || r.node_id != cert.node_id {
+        return Err(bad("rapport d'un autre nœud ou d'un autre mesh"));
+    }
+    if !MIGRATION_STATES.contains(&r.state.as_str()) || r.detail.chars().count() > MAX_MIGRATION_DETAIL || r.detail.chars().any(|c| c.is_control()) {
+        return Err(bad("rapport de migration invalide"));
+    }
+    verify(&cert.identity_key, sig_context::MIGRATION_REPORT, &r.encode()?, &s.sig)?;
+    Ok(cert)
+}
+
 /// Vue des accords de `state` depuis le mesh `me` (affichage : console, statut des nœuds). Les accords qui ne concernent
 /// pas `me` sont ignorés ; ceux aux signatures invalides sont marqués `invalid`.
 pub fn views(state: &FederationState, me: &MeshId, now: u64) -> Vec<FederationView> {
@@ -299,7 +351,7 @@ mod tests {
         let mut bad = ag.clone();
         bad.not_after = bad.not_before + MAX_AGREEMENT_SECS + 1;
         assert!(check_agreement(&bad, None).is_err());
-        let state = FederationState { agreements: vec![s.clone()], revocations: vec![] };
+        let state = FederationState { agreements: vec![s.clone()], revocations: vec![], ..Default::default() };
         assert_eq!(agreement_status(&state, &s, 500), AgreementStatus::Pending);
         assert_eq!(agreement_status(&state, &s, 5_000), AgreementStatus::Active);
         assert_eq!(agreement_status(&state, &s, 100_001), AgreementStatus::Expired);
@@ -312,14 +364,14 @@ mod tests {
         for who in [&ia, &ib] {
             let r = sign_agreement_revocation(who, &ag, 2_000).unwrap();
             verify_agreement_revocation(&r, &ag).unwrap();
-            let state = FederationState { agreements: vec![s.clone()], revocations: vec![r] };
+            let state = FederationState { agreements: vec![s.clone()], revocations: vec![r], ..Default::default() };
             assert_eq!(agreement_status(&state, &s, 5_000), AgreementStatus::Revoked);
         }
         // un tiers ne peut pas révoquer
         let thief = DeviceIdentity::from_seed([9; 32]);
         let r = sign_agreement_revocation(&thief, &ag, 2_000).unwrap();
         assert!(verify_agreement_revocation(&r, &ag).is_err());
-        let state = FederationState { agreements: vec![s.clone()], revocations: vec![r] };
+        let state = FederationState { agreements: vec![s.clone()], revocations: vec![r], ..Default::default() };
         assert_eq!(agreement_status(&state, &s, 5_000), AgreementStatus::Active);
         // un autre numéro de série n'est pas révoqué
         let mut other = ag.clone();
@@ -344,5 +396,114 @@ mod tests {
         assert!(check_agreement(&ag, None).is_err());
         ag.a.seeds = (0..9).map(|i| format!("h{i}.example:1")).collect();
         assert!(check_agreement(&ag, None).is_err(), "trop de points d'entrée");
+    }
+
+    // --- Migration (Contrats v35) ---
+
+    fn mig_state(link_fp: Option<&str>) -> (FederationState, MeshId, DeviceIdentity, DeviceIdentity) {
+        let (ag, ia, ib) = agreement();
+        let sa = signed(&ag, &ia, &ib);
+        let fp = link_fp.map(String::from).unwrap_or_else(|| mesh_core::authority_fingerprint(&ag.a.authority_key));
+        let order = MigrationOrder {
+            serial: 1,
+            to_mesh: ag.a.clone(),
+            join_link: format!("https://maison.example/j/ABCD#ak={fp}"),
+            issued_at: 2_000,
+            deadline: 50_000,
+            leave_after_join: true,
+            report_url: "https://atelier.example".into(),
+        };
+        let st = FederationState { agreements: vec![sa], migration: Some(order), ..Default::default() };
+        (st, ag.b.mesh_id, ia, ib)
+    }
+
+    #[test]
+    fn ordre_de_migration_valide() {
+        let (st, me, _, _) = mig_state(None);
+        assert_eq!(verify_migration_order(&st, &me, 5_000).unwrap().serial, 1);
+    }
+
+    #[test]
+    fn ordre_de_migration_refus_surs() {
+        let (st, me, ia, ib) = mig_state(None);
+        // échéance
+        assert!(verify_migration_order(&st, &me, 50_000).unwrap_err().to_string().contains("échu"));
+        // aucun ordre
+        let none = FederationState { migration: None, ..st.clone() };
+        assert!(verify_migration_order(&none, &me, 5_000).is_err());
+        // accord absent
+        let no_ag = FederationState { agreements: vec![], ..st.clone() };
+        assert!(verify_migration_order(&no_ag, &me, 5_000).unwrap_err().to_string().contains("accord actif"));
+        // accord révoqué (par l'autorité cible)
+        let r = sign_agreement_revocation(&ia, &st.agreements[0].agreement, 3_000).unwrap();
+        let revoked = FederationState { revocations: vec![r], ..st.clone() };
+        assert!(verify_migration_order(&revoked, &me, 5_000).is_err());
+        // accord pas encore valide / expiré
+        assert!(verify_migration_order(&st, &me, 500).is_err());
+        // empreinte différente
+        let (other, me2, _, _) = mig_state(Some(&"ab".repeat(32)));
+        assert!(verify_migration_order(&other, &me2, 5_000).unwrap_err().to_string().contains("empreinte"));
+        // lien sans empreinte
+        let mut nofp = st.clone();
+        nofp.migration.as_mut().unwrap().join_link = "https://maison.example/j/ABCD".into();
+        assert!(verify_migration_order(&nofp, &me, 5_000).is_err());
+        // mesh cible qui n'est pas celui de l'accord (autre clé d'autorité)
+        let mut wrong = st.clone();
+        wrong.migration.as_mut().unwrap().to_mesh.authority_key = DeviceIdentity::from_seed([9; 32]).public();
+        assert!(verify_migration_order(&wrong, &me, 5_000).is_err());
+        // accord signé par une mauvaise clé : ignoré
+        let mut forged = st.clone();
+        forged.agreements[0].sig_b = Some(sign_agreement(&DeviceIdentity::from_seed([9; 32]), &forged.agreements[0].agreement).unwrap());
+        assert!(verify_migration_order(&forged, &me, 5_000).is_err());
+        // vers soi-même, échéance trop lointaine
+        let mut me_self = st.clone();
+        me_self.migration.as_mut().unwrap().to_mesh = st.agreements[0].agreement.b.clone();
+        assert!(verify_migration_order(&me_self, &me, 5_000).is_err());
+        let mut far = st.clone();
+        far.migration.as_mut().unwrap().deadline = 2_000 + MAX_MIGRATION_SECS + 1;
+        assert!(verify_migration_order(&far, &me, 5_000).is_err());
+        let _ = ib;
+    }
+
+    #[test]
+    fn rapport_de_migration_signe() {
+        use mesh_core::{MemberCert, NodeId};
+        let auth = DeviceIdentity::from_seed([2; 32]);
+        let dev = DeviceIdentity::from_seed([5; 32]);
+        let mesh_id = MeshId([2; 16]);
+        let cert = MemberCert {
+            version: 1,
+            mesh_id,
+            node_id: NodeId([5; 16]),
+            name: "laptop".into(),
+            identity_key: dev.public(),
+            wg_key: Key32([7; 32]),
+            mesh_ip: "10.74.0.5".parse().unwrap(),
+            routes: vec![],
+            roles: vec![],
+            serial: 1,
+            issued_at: 1,
+            expires_at: None,
+            owner: None,
+            owner_sub: None,
+        };
+        let sc = crate::sign_cert(&auth, &cert).unwrap();
+        let rep = MigrationReport { mesh_id, serial: 1, node_id: cert.node_id, state: "joined".into(), detail: "ok".into(), at: 10 };
+        let s = sign_migration_report(&dev, sc.clone(), rep.clone()).unwrap();
+        assert_eq!(verify_migration_report(&auth.public(), &mesh_id, &s, 20).unwrap().name, "laptop");
+        // état inconnu, rapport modifié, signé par une autre clé, autre nœud, mauvaise autorité
+        let mut bad_state = s.clone();
+        bad_state.report.state = "hacked".into();
+        assert!(verify_migration_report(&auth.public(), &mesh_id, &bad_state, 20).is_err());
+        let mut tampered = s.clone();
+        tampered.report.detail = "autre".into();
+        assert!(verify_migration_report(&auth.public(), &mesh_id, &tampered, 20).is_err());
+        let thief = DeviceIdentity::from_seed([6; 32]);
+        let forged = sign_migration_report(&thief, sc.clone(), rep.clone()).unwrap();
+        assert!(verify_migration_report(&auth.public(), &mesh_id, &forged, 20).is_err());
+        let mut other_node = rep.clone();
+        other_node.node_id = NodeId([6; 16]);
+        assert!(verify_migration_report(&auth.public(), &mesh_id, &sign_migration_report(&dev, sc.clone(), other_node).unwrap(), 20).is_err());
+        assert!(verify_migration_report(&thief.public(), &mesh_id, &s, 20).is_err());
     }
 }

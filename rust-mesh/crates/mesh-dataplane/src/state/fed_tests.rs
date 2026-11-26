@@ -223,7 +223,7 @@ fn deliver(n: &mut Node, m: &Mesh, version: u64, fed: FederationState, crl: Sign
 }
 
 fn fed(ag: &SignedAgreement) -> FederationState {
-    FederationState { agreements: vec![ag.clone()], revocations: vec![] }
+    FederationState { agreements: vec![ag.clone()], revocations: vec![], ..Default::default() }
 }
 
 fn pump(a: &mut Node, b: &mut Node) {
@@ -375,7 +375,7 @@ fn refus_accord_revoque_par_un_cote_ou_l_autre() {
         let mut w = world();
         let who = if by_a { &w.ma.auth } else { &w.mb.auth };
         let rev: SignedAgreementRevocation = sign_agreement_revocation(who, &w.ag.agreement, now()).unwrap();
-        let st = FederationState { agreements: vec![w.ag.clone()], revocations: vec![rev] };
+        let st = FederationState { agreements: vec![w.ag.clone()], revocations: vec![rev], ..Default::default() };
         // un seul côté a reçu la révocation : le moteur de ce côté refuse déjà (l'autre l'apprendra par son autorité)
         if by_a {
             deliver(&mut w.a, &w.ma, 2, st, w.ma.crl(1, &[]));
@@ -623,7 +623,7 @@ fn revocation_de_l_accord_coupe_les_deux_moteurs() {
     assert!(send(&mut w.b, &mut w.a, &ipv4(ib, ia)));
     // B révoque l'accord ; A l'apprend de son autorité
     let rev = sign_agreement_revocation(&w.mb.auth, &w.ag.agreement, now()).unwrap();
-    let st = FederationState { agreements: vec![w.ag.clone()], revocations: vec![rev] };
+    let st = FederationState { agreements: vec![w.ag.clone()], revocations: vec![rev], ..Default::default() };
     deliver(&mut w.b, &w.mb, 2, st.clone(), w.mb.crl(1, &[]));
     assert_eq!(foreign_count(&w.b), 0, "B coupe aussitôt");
     assert!(!send(&mut w.b, &mut w.a, &ipv4(ib, ia)));

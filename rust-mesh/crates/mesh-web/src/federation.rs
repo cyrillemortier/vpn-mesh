@@ -688,4 +688,82 @@ mod tests {
         assert_eq!(c, 403, "code à usage unique");
         assert_eq!(mesh_node::federation::load_federation(&a.dir).agreements.len(), 1);
     }
+
+    /// Campagne d'accueil sur A, migration lancée depuis B, rapports signés des appareils de B (Contrats v35).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn migration_campagne_ordre_et_rapports() {
+        let (a, b) = (authority("maison", "10.73.0.0/16").await, authority("atelier", "10.74.0.0/16").await);
+        // sans accord : campagne possible chez A, mais B refuse de lancer la migration
+        let (c, v) = call(a.console, "POST", "/api/console/migration/campaigns", W, r#"{"note":"atelier","devices":5,"days":7}"#).await;
+        assert_eq!(c, 200, "{v}");
+        let link = v["url"].as_str().unwrap().to_string();
+        assert!(link.contains("/j/") && link.contains("#ak="));
+        let start = json!({ "join_link": link, "days": 7 }).to_string();
+        let (c, v) = call(b.console, "POST", "/api/console/migration/start", W, &start).await;
+        assert_eq!(c, 400, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("accord"), "{v}");
+        // bornes de la campagne
+        for bad in [r#"{"devices":0,"days":7}"#, r#"{"devices":501,"days":7}"#, r#"{"devices":5,"days":0}"#, r#"{"devices":5,"days":31}"#] {
+            let (c, _) = call(a.console, "POST", "/api/console/migration/campaigns", W, bad).await;
+            assert_eq!(c, 400, "{bad}");
+        }
+        // écriture sans en-tête console refusée
+        let (c, _) = call(b.console, "POST", "/api/console/migration/start", &[("Content-Type", "application/json")], &start).await;
+        assert_ne!(c, 200);
+        // accord actif A <-> B
+        let offer_link = offer(&a, OFFER).await;
+        let (c, v) = call(b.console, "POST", "/api/console/federation/accept", W, &json!({ "link": offer_link }).to_string()).await;
+        assert_eq!(c, 200, "{v}");
+        // la campagne est listée chez A, pas dans les invitations ordinaires
+        let (_, v) = call(a.console, "GET", "/api/console/migration", &[], "").await;
+        assert_eq!(v["campaigns"].as_array().unwrap().len(), 1);
+        let (_, v) = call(a.console, "GET", "/api/console/overview", &[], "").await;
+        assert!(v["codes"].as_array().unwrap().is_empty(), "une campagne n'est pas une invitation ordinaire");
+        // B lance la migration
+        let (c, v) = call(b.console, "POST", "/api/console/migration/start", W, &start).await;
+        assert_eq!(c, 200, "{v}");
+        let serial = v["serial"].as_u64().unwrap();
+        // un appareil membre de B : contexte à jour, ordre vérifié
+        let dev = std::env::temp_dir().join(format!("mesh-mig-dev-{}", mesh_core::NodeId::random().unwrap().short()));
+        std::fs::create_dir_all(&dev).unwrap();
+        let req = mesh_node::create_join_request(&dev, "portable", 51820).unwrap();
+        let (_, bundle) = mesh_node::admit(&b.dir, &req, &mesh_node::AdmitOptions::default()).unwrap();
+        mesh_node::join(&dev, &bundle).unwrap();
+        let (_, signed) = mesh_node::load_context(&b.dir).unwrap();
+        mesh_node::save_context(&dev, &signed).unwrap();
+        let o = match mesh_node::migration::check(&dev, mesh_core::now_secs()) {
+            mesh_node::migration::Decision::Run(o) => o,
+            d => panic!("{d:?}"),
+        };
+        assert_eq!((o.serial, o.to_mesh.name.as_str(), o.report_url.as_str()), (serial, "maison", &format!("http://{}", b.public)[..]));
+        // tout est « pending » dans la console de B
+        let (_, v) = call(b.console, "GET", "/api/console/migration", &[], "").await;
+        assert_eq!(v["migration"]["counts"]["pending"], 2, "{v}");
+        // le rapport signé de l'appareil arrive au portail public de B
+        let rep = mesh_node::migration::build_report(&dev, serial, "joined", "mesh maison joint").unwrap();
+        let tok = mesh_core::encode_token(mesh_node::migration::REPORT_PREFIX, &rep).unwrap();
+        let (c, _) = pubcall(b.public, "POST", "/api/federation/migration/report", &json!({ "report": tok }).to_string()).await;
+        assert_eq!(c, 200);
+        let (_, v) = call(b.console, "GET", "/api/console/migration", &[], "").await;
+        assert_eq!(v["migration"]["counts"]["joined"], 1, "{v}");
+        let n = v["migration"]["nodes"].as_array().unwrap().iter().find(|n| n["name"] == "portable").unwrap().clone();
+        assert_eq!(n["detail"], "mesh maison joint");
+        // refus : jeton falsifié, rapport d'un autre mesh (portail de A), jeton invalide
+        let mut forged = rep.clone();
+        forged.report.state = "left".into();
+        forged.report.at += 5;
+        let ftok = mesh_core::encode_token(mesh_node::migration::REPORT_PREFIX, &forged).unwrap();
+        let (c, _) = pubcall(b.public, "POST", "/api/federation/migration/report", &json!({ "report": ftok }).to_string()).await;
+        assert_eq!(c, 403);
+        let (c, _) = pubcall(a.public, "POST", "/api/federation/migration/report", &json!({ "report": tok }).to_string()).await;
+        assert_eq!(c, 403, "A n'a aucune migration en cours");
+        let (c, _) = pubcall(b.public, "POST", "/api/federation/migration/report", r#"{"report":"rmmig1.zzz"}"#).await;
+        assert_eq!(c, 403);
+        // annulation : l'ordre disparaît du contexte
+        let (c, _) = call(b.console, "DELETE", "/api/console/migration", W, "").await;
+        assert_eq!(c, 200);
+        assert!(mesh_node::load_context(&b.dir).unwrap().0.federation.migration.is_none());
+        let (_, v) = call(b.console, "GET", "/api/console/migration", &[], "").await;
+        assert!(v["migration"]["order"].is_null());
+    }
 }

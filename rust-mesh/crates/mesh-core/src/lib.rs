@@ -54,6 +54,8 @@ pub mod sig_context {
     /// Accord de fédération (chaque autorité signe) et sa révocation (Contrats v32).
     pub const FEDERATION_AGREEMENT: &[u8] = b"rust-mesh/federation-agreement/v1\0";
     pub const FEDERATION_REVOKE: &[u8] = b"rust-mesh/federation-revoke/v1\0";
+    /// Rapport d'état d'un nœud pendant une migration (Contrats v35), signé par sa clé d'identité.
+    pub const MIGRATION_REPORT: &[u8] = b"rust-mesh/migration-report/v1\0";
 }
 
 // ---------------------------------------------------------------------------

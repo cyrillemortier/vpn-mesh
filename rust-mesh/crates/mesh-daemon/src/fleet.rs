@@ -20,6 +20,11 @@ pub(crate) fn single_mesh_mode(env: &EnvConfig) -> bool {
         || mesh_web::PortalConfig::from_env(PathBuf::new()).is_some()
 }
 
+/// Attente maximale d'une connexion au mesh rejoint avant de quitter l'ancien.
+const MIGRATE_WAIT_SECS: u64 = 120;
+/// Période de lecture des ordres de migration dans les contextes.
+const MIGRATE_TICK_SECS: u64 = 30;
+
 #[derive(Default)]
 struct FleetInner {
     meshes: BTreeMap<String, Arc<Daemon>>,
@@ -38,12 +43,16 @@ pub(crate) struct Fleet {
     cmd: Mutex<()>,
     /// Démon sans mesh : état « needs-join » quand l'appareil n'a encore rien rejoint.
     idle: Arc<Daemon>,
+    /// Une campagne de migration est en cours d'exécution sur cet appareil (Contrats v35).
+    migrating: std::sync::atomic::AtomicBool,
+    /// Attente (secondes) d'un pair connecté dans le mesh rejoint avant de quitter l'ancien ; 0 : pas d'attente (tests).
+    migrate_wait: std::sync::atomic::AtomicU64,
 }
 
 impl Fleet {
     pub(crate) fn new(state: PathBuf, env: EnvConfig) -> Arc<Self> {
         let idle = Daemon::spawn_new(meshes::meshes_dir(&state).join(".idle"), env.clone(), None, None);
-        Arc::new_cyclic(|me| Fleet { state, env, me: me.clone(), inner: Default::default(), cmd: Mutex::new(()), idle })
+        Arc::new_cyclic(|me| Fleet { state, env, me: me.clone(), inner: Default::default(), cmd: Mutex::new(()), idle, migrating: Default::default(), migrate_wait: std::sync::atomic::AtomicU64::new(MIGRATE_WAIT_SECS) })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, FleetInner> {
@@ -308,10 +317,122 @@ impl Fleet {
         Ok(())
     }
 
+
+    /// Un passage de la campagne de migration (Contrats v35) : pour chaque mesh de l'appareil dont le contexte signé porte un
+    /// ordre non traité, le revérifie puis l'exécute (ou le refuse et le rapporte). Un seul passage à la fois.
+    pub(crate) async fn migrate_tick(self: &Arc<Self>) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.migrating.swap(true, SeqCst) {
+            return;
+        }
+        for (_, d) in self.entries() {
+            let me = self.clone();
+            let join_me = me.clone();
+            let order_dir = d.dir.clone();
+            me.migrate_one(d, move |link, name, uuid| async move { join_me.join_for_migration(link, name, uuid).await }, order_dir).await;
+        }
+        self.migrating.store(false, SeqCst);
+    }
+
+    /// Rejoint le mesh cible par le lien de l'ordre et rend son démon.
+    async fn join_for_migration(self: &Arc<Self>, link: String, name: Option<String>, uuid: String) -> Result<Arc<Daemon>> {
+        let r = self.join(link, name, false).await?;
+        if r.prompt.is_some() {
+            bail!("le lien d'accueil exige une connexion interactive (non prise en charge pour une migration)");
+        }
+        self.entries().into_iter().find(|(e, _)| e.uuid == uuid).map(|(_, d)| d).context("mesh rejoint introuvable")
+    }
+
+    async fn migrate_one<F, Fut>(self: &Arc<Self>, d: Arc<Daemon>, join: F, dir: PathBuf)
+    where
+        F: FnOnce(String, Option<String>, String) -> Fut,
+        Fut: std::future::Future<Output = Result<Arc<Daemon>>>,
+    {
+        use mesh_node::migration as mig;
+        let now = mesh_core::now_secs();
+        let order = match mig::check(&dir, now) {
+            mig::Decision::Idle => return,
+            mig::Decision::Refuse(o, why) => {
+                warn!(serial = o.serial, why = %why, "migration refusée");
+                self.note(&dir, &o, "failed", &why).await;
+                return;
+            }
+            mig::Decision::Run(o) => *o,
+        };
+        info!(to = %order.to_mesh.name, serial = order.serial, "migration : ordre vérifié, adhésion au mesh cible");
+        self.note(&dir, &order, "pending", &format!("adhésion à « {} » en cours", order.to_mesh.name)).await;
+        let name = mesh_node::load(&dir).ok().map(|n| n.config.name.clone());
+        let target = match join(order.join_link.clone(), name, order.to_mesh.mesh_id.uuid().to_string()).await {
+            Ok(t) => t,
+            Err(e) => {
+                warn!(error = %format!("{e:#}"), "migration : adhésion échouée");
+                self.note(&dir, &order, "failed", &format!("adhésion refusée : {e:#}")).await;
+                return;
+            }
+        };
+        // « joint et connecté » : au moins un pair connecté dans le mesh cible (sinon on garde l'ancien mesh).
+        let wait = self.migrate_wait.load(std::sync::atomic::Ordering::SeqCst);
+        if wait > 0 && !wait_connected(&target, wait).await {
+            self.note(&dir, &order, "failed", "mesh cible joint mais aucun pair connecté : ce mesh est conservé").await;
+            return;
+        }
+        self.note(&dir, &order, "joined", &format!("mesh « {} » joint", order.to_mesh.name)).await;
+        if !order.leave_after_join {
+            return;
+        }
+        // Le rapport « left » est signé AVANT de quitter (l'identité de ce mesh disparaît avec lui), envoyé après.
+        let left = mig::build_report(&dir, order.serial, "left", "mesh quitté après migration").ok();
+        match self.leave(d).await {
+            Ok(_) => {
+                info!(serial = order.serial, "migration : ancien mesh quitté");
+                if let Some(r) = left.filter(|_| !order.report_url.is_empty()) {
+                    let url = order.report_url.clone();
+                    let _ = tokio::task::spawn_blocking(move || mig::send_report(&url, &r)).await;
+                }
+            }
+            Err(e) => {
+                warn!(error = %format!("{e:#}"), "migration : départ de l'ancien mesh impossible");
+                self.note(&dir, &order, "failed", &format!("mesh cible joint, mais départ impossible : {e:#}")).await;
+            }
+        }
+    }
+
+    /// Enregistre l'état local et le rapporte à l'autorité d'origine (au mieux).
+    async fn note(&self, dir: &Path, order: &mesh_core::federation::MigrationOrder, state: &str, detail: &str) {
+        use mesh_node::migration as mig;
+        let (dir, o, st, de) = (dir.to_path_buf(), order.clone(), state.to_string(), detail.to_string());
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = mig::set_local_state(&dir, &o, &st, &de);
+            if o.report_url.is_empty() {
+                return;
+            }
+            match mig::build_report(&dir, o.serial, &st, &de).and_then(|r| mig::send_report(&o.report_url, &r)) {
+                Ok(()) => {}
+                Err(e) => warn!(error = %format!("{e:#}"), "migration : rapport non envoyé"),
+            }
+        })
+        .await;
+    }
+
     pub(crate) async fn stop_all(&self) {
         for d in self.daemons() {
             d.stop().await;
         }
+    }
+}
+
+/// Attend qu'un pair soit connecté dans ce mesh (`secs` secondes au plus).
+async fn wait_connected(d: &Arc<Daemon>, secs: u64) -> bool {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        let connected = d.mesh_info().await.and_then(|i| i.status).and_then(|s| s.mesh).is_some_and(|m| m.peers.iter().any(|p| p.state == "connected"));
+        if connected {
+            return true;
+        }
+        if std::time::Instant::now() >= end {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     }
 }
 
@@ -374,6 +495,17 @@ pub(crate) async fn run_multi(opts: DaemonOptions, mut shutdown: watch::Receiver
         });
     }
 
+    let fm = fleet.clone();
+    let mut mig_stop = shutdown.clone();
+    let mig_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(MIGRATE_TICK_SECS)) => fm.migrate_tick().await,
+                _ = async { while !*mig_stop.borrow() { if mig_stop.changed().await.is_err() { break; } } } => break,
+            }
+        }
+    });
+
     let res = tokio::select! {
         r = &mut ipc => match r {
             Ok(Ok(())) => Ok(()),
@@ -383,6 +515,7 @@ pub(crate) async fn run_multi(opts: DaemonOptions, mut shutdown: watch::Receiver
         _ = async { while !*shutdown.borrow() { if shutdown.changed().await.is_err() { break; } } } => Ok(()),
     };
     info!("arrêt du démon");
+    mig_task.abort();
     let _ = ipc_stop_tx.send(true);
     fleet.stop_all().await;
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ipc).await;
@@ -503,5 +636,114 @@ mod tests {
         assert!(!single_mesh_mode(&EnvConfig::default()));
         assert!(single_mesh_mode(&EnvConfig { init_mesh_name: Some("x".into()), ..Default::default() }));
         assert!(single_mesh_mode(&EnvConfig { relay_addr: Some("0.0.0.0:1".into()), ..Default::default() }));
+    }
+
+    /// Appareil membre de « atelier » (B), accord actif avec « maison » (A) dont le répertoire est prêt à être adopté ;
+    /// l'ordre de migration est lancé et diffusé à l'appareil.
+    async fn migration_setup(leave: bool, cfg: Option<bool>) -> (PathBuf, Arc<Fleet>, PathBuf, PathBuf, String) {
+        use mesh_core::federation::{Exports, FederationAgreement, SignedAgreement};
+        let st = tmp("mig");
+        let mk = |d: &Path, n: &str, c: &str| {
+            init_mesh(d, &InitOptions { mesh_name: n.into(), cidr: c.parse().unwrap(), node_name: format!("{n}-auth"), listen_port: 51820, routes: vec![] }).unwrap();
+        };
+        let b = tmp("mig-b");
+        mk(&b, "atelier", "10.74.0.0/16");
+        let a = meshes::new_staging(&st).unwrap();
+        mk(&a, "maison", "10.73.0.0/16");
+        let now = mesh_core::now_secs();
+        let ag = FederationAgreement {
+            serial: 1,
+            a: mesh_node::federation::local_ref(&a).unwrap(),
+            b: mesh_node::federation::local_ref(&b).unwrap(),
+            exports_a: Exports::default(),
+            exports_b: Exports::default(),
+            not_before: now - 10,
+            not_after: now + 86_400,
+            signed_by_a: None,
+            signed_by_b: None,
+        };
+        let s = SignedAgreement { agreement: ag.clone(), sig_a: Some(mesh_node::federation::sign(&a, &ag).unwrap()), sig_b: Some(mesh_node::federation::sign(&b, &ag).unwrap()) };
+        mesh_node::federation::submit_agreement(&a, s.clone(), vec![]).unwrap();
+        mesh_node::federation::submit_agreement(&b, s, vec![]).unwrap();
+        // l'appareil, membre de B, dans l'état du démon
+        let dev = meshes::new_staging(&st).unwrap();
+        let req = mesh_node::create_join_request(&dev, "portable", 51820).unwrap();
+        let (_, bundle) = mesh_node::admit(&b, &req, &mesh_node::AdmitOptions::default()).unwrap();
+        mesh_node::join(&dev, &bundle).unwrap();
+        let entry = meshes::adopt(&st, &dev).unwrap();
+        let link = format!("http://127.0.0.1:1/j/ABCDEFGH#ak={}", mesh_core::authority_fingerprint(&ag.a.authority_key));
+        mesh_node::migration::start(&b, &link, now + 3600, leave, "http://127.0.0.1:1").unwrap();
+        let (_, signed) = mesh_node::load_context(&b).unwrap();
+        mesh_node::save_context(&entry.dir, &signed).unwrap();
+        if let Some(c) = cfg {
+            let mut n: mesh_node::NodeConfig = toml::from_str(&std::fs::read_to_string(entry.dir.join("node.toml")).unwrap()).unwrap();
+            n.allow_migration = Some(c);
+            std::fs::write(entry.dir.join("node.toml"), toml::to_string_pretty(&n).unwrap()).unwrap();
+        }
+        let f = Fleet::new(st.clone(), EnvConfig::default());
+        f.migrate_wait.store(0, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(f.load_existing().len(), 1);
+        (st, f, entry.dir, a, entry.uuid)
+    }
+
+    type BoxJoin = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Arc<Daemon>>> + Send>>;
+
+    /// Le « join » simulé adopte le répertoire de A (comme le ferait l'adhésion réelle) sans démarrer de moteur.
+    fn fake_join(f: &Arc<Fleet>, a: PathBuf) -> impl FnOnce(String, Option<String>, String) -> BoxJoin {
+        let f = f.clone();
+        move |_link, _name, _uuid| {
+            Box::pin(async move {
+                let entry = meshes::adopt(&f.state, &a)?;
+                let d = f.new_daemon(entry.dir.clone());
+                f.lock().meshes.insert(entry.uuid, d.clone());
+                Ok(d)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn migration_rejoint_puis_quitte_l_ancien_mesh() {
+        let (_st, f, dir, a, old) = migration_setup(true, None).await;
+        let d = f.pick(None).unwrap();
+        f.migrate_one(d, fake_join(&f, a), dir.clone()).await;
+        let es = f.entries();
+        assert_eq!(es.len(), 1, "A rejoint, B quitté");
+        assert_eq!(es[0].0.params.name, "maison");
+        assert_ne!(es[0].0.uuid, old);
+        assert!(!dir.exists(), "l'état de l'ancien mesh est effacé");
+    }
+
+    #[tokio::test]
+    async fn migration_sans_quitter_garde_les_deux_et_note_l_etat() {
+        let (_st, f, dir, a, _) = migration_setup(false, None).await;
+        let d = f.pick(None).unwrap();
+        f.migrate_one(d, fake_join(&f, a), dir.clone()).await;
+        assert_eq!(f.entries().len(), 2);
+        let l = mesh_node::migration::local_state(&dir).unwrap();
+        assert_eq!((l.state.as_str(), l.serial), ("joined", 1));
+        // l'ordre n'est plus rejoué
+        assert_eq!(mesh_node::migration::check(&dir, mesh_core::now_secs()), mesh_node::migration::Decision::Idle);
+    }
+
+    #[tokio::test]
+    async fn migration_refusee_par_configuration_ne_rejoint_rien() {
+        let (_st, f, dir, a, _) = migration_setup(true, Some(false)).await;
+        let d = f.pick(None).unwrap();
+        f.migrate_one(d, fake_join(&f, a), dir.clone()).await;
+        assert_eq!(f.entries().len(), 1);
+        let l = mesh_node::migration::local_state(&dir).unwrap();
+        assert_eq!(l.state, "failed");
+        assert!(l.detail.contains("allow_migration"));
+    }
+
+    #[tokio::test]
+    async fn migration_adhesion_echouee_garde_l_ancien_mesh() {
+        let (_st, f, dir, _a, _) = migration_setup(true, None).await;
+        let d = f.pick(None).unwrap();
+        f.migrate_one(d, |_, _, _| async { Err::<Arc<Daemon>, _>(anyhow::anyhow!("code invalide")) }, dir.clone()).await;
+        assert_eq!(f.entries().len(), 1, "on ne quitte jamais l'ancien mesh sans avoir rejoint le nouveau");
+        let l = mesh_node::migration::local_state(&dir).unwrap();
+        assert_eq!(l.state, "failed");
+        assert!(l.detail.contains("code invalide"));
     }
 }

@@ -27,6 +27,12 @@ pub struct FederationStore {
     /// `mesh_id` (hexadécimal) du pair -> URL du portail (publique, puis privée), pour lui notifier une révocation.
     #[serde(default)]
     pub peer_urls: BTreeMap<String, Vec<String>>,
+    /// Dernier numéro d'ordre de migration émis (Contrats v35) : jamais réutilisé.
+    #[serde(default)]
+    pub last_migration_serial: u64,
+    /// Dernier état rapporté par chaque nœud (`node_id` hexadécimal) pour l'ordre en cours (Contrats v35).
+    #[serde(default)]
+    pub migration_reports: BTreeMap<String, mesh_core::federation::MigrationNodeStatus>,
 }
 
 pub fn load_store(dir: &Path) -> FederationStore {
@@ -172,6 +178,8 @@ pub(crate) fn apply(dir: &Path, cmd: AuthCmd) -> crate::AuthReply {
             }
         }),
         AuthCmd::FedRevoke { rev, .. } => add_revocation(dir, rev),
+        AuthCmd::MigrationSet { order, now } => crate::migration::set_order(dir, order, now),
+        AuthCmd::MigrationReport { signed, now } => crate::migration::add_report(dir, *signed, now),
         _ => Err(anyhow!("commande inattendue")),
     };
     match r {

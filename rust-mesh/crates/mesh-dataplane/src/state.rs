@@ -3854,7 +3854,7 @@ mod tests {
         let signed = SignedAgreement { sig_a: Some(mesh_crypto::federation::sign_agreement(&auth, &ag).unwrap()), sig_b: Some(mesh_crypto::federation::sign_agreement(&peer_id, &ag).unwrap()), agreement: ag };
         assert!(a.st.status().federations.is_empty());
         let mut ctx = mesh_crypto::verify_context(&mesh, &context(&auth, &mesh, 4, None, 0, 1)).unwrap();
-        ctx.federation = FederationState { agreements: vec![signed], revocations: vec![] };
+        ctx.federation = FederationState { agreements: vec![signed], revocations: vec![], ..Default::default() };
         let signed_ctx = mesh_crypto::sign_context(&auth, &ctx).unwrap();
         a.st.adopt_context(signed_ctx, None, false, &mut a.io);
         let f = a.st.status().federations;

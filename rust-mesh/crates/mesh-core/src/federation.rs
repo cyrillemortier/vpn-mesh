@@ -172,11 +172,83 @@ pub struct FederationState {
     pub agreements: Vec<SignedAgreement>,
     #[serde(default)]
     pub revocations: Vec<SignedAgreementRevocation>,
+    /// Ordre de migration en cours (Contrats v35), diffusé avec le contexte signé de CE mesh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration: Option<MigrationOrder>,
+}
+
+/// Durée maximale entre l'émission d'un ordre de migration et son échéance.
+pub const MAX_MIGRATION_SECS: u64 = 30 * 86_400;
+/// Longueur maximale d'un lien d'accueil, d'une URL de rapport et d'un détail de rapport.
+pub const MAX_MIGRATION_LINK: usize = 512;
+pub const MAX_MIGRATION_DETAIL: usize = 200;
+/// États qu'un nœud peut rapporter.
+pub const MIGRATION_STATES: [&str; 4] = ["pending", "joined", "failed", "left"];
+
+/// Ordre donné par l'autorité d'un mesh à ses membres : rejoindre `to_mesh` avec `join_link` avant `deadline` (Contrats v35).
+/// Il vit dans le contexte signé : seule l'autorité du mesh peut l'émettre. Chaque nœud le revérifie (accord actif avec
+/// `to_mesh`, empreinte d'autorité du lien) avant d'agir.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MigrationOrder {
+    /// Numéro de l'ordre (croissant) : un nœud n'exécute chaque numéro qu'une fois.
+    pub serial: u64,
+    pub to_mesh: MeshRef,
+    /// Lien d'accueil du mesh cible (`https://hôte/j/<code>#ak=<empreinte>`).
+    pub join_link: String,
+    pub issued_at: u64,
+    pub deadline: u64,
+    /// Quitter le mesh d'origine une fois le mesh cible joint et connecté.
+    pub leave_after_join: bool,
+    /// URL de base du portail de l'autorité d'origine, où les nœuds rapportent leur état.
+    #[serde(default)]
+    pub report_url: String,
+}
+
+/// Empreinte d'autorité (`#ak=`) portée par un lien d'accueil `https://hôte/j/<code>#ak=<empreinte>`, en minuscules.
+pub fn link_fingerprint(link: &str) -> Option<String> {
+    let (_, frag) = link.trim().split_once('#')?;
+    frag.split('&').find_map(|kv| kv.strip_prefix("ak=")).map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty())
+}
+
+/// État rapporté par un nœud pour un ordre ; signé par la clé d'identité du nœud (certificat joint).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MigrationReport {
+    pub mesh_id: MeshId,
+    pub serial: u64,
+    pub node_id: crate::NodeId,
+    /// `pending`, `joined`, `failed` ou `left`.
+    pub state: String,
+    pub detail: String,
+    pub at: u64,
+}
+
+impl MigrationReport {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        to_cbor(self)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SignedMigrationReport {
+    pub report: MigrationReport,
+    /// Certificat courant du nœud dans le mesh d'origine.
+    pub cert: crate::SignedCert,
+    pub sig: Sig64,
+}
+
+/// Dernier état connu d'un nœud (stocké par l'autorité, affiché dans la console).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MigrationNodeStatus {
+    pub name: String,
+    pub serial: u64,
+    pub state: String,
+    pub detail: String,
+    pub at: u64,
 }
 
 impl FederationState {
     pub fn is_empty(&self) -> bool {
-        self.agreements.is_empty() && self.revocations.is_empty()
+        self.agreements.is_empty() && self.revocations.is_empty() && self.migration.is_none()
     }
     /// Révocation (de l'un ou l'autre côté) qui vise cet accord.
     pub fn revocation_of(&self, ag: &FederationAgreement) -> Option<&SignedAgreementRevocation> {

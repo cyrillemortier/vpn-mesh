@@ -232,7 +232,7 @@ mod tests {
     fn accord_actif_seulement() {
         let (a, b) = two();
         let s = signed(&a, &b, roles(&["x"]), roles(&["y"]), 100, 1000);
-        let st = FederationState { agreements: vec![s.clone()], revocations: vec![] };
+        let st = FederationState { agreements: vec![s.clone()], revocations: vec![], ..Default::default() };
         // vu depuis a : exports_in = ce que b exporte
         let l = links(&st, &a.0.mesh_id, &a.0.authority_key, 500);
         assert_eq!(l.len(), 1);
@@ -251,13 +251,13 @@ mod tests {
         // révoqué par l'un ou l'autre côté
         for who in [&a.1, &b.1] {
             let r = sign_agreement_revocation(who, &s.agreement, 600).unwrap();
-            let st = FederationState { agreements: vec![s.clone()], revocations: vec![r] };
+            let st = FederationState { agreements: vec![s.clone()], revocations: vec![r], ..Default::default() };
             assert!(links(&st, &a.0.mesh_id, &a.0.authority_key, 700).is_empty());
         }
         // signature d'un côté falsifiée : ignoré
         let mut bad = s.clone();
         bad.agreement.exports_b.exits = true;
-        let st = FederationState { agreements: vec![bad], revocations: vec![] };
+        let st = FederationState { agreements: vec![bad], revocations: vec![], ..Default::default() };
         assert!(links(&st, &a.0.mesh_id, &a.0.authority_key, 500).is_empty());
     }
 
@@ -291,7 +291,7 @@ mod tests {
     fn admission_et_refus() {
         let (a, b) = two();
         let s = signed(&a, &b, Exports::default(), Exports { roles: vec!["web".into()], nodes: vec!["Bob".into()], ..Default::default() }, 0, 1000);
-        let st = FederationState { agreements: vec![s], revocations: vec![] };
+        let st = FederationState { agreements: vec![s], revocations: vec![], ..Default::default() };
         let l = &links(&st, &a.0.mesh_id, &a.0.authority_key, 500)[0];
         let crl = RevocationList { mesh_id: l.peer.mesh_id, version: 1, entries: vec![], issued_at: 0 };
         let ok = cert(2, "srv", "10.71.0.5", &["web"]);
@@ -312,7 +312,7 @@ mod tests {
         let (a, b) = two();
         let eb = Exports { exits: true, subnets: vec!["192.168.50.0/24".parse().unwrap()], ..Default::default() };
         let s = signed(&a, &b, Exports::default(), eb, 0, 1000);
-        let st = FederationState { agreements: vec![s], revocations: vec![] };
+        let st = FederationState { agreements: vec![s], revocations: vec![], ..Default::default() };
         let l = &links(&st, &a.0.mesh_id, &a.0.authority_key, 500)[0];
         let mut e = cert(2, "gw", "10.71.0.9", &["exit"]);
         assert!(node_exported(l, &e), "une sortie exportée est joignable par son rôle exit");
