@@ -9,6 +9,7 @@ license.workspace = true
 mesh-core.workspace = true
 mesh-proto.workspace = true
 mesh-node.workspace = true
+mesh-oidc.workspace = true
 mesh-dataplane.workspace = true
 anyhow.workspace = true
 ipnet.workspace = true
@@ -23,6 +24,8 @@ ureq = { version = "3.5", default-features = false, features = ["rustls"] }
 futures-util = { version = "0.3", default-features = false }
 
 [dev-dependencies]
+ring = "0.17"
+base64.workspace = true
 socket2.workspace = true
 tokio-tungstenite = "0.29"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }

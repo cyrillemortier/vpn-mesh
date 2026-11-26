@@ -36,6 +36,11 @@ pub struct PortalConfig {
     pub android_cert_sha256: Vec<String>,
     /// Groupe administrateur (`MESH_PORTAL_ADMIN_GROUP`, défaut `admins`).
     pub admin_group: String,
+    /// `MESH_FEDERATION_REQUIRE_LOGIN` (défaut false) : avec Keycloak configuré, créer/accepter/contresigner un accord et les
+    /// invitations « connexion requise » exigent la connexion OIDC d'un administrateur (Contrats v34).
+    pub federation_require_login: bool,
+    /// `MESH_OIDC_ADMIN_GROUP` : groupe administrateur de ces étapes (défaut : `MESH_PORTAL_ADMIN_GROUP`).
+    pub oidc_admin_group: String,
 }
 
 impl PortalConfig {
@@ -58,6 +63,8 @@ impl PortalConfig {
                 .map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
                 .unwrap_or_default(),
             admin_group: get("MESH_PORTAL_ADMIN_GROUP").unwrap_or_else(|| "admins".into()),
+            federation_require_login: get("MESH_FEDERATION_REQUIRE_LOGIN").is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes")),
+            oidc_admin_group: get("MESH_OIDC_ADMIN_GROUP").unwrap_or_default(),
         }
     }
 }
@@ -74,6 +81,8 @@ pub struct PortalState {
     pub(crate) code_rl: RateLimiter,
     /// Diffusion d'une nouvelle liste de révocation (Contrats v10 : admission qui remplace d'anciennes identités).
     crl_sink: std::sync::Mutex<Option<CrlSink>>,
+    /// Connexions OIDC d'administrateurs en cours ou réussies (Contrats v34).
+    pub(crate) logins: Arc<crate::oidc_login::Logins>,
 }
 
 /// Rappel appelé avec la liste de révocation produite par une admission (déjà persistée).
@@ -104,6 +113,7 @@ impl PortalState {
             ip_rl: RateLimiter::new(10, 60),
             code_rl: RateLimiter::new(5, 60),
             crl_sink: std::sync::Mutex::new(None),
+            logins: Default::default(),
             cfg,
         }))
     }
@@ -214,7 +224,7 @@ async fn api_qr(State(st): State<Arc<PortalState>>, h: HeaderMap) -> Response {
 pub(crate) fn code_json(st: &PortalState, e: &CodeEntry) -> serde_json::Value {
     json!({ "id": e.id, "url": st.link(&e.code), "owner_name": e.owner_name, "note": e.note,
             "created_at": e.created_at, "expires_at": e.expires_at, "uses_left": e.uses_left, "max_uses": e.max_uses,
-            "can_invite": e.grant_invite })
+            "can_invite": e.grant_invite, "require_login": e.require_login })
 }
 
 async fn list_codes(State(st): State<Arc<PortalState>>, h: HeaderMap) -> Response {
@@ -308,6 +318,9 @@ pub(crate) async fn assetlinks(State(st): State<Arc<PortalState>>) -> Response {
 struct Enroll {
     code: String,
     join_request: String,
+    /// ID token OIDC du porteur, exigé par un code « connexion requise » (Contrats v34).
+    #[serde(default)]
+    id_token: Option<String>,
 }
 
 /// Taille maximale du corps de `/api/enroll` (Contrats v8) : une JoinRequest tient en quelques Ko.
@@ -345,6 +358,34 @@ pub(crate) async fn enroll(State(st): State<Arc<PortalState>>, ConnectInfo(peer)
     if !st.store.may_redeem(&code, t) {
         return generic_error(StatusCode::FORBIDDEN); // aucune écriture, aucun décodage
     }
+    // Code « connexion requise » (Contrats v34) : ID token du porteur vérifié AVANT de consommer le code ; son `sub` est inscrit
+    // dans le certificat (`owner_sub`). Réponse 401 `login_required` (avec l'émetteur) pour que le client lance la connexion.
+    let mut login_owner: Option<(String, String)> = None;
+    if st.store.requires_login(&code) {
+        let Ok(Some(cfg)) = mesh_node::load_oidc(&st.cfg.state_dir) else { return generic_error(StatusCode::FORBIDDEN) };
+        let need = |msg: &str| json_resp(StatusCode::UNAUTHORIZED, json!({ "error": msg, "login_required": true, "oidc_issuer": cfg.issuer, "oidc_client_id": cfg.client_id }));
+        let Some(tok) = req.id_token.clone().filter(|t| !t.is_empty()) else { return need("connexion Keycloak requise pour ce code") };
+        let c2 = cfg.clone();
+        let verified = tokio::task::spawn_blocking(move || {
+            let cache = mesh_oidc::JwksCache::global();
+            match mesh_oidc::verify_id_token(&tok, &c2, cache, now()) {
+                Err(mesh_oidc::VerifyError::Transient(_)) => {
+                    let _ = cache.refresh_blocking(&c2.issuer);
+                    mesh_oidc::verify_id_token(&tok, &c2, cache, now())
+                }
+                other => other,
+            }
+        })
+        .await;
+        match verified {
+            Ok(Ok(id)) => login_owner = Some((id.owner, id.sub)),
+            Ok(Err(e)) => {
+                warn!(%ip, error = %e, "enrôlement : connexion refusée");
+                return need(&e.to_string());
+            }
+            Err(_) => return generic_error(StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    }
     // Demande vérifiée (signature, borne de taille déjà appliquée) AVANT de consommer le code :
     // une demande invalide ne touche plus au code, et le `node_id` reconnaît un réessai (Contrats v18).
     let Ok(node) = mesh_node::join_request_node_id(&req.join_request) else {
@@ -359,7 +400,7 @@ pub(crate) async fn enroll(State(st): State<Arc<PortalState>>, ConnectInfo(peer)
         }
     };
     let dir = st.cfg.state_dir.clone();
-    let owner = (redeemed.owner_name.clone(), redeemed.owner.clone());
+    let owner = login_owner.unwrap_or_else(|| (redeemed.owner_name.clone(), redeemed.owner.clone()));
     let jr = req.join_request;
     let grant_invite = redeemed.grant_invite;
     let res = tokio::task::spawn_blocking(move || mesh_node::admit_portal(&dir, &jr, owner, grant_invite)).await;
@@ -497,6 +538,7 @@ mod tests {
             private_url: Some("https://priv.test".into()),
             android_cert_sha256: vec!["AA:BB".into()],
             admin_group: "admins".into(),
+            ..Default::default()
         })
         .unwrap();
         let (tx, rx) = watch::channel(false);

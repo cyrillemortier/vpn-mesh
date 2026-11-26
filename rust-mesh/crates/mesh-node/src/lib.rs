@@ -1286,6 +1286,12 @@ impl<'a> BasePlan<'a> {
 /// Adhésion par lien d'enrôlement (QR / `mesh join https://…/j/<code>#ak=…`), sans UDP :
 /// POST `/api/enroll`, puis vérification du bundle (épinglage `ak`) et application.
 pub async fn join_with_url(dir: &Path, url: &str, node_name: &str, listen_port: u16, extra_seeds: &[String]) -> Result<MemberCert> {
+    join_with_url_hooks(dir, url, node_name, listen_port, extra_seeds, JoinHooks::default()).await
+}
+
+/// Comme `join_with_url`. Si le code exige une connexion (HTTP 401 `login_required`, Contrats v34), device flow OIDC (le prompt
+/// est remis à `hooks.on_prompt`), puis l'ID token accompagne la demande ; le `sub` est inscrit dans le certificat.
+pub async fn join_with_url_hooks(dir: &Path, url: &str, node_name: &str, listen_port: u16, extra_seeds: &[String], hooks: JoinHooks) -> Result<MemberCert> {
     let link = parse_join_url(url)?;
     if let Ok(cur) = read_toml::<MeshParams>(&dir.join(MESH_FILE)) {
         bail!("ce nœud appartient déjà au mesh « {} » (utilisez `mesh leave` d'abord)", cur.name);
@@ -1296,6 +1302,7 @@ pub async fn join_with_url(dir: &Path, url: &str, node_name: &str, listen_port: 
     let request = mesh_crypto::sign_join_request(&identity, &body)?;
     let token = mesh_core::encode_token(JOIN_REQUEST_PREFIX, &request)?;
     let payload = serde_json::json!({ "code": link.code, "join_request": token }).to_string();
+    let (code2, token2) = (link.code.clone(), token.clone());
     let l2 = link.clone();
     let (bundle_token, via_entry) = tokio::task::spawn_blocking(move || -> Result<(String, Option<String>)> {
         let mut fetch = |base: &str, t: std::time::Duration| fetch_info(base, t);
@@ -1314,8 +1321,30 @@ pub async fn join_with_url(dir: &Path, url: &str, node_name: &str, listen_port: 
                     continue;
                 }
             };
-            let status = resp.status().as_u16();
-            let text = resp.body_mut().read_to_string().map_err(|e| anyhow!("{e}"))?;
+            let mut status = resp.status().as_u16();
+            let mut text = resp.body_mut().read_to_string().map_err(|e| anyhow!("{e}"))?;
+            if status == 401
+                && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
+                && v["login_required"].as_bool() == Some(true)
+            {
+                let (Some(issuer), Some(client_id)) = (v["oidc_issuer"].as_str(), v["oidc_client_id"].as_str()) else {
+                    bail!("connexion requise mais l'autorité n'indique pas son émetteur OIDC");
+                };
+                let id_token = mesh_oidc::device_login(
+                    issuer,
+                    client_id,
+                    &mut |p| (hooks.on_prompt)(p),
+                    &|| hooks.cancel.load(std::sync::atomic::Ordering::Relaxed),
+                )?;
+                let body = serde_json::json!({ "code": code2, "join_request": token2, "id_token": id_token }).to_string();
+                let mut r2 = web_agent(std::time::Duration::from_secs(20))
+                    .post(&format!("{base}/api/enroll"))
+                    .content_type("application/json")
+                    .send(body)
+                    .map_err(|e| anyhow!("autorité injoignable ({base}) : {e}"))?;
+                status = r2.status().as_u16();
+                text = r2.body_mut().read_to_string().map_err(|e| anyhow!("{e}"))?;
+            }
             if status != 200 {
                 let msg = serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| v["error"].as_str().map(String::from));
                 bail!("enrôlement refusé (HTTP {status}){}", msg.map(|m| format!(" : {m}")).unwrap_or_default());

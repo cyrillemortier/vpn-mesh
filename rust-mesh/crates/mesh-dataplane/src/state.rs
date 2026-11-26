@@ -749,6 +749,7 @@ impl State {
         let enc = peer.shared.tunn().encapsulate(pkt, out);
         match enc {
             TunnResult::WriteToNetwork(d) => {
+                peer.shared.count_tx_pkt();
                 peer.note_tx(ep, d, Instant::now());
                 io.udp(ep, d)
             }
@@ -1022,6 +1023,7 @@ impl State {
                     } else if guard.is_some_and(|g| g.denies(peer.svc_ok, pkt)) {
                         debug!(peer = %id.short(), %sip, "service protégé (SSH, écran) : pair non autorisé, paquet abandonné");
                     } else {
+                        peer.shared.count_rx_pkt();
                         io.tun(pkt);
                     }
                     break;
@@ -1037,6 +1039,7 @@ impl State {
                     } else if guard.is_some_and(|g| g.denies(peer.svc_ok, pkt)) {
                         debug!(peer = %id.short(), %sip, "service protégé (SSH, écran) : pair non autorisé, paquet abandonné");
                     } else {
+                        peer.shared.count_rx_pkt();
                         io.tun(pkt);
                     }
                     break;
@@ -2509,6 +2512,8 @@ impl State {
                     last_handshake_secs: handshake_age(hs, p.shared.last_handshake(), now).map(|d| d.as_secs()),
                     tx_bytes: tx as u64,
                     rx_bytes: rx as u64,
+                    tx_packets: p.shared.packets().1,
+                    rx_packets: p.shared.packets().0,
                     rtt_ms: rtt,
                     routes: p.cert.routes.clone(),
                     offline,
@@ -2593,7 +2598,7 @@ impl State {
             dns_share_cfg: self.dns.share.clone(),
             dns_use_shared: self.dns.use_shared,
             dns_shared: self.dns_shared_status(now),
-            federations: mesh_crypto::federation::views(&self.ctx_federation, &self.mesh.mesh_id, mesh_core::now_secs()),
+            federations: self.federation_views(),
         }
     }
 
@@ -2729,6 +2734,39 @@ impl State {
             self.sink.set_exit(&want);
             self.exit_applied = if want.default_route { Some(want) } else { None };
         }
+    }
+
+    /// Accords du mesh avec les compteurs des pairs étrangers acceptés sous chacun (Contrats v34).
+    fn federation_views(&self) -> Vec<mesh_core::federation::FederationView> {
+        use mesh_core::federation::FederationPeerTraffic;
+        let mut views = mesh_crypto::federation::views(&self.ctx_federation, &self.mesh.mesh_id, mesh_core::now_secs());
+        for v in &mut views {
+            for p in self.peers.values() {
+                let Some(f) = p.foreign.as_ref() else { continue };
+                if f.mesh_id.to_string() != v.peer_mesh_id {
+                    continue;
+                }
+                let (_, tx, rx, _, _) = p.shared.tunn().stats();
+                let (rxp, txp) = p.shared.packets();
+                let path = self.path_of(p.endpoint()).to_string();
+                let exit_used = self.exit_active.contains(&p.node_id);
+                let t = &mut v.traffic;
+                t.peers_seen += 1;
+                if path == "relay" {
+                    t.peers_relay += 1;
+                } else {
+                    t.peers_direct += 1;
+                }
+                t.rx_bytes += rx as u64;
+                t.tx_bytes += tx as u64;
+                t.rx_packets += rxp;
+                t.tx_packets += txp;
+                t.exits_used += exit_used as u32;
+                t.peers.push(FederationPeerTraffic { name: p.display_name(), path, rx_bytes: rx as u64, tx_bytes: tx as u64, rx_packets: rxp, tx_packets: txp, exit_used });
+            }
+            v.traffic.peers.sort_by(|a, b| a.name.cmp(&b.name));
+        }
+        views
     }
 
     fn exit_nodes(&self, now: Instant) -> Vec<ExitNodeStatus> {

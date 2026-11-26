@@ -862,11 +862,6 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
         let name = name.or_else(|| self.env.node_name.clone()).unwrap_or_else(hostname);
         let port = self.env.listen_port.unwrap_or(DEFAULT_PORT);
         let t = task.clone();
-        if mesh_node::is_join_url(&invite) {
-            // Lien d'enrôlement HTTPS (QR / portail) : pas d'UDP ni d'OIDC, le code fait foi.
-            let res = mesh_node::join_with_url(&self.dir, &invite, &name, port, &self.env.extra_seeds).await;
-            return self.finish_join(task, res).await;
-        }
         let hooks = mesh_node::JoinHooks {
             on_prompt: Arc::new(move |p| {
                 warn!("authentification requise : ouvrez {} (code {})", p.best_url(), p.user_code);
@@ -880,6 +875,12 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
             }),
             cancel: task.cancel.clone(),
         };
+        if mesh_node::is_join_url(&invite) {
+            // Lien d'enrôlement HTTPS (QR / portail) : pas d'UDP ; le code fait foi, et une connexion OIDC n'est demandée
+            // que si le code l'exige (Contrats v34).
+            let res = mesh_node::join_with_url_hooks(&self.dir, &invite, &name, port, &self.env.extra_seeds, hooks).await;
+            return self.finish_join(task, res).await;
+        }
         let res = mesh_node::join_with_invite_hooks(&self.dir, &invite, &name, port, &self.env.extra_seeds, hooks).await;
         self.finish_join(task, res).await;
     }

@@ -206,6 +206,11 @@ pub struct PeerStatus {
     pub last_handshake_secs: Option<u64>,
     pub tx_bytes: u64,
     pub rx_bytes: u64,
+    /// Paquets de données échangés depuis le démarrage (Contrats v34).
+    #[serde(default)]
+    pub tx_packets: u64,
+    #[serde(default)]
+    pub rx_packets: u64,
     pub rtt_ms: Option<u32>,
     pub routes: Vec<Ipv4Net>,
     /// `lan`, `internet`, `relay` ou `inconnu` (vide chez les anciens statuts : déduit de `endpoint`).

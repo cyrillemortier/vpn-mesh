@@ -60,6 +60,9 @@ pub struct Shared {
     relay_ep: Mutex<Option<SocketAddr>>,
     /// Dernière réception authentifiée par un chemin DIRECT (hors relais).
     last_direct_rx: AtomicU64,
+    /// Paquets de données IP échangés avec ce pair depuis le démarrage (Contrats v34).
+    rx_pkts: AtomicU64,
+    tx_pkts: AtomicU64,
 }
 
 /// Un chemin direct vivant (réception authentifiée depuis moins de ce délai) n'est pas supplanté par le relais.
@@ -75,7 +78,18 @@ impl Shared {
             last_handshake: AtomicU64::new(0),
             relay_ep: Mutex::new(None),
             last_direct_rx: AtomicU64::new(0),
+            rx_pkts: AtomicU64::new(0),
+            tx_pkts: AtomicU64::new(0),
         }
+    }
+    pub fn count_rx_pkt(&self) {
+        self.rx_pkts.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn count_tx_pkt(&self) {
+        self.tx_pkts.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn packets(&self) -> (u64, u64) {
+        (self.rx_pkts.load(Ordering::Relaxed), self.tx_pkts.load(Ordering::Relaxed))
     }
     pub fn relay_ep(&self) -> Option<SocketAddr> {
         *self.relay_ep.lock().unwrap_or_else(|e| e.into_inner())

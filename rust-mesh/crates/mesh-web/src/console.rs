@@ -11,6 +11,7 @@
 //! - `POST /api/console/codes`, `DELETE /api/console/codes/{id}` : invitations (QR et lien) ;
 //! - `POST /api/console/nodes/{node}/role` (`{role, grant}`) : `invite` ou `exit` ;
 //! - `POST /api/console/nodes/{node}/revoke` (`{reason}`) ;
+//! - `/api/console/login/…` : connexion OIDC d'un administrateur pour les étapes sensibles, si exigée (Contrats v34) ;
 //! - `/api/console/federation…` : accords de fédération (offre, lien collé, accords, révocation ; Contrats v32).
 
 use std::net::{IpAddr, SocketAddr};
@@ -120,7 +121,7 @@ async fn overview(State(st): State<ConsoleState>, ConnectInfo(peer): ConnectInfo
     let codes: Vec<_> = p.store.list(None, now()).iter().map(|e| code_json(&p, e)).collect();
     json_resp(
         StatusCode::OK,
-        json!({ "mesh": { "name": p.mesh_name, "uuid": p.mesh_uuid, "fingerprint": p.fingerprint,
+        json!({ "login_required": p.login_required(), "mesh": { "name": p.mesh_name, "uuid": p.mesh_uuid, "fingerprint": p.fingerprint,
                           "public_url": p.public_url, "private_url": p.cfg.private_url },
                 "status": status, "nodes": nodes, "codes": codes }),
     )
@@ -134,6 +135,9 @@ struct NewCode {
     note: String,
     #[serde(default)]
     can_invite: bool,
+    /// L'enrôlement avec ce code exige la connexion OIDC du porteur (Contrats v34) ; seulement si la connexion est exigée.
+    #[serde(default)]
+    require_login: bool,
 }
 
 fn qr_svg(text: &str) -> Option<String> {
@@ -150,8 +154,11 @@ async fn create_code(State(st): State<ConsoleState>, ConnectInfo(peer): ConnectI
     if !(MIN_TTL..=MAX_TTL).contains(&n.ttl_secs) || n.note.chars().count() > 80 {
         return generic_error(StatusCode::BAD_REQUEST);
     }
+    if n.require_login && !p.login_required() {
+        return refuse(StatusCode::BAD_REQUEST, "connexion Keycloak non exigée sur ce mesh (Keycloak non configuré ou MESH_FEDERATION_REQUIRE_LOGIN absent)");
+    }
     let p2 = p.clone();
-    let res = tokio::task::spawn_blocking(move || p2.store.create_with(OWNER, OWNER, "link", n.ttl_secs, n.max_uses, &n.note, n.can_invite, now())).await;
+    let res = tokio::task::spawn_blocking(move || p2.store.create_ext(OWNER, OWNER, "link", n.ttl_secs, n.max_uses, &n.note, n.can_invite, n.require_login, now())).await;
     match res {
         Ok(Ok(e)) => {
             info!(uses = e.max_uses, ttl = e.expires_at.saturating_sub(e.created_at), "console : invitation créée");
@@ -241,6 +248,9 @@ async fn revoke_node(State(st): State<ConsoleState>, ConnectInfo(peer): ConnectI
 struct NewOffer {
     exports: mesh_core::federation::Exports,
     duration_days: u64,
+    /// Connexion Keycloak d'un administrateur (Contrats v34), si le mesh l'exige.
+    #[serde(default)]
+    login_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -248,6 +258,8 @@ struct LinkReq {
     link: String,
     #[serde(default)]
     exports: mesh_core::federation::Exports,
+    #[serde(default)]
+    login_id: Option<String>,
 }
 
 /// Exécute une action de fédération (bloquante : fichiers, HTTP vers l'autre autorité) et la met en réponse JSON.
@@ -275,7 +287,7 @@ async fn fed_offer(State(st): State<ConsoleState>, ConnectInfo(peer): ConnectInf
         Err(r) => return r,
     };
     let Ok(n) = serde_json::from_slice::<NewOffer>(&body) else { return generic_error(StatusCode::BAD_REQUEST) };
-    fed_run(p, move |p| crate::federation::create_offer(p, n.exports, n.duration_days)).await
+    fed_run(p, move |p| crate::federation::create_offer(p, n.exports, n.duration_days, n.login_id.as_deref())).await
 }
 
 async fn fed_offer_delete(State(st): State<ConsoleState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap, Path(id): Path<String>) -> Response {
@@ -302,7 +314,23 @@ async fn fed_accept(State(st): State<ConsoleState>, ConnectInfo(peer): ConnectIn
         Err(r) => return r,
     };
     let Ok(n) = serde_json::from_slice::<LinkReq>(&body) else { return generic_error(StatusCode::BAD_REQUEST) };
-    fed_run(p, move |p| crate::federation::accept(p, &n.link, n.exports)).await
+    fed_run(p, move |p| crate::federation::accept(p, &n.link, n.exports, n.login_id.as_deref())).await
+}
+
+async fn login_start(State(st): State<ConsoleState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap) -> Response {
+    let p = match guard(&st, peer, &h, true) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    fed_run(p, |p| p.login_start()).await
+}
+
+async fn login_status(State(st): State<ConsoleState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap, Path(id): Path<String>) -> Response {
+    let p = match guard(&st, peer, &h, false) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    json_resp(StatusCode::OK, p.login_status(&id))
 }
 
 async fn fed_revoke(State(st): State<ConsoleState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap, Path((mesh, serial)): Path<(String, u64)>) -> Response {
@@ -324,6 +352,8 @@ pub fn console_router(portal: LocalPortal) -> Router {
         .route("/api/console/codes/{id}", delete(revoke_code))
         .route("/api/console/nodes/{node}/role", post(set_role))
         .route("/api/console/nodes/{node}/revoke", post(revoke_node))
+        .route("/api/console/login/start", post(login_start))
+        .route("/api/console/login/{id}", get(login_status))
         .route("/api/console/federation", get(fed_overview))
         .route("/api/console/federation/offers", post(fed_offer))
         .route("/api/console/federation/offers/{id}", delete(fed_offer_delete))

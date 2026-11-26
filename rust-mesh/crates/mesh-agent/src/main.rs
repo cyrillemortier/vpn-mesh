@@ -720,6 +720,21 @@ fn exports_text(e: &mesh_core::federation::Exports) -> String {
     if v.is_empty() { "rien".into() } else { v.join(" ") }
 }
 
+/// Flux d'un accord vu par ce nœud, depuis son démarrage (Contrats v34).
+fn traffic_text(t: &mesh_core::federation::FederationTraffic) -> String {
+    format!(
+        "entrant {} ({} paquets) · sortant {} ({} paquets) · pairs vus {} (direct {}, relais {}) · sorties partagées utilisées {}",
+        human_bytes(t.rx_bytes),
+        t.rx_packets,
+        human_bytes(t.tx_bytes),
+        t.tx_packets,
+        t.peers_seen,
+        t.peers_direct,
+        t.peers_relay,
+        t.exits_used
+    )
+}
+
 /// `mesh federation ls` : accords annoncés par le contexte signé du mesh (état local du nœud).
 fn federation_ls(ep: &str, json: bool) -> Result<()> {
     let st = ipc(ep, Request::Status)?.status.context("réponse sans statut")?.mesh.context("le mesh n'est pas démarré (`mesh up`)")?;
@@ -744,6 +759,14 @@ fn federation_ls(ep: &str, json: bool) -> Result<()> {
             exports_text(&f.exports_out),
             exports_text(&f.exports_in)
         );
+        if f.signed_by_local.is_some() || f.signed_by_peer.is_some() {
+            println!(
+                "  approuvé par   : nous {} · eux {}",
+                f.signed_by_local.as_deref().unwrap_or("(sans Keycloak)"),
+                f.signed_by_peer.as_deref().unwrap_or("(sans Keycloak)")
+            );
+        }
+        println!("  flux           : {}", traffic_text(&f.traffic));
     }
     Ok(())
 }
@@ -2041,6 +2064,13 @@ mod federation_tests {
 
     fn info(n: &str) -> mesh_ipc::MeshInfo {
         mesh_ipc::MeshInfo { name: n.into(), uuid: format!("uuid-{n}"), range: "10.0.0.0/16".into(), state: "running".into(), ..Default::default() }
+    }
+
+    #[test]
+    fn flux_d_un_accord_en_texte() {
+        let t = mesh_core::federation::FederationTraffic { rx_bytes: 2048, tx_bytes: 0, rx_packets: 3, tx_packets: 0, peers_seen: 2, peers_direct: 1, peers_relay: 1, exits_used: 1, peers: vec![] };
+        let s = traffic_text(&t);
+        assert!(s.contains("entrant") && s.contains("(3 paquets)") && s.contains("pairs vus 2 (direct 1, relais 1)") && s.contains("sorties partagées utilisées 1"), "{s}");
     }
 
     #[test]

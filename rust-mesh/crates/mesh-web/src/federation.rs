@@ -198,7 +198,8 @@ pub(crate) async fn public_accept(State(st): State<Arc<PortalState>>, ConnectInf
     let urls: Vec<String> = req.peer_urls.into_iter().filter(|u| (u.starts_with("http://") || u.starts_with("https://")) && u.len() <= 200).take(4).collect();
     let dir = st.cfg.state_dir.clone();
     let store = st.store.clone();
-    let res = tokio::task::spawn_blocking(move || accept_offer(&dir, &store, &code, &offer, signed, urls, t)).await;
+    let require_login = st.login_required();
+    let res = tokio::task::spawn_blocking(move || accept_offer(&dir, &store, &code, &offer, signed, urls, t, require_login)).await;
     match res {
         Ok(Ok(full)) => match encode_token(AGREEMENT_PREFIX, &full) {
             Ok(tok) => json_resp(StatusCode::OK, json!({ "agreement": tok })),
@@ -223,6 +224,7 @@ fn refused(e: impl std::fmt::Display) -> AcceptError {
 }
 
 /// Vérifie que `signed` reprend exactement l'offre, consomme le code, contresigne et stocke (côté A).
+#[allow(clippy::too_many_arguments)]
 fn accept_offer(
     dir: &std::path::Path,
     store: &crate::codes::CodeStore,
@@ -231,14 +233,23 @@ fn accept_offer(
     signed: SignedAgreement,
     peer_urls: Vec<String>,
     t: u64,
+    require_login: bool,
 ) -> Result<SignedAgreement, AcceptError> {
     let ag = &signed.agreement;
     let local = mesh_node::federation::local_ref(dir).map_err(refused)?;
     if ag.a != offer.a || offer.a != local || ag.serial != offer.serial || ag.exports_a != offer.exports_a || ag.not_before != offer.not_before || ag.not_after != offer.not_after {
         return Err(refused("l'accord ne reprend pas l'offre"));
     }
-    if ag.signed_by_a.is_some() || ag.signed_by_b.is_some() {
-        return Err(refused("identité Keycloak non prise en charge à cette étape"));
+    // F6 : `signed_by_a` est celui de l'offre (l'administrateur de CE mesh qui l'a créée) ; `signed_by_b` est l'identité Keycloak
+    // de l'autre côté, couverte par sa signature : acceptée telle quelle si elle est bien formée, et affichée.
+    if ag.signed_by_a != offer.signed_by_a {
+        return Err(refused("l'identité de l'offrant ne reprend pas l'offre"));
+    }
+    if require_login && offer.signed_by_a.is_none() {
+        return Err(refused("offre sans connexion Keycloak d'un administrateur : refaites l'offre"));
+    }
+    if ag.signed_by_b.as_deref().is_some_and(|s| !crate::oidc_login::valid_label(s)) {
+        return Err(refused("identité de l'autre autorité invalide"));
     }
     validate_exports(&ag.exports_b).map_err(refused)?;
     fed::check_agreement(ag, Some(t)).map_err(refused)?;
@@ -296,15 +307,17 @@ pub(crate) async fn public_revoke(State(st): State<Arc<PortalState>>, ConnectInf
 // ---------------------------------------------------------------------------
 
 /// Crée une offre : code à usage unique (15 min) et lien.
-pub(crate) fn create_offer(p: &PortalState, exports: Exports, duration_days: u64) -> Result<Value, String> {
+pub(crate) fn create_offer(p: &PortalState, exports: Exports, duration_days: u64, login_id: Option<&str>) -> Result<Value, String> {
     validate_exports(&exports)?;
     if !(1..=MAX_AGREEMENT_SECS / 86_400).contains(&duration_days) {
         return Err("durée de l'accord : 1 à 400 jours".into());
     }
+    // Avec Keycloak exigé : l'administrateur connecté approuve cette offre (et le contresignage qui suivra).
+    let signed_by_a = p.take_approval(login_id)?.map(|a| a.label());
     let t = now();
     let local = mesh_node::federation::local_ref(&p.cfg.state_dir).map_err(|e| e.to_string())?;
     let serial = u64::from_be_bytes(mesh_core::random_bytes::<8>().map_err(|e| e.to_string())?) & (i64::MAX as u64);
-    let offer = FederationOffer { serial, a: local, exports_a: exports, not_before: t, not_after: t + duration_days * 86_400 };
+    let offer = FederationOffer { serial, a: local, exports_a: exports, not_before: t, not_after: t + duration_days * 86_400, signed_by_a };
     let tok = encode_token(OFFER_PREFIX, &offer).map_err(|e| e.to_string())?;
     let e = p.store.create_federation("console", tok, t).map_err(|e| e.to_string())?;
     Ok(json!({ "id": e.id, "code": e.code, "url": p.fed_link(&e.code), "expires_at": e.expires_at, "ttl_secs": FEDERATION_CODE_TTL }))
@@ -316,7 +329,10 @@ pub(crate) fn overview(p: &PortalState) -> Value {
     let dir = &p.cfg.state_dir;
     let state = mesh_node::federation::load_federation(dir);
     let me = mesh_node::federation::local_ref(dir).map(|m| m.mesh_id).unwrap_or(mesh_core::MeshId([0; 16]));
-    let views = mesh_crypto::federation::views(&state, &me, t);
+    let mut views = mesh_crypto::federation::views(&state, &me, t);
+    // Flux (Contrats v34) : la console ne dispose que du statut de la réplique d'autorité qui la sert ; on ne
+    // montre donc que ce que CE nœud voit (pas de collecte auprès des autres nœuds), et on le dit.
+    let (traffic_node, traffic_age) = apply_traffic(dir, &mut views, t);
     let offers: Vec<Value> = p
         .store
         .list_federation(t)
@@ -326,7 +342,25 @@ pub(crate) fn overview(p: &PortalState) -> Value {
             Some(json!({ "id": e.id, "expires_at": e.expires_at, "exports": o.exports_a, "not_after": o.not_after, "url": p.fed_link(&e.code) }))
         })
         .collect();
-    json!({ "federations": views, "offers": offers })
+    json!({ "federations": views, "offers": offers, "login_required": p.login_required(), "traffic_scope": "node", "traffic_node": traffic_node, "traffic_age_secs": traffic_age })
+}
+
+/// Reprend les compteurs du statut de cette réplique (écrit par le moteur) dans les vues d'accords. Renvoie le nom
+/// du nœud qui les a comptés et l'âge du statut ; sans statut récent, les compteurs restent à zéro.
+fn apply_traffic(dir: &std::path::Path, views: &mut [mesh_core::federation::FederationView], t: u64) -> (Option<String>, Option<u64>) {
+    let Some(st) = std::fs::read(mesh_node::status_file(dir)).ok().and_then(|b| serde_json::from_slice::<mesh_dataplane::Status>(&b).ok()) else {
+        return (None, None);
+    };
+    let age = t.saturating_sub(st.updated_at);
+    if age > 60 {
+        return (None, Some(age));
+    }
+    for v in views.iter_mut() {
+        if let Some(f) = st.federations.iter().find(|f| f.peer_mesh_id == v.peer_mesh_id && f.serial == v.serial) {
+            v.traffic = f.traffic.clone();
+        }
+    }
+    (Some(st.node_name.clone()), Some(age))
 }
 
 /// Lit une offre depuis un lien collé (sans rien signer) : de quoi afficher ce que le pair propose.
@@ -340,8 +374,9 @@ pub(crate) fn preview(p: &PortalState, link: &str) -> Result<Value, String> {
 }
 
 /// Accepte une offre : signe `sig_b`, la fait contresigner par A, vérifie et stocke.
-pub(crate) fn accept(p: &PortalState, link: &str, exports: Exports) -> Result<Value, String> {
+pub(crate) fn accept(p: &PortalState, link: &str, exports: Exports, login_id: Option<&str>) -> Result<Value, String> {
     validate_exports(&exports)?;
+    let signed_by_b = p.take_approval(login_id)?.map(|a| a.label());
     let l = parse_link(link).ok_or("lien d'offre invalide")?;
     let (offer, base) = fetch_offer(&l)?;
     let dir = &p.cfg.state_dir;
@@ -354,8 +389,8 @@ pub(crate) fn accept(p: &PortalState, link: &str, exports: Exports) -> Result<Va
         exports_b: exports,
         not_before: offer.not_before,
         not_after: offer.not_after,
-        signed_by_a: None,
-        signed_by_b: None,
+        signed_by_a: offer.signed_by_a.clone().filter(|s| crate::oidc_login::valid_label(s)),
+        signed_by_b,
     };
     fed::check_agreement(&ag, Some(now())).map_err(|e| e.to_string())?;
     let sig_b = mesh_node::federation::sign(dir, &ag).map_err(|e| e.to_string())?;
@@ -584,7 +619,7 @@ mod tests {
     async fn code_d_offre_expire_ou_revoque() {
         let (a, b) = (authority("maison", "10.73.0.0/16").await, authority("atelier", "10.74.0.0/16").await);
         // code déjà expiré (créé il y a une heure)
-        let o = FederationOffer { serial: 5, a: mesh_node::federation::local_ref(&a.dir).unwrap(), exports_a: Exports::default(), not_before: 1, not_after: 9_999_999_999 };
+        let o = FederationOffer { serial: 5, a: mesh_node::federation::local_ref(&a.dir).unwrap(), exports_a: Exports::default(), not_before: 1, not_after: 9_999_999_999, signed_by_a: None };
         let tok = encode_token(OFFER_PREFIX, &o).unwrap();
         let old = a.st.store.create_federation("console", tok, now() - 3_600).unwrap();
         let (c, _) = pubcall(a.public, "GET", &format!("/api/federation/offer/{}", old.code), "").await;

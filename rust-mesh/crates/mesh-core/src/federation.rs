@@ -196,6 +196,9 @@ pub struct FederationOffer {
     pub exports_a: Exports,
     pub not_before: u64,
     pub not_after: u64,
+    /// Identité (Keycloak, F6) de l'administrateur de `a` qui a créé l'offre ; reprise dans `signed_by_a` de l'accord.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_by_a: Option<String>,
 }
 
 /// Un accord vu depuis un mesh (affichage seulement : console, statut des nœuds, `mesh federation ls`).
@@ -217,6 +220,63 @@ pub struct FederationView {
     /// Nom du mesh dont l'autorité a signé la révocation.
     #[serde(default)]
     pub revoked_by: Option<String>,
+    /// Identité Keycloak qui a approuvé l'accord côté de CE mesh, et côté du pair (F6, Contrats v34) ; absentes sans Keycloak.
+    #[serde(default)]
+    pub signed_by_local: Option<String>,
+    #[serde(default)]
+    pub signed_by_peer: Option<String>,
+    /// Flux avec les pairs étrangers de cet accord vus par CE nœud, depuis son démarrage (Contrats v34).
+    #[serde(default)]
+    pub traffic: FederationTraffic,
+}
+
+/// Compteurs d'un accord sur un nœud : somme des pairs étrangers acceptés sous cet accord (pas de stockage durable ;
+/// un pair retiré puis réadmis repart de zéro).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FederationTraffic {
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub rx_packets: u64,
+    pub tx_packets: u64,
+    /// Pairs étrangers acceptés de cet accord.
+    #[serde(default)]
+    pub peers_seen: u32,
+    /// Parmi eux : chemin direct (`lan` ou `internet`), relais.
+    #[serde(default)]
+    pub peers_direct: u32,
+    #[serde(default)]
+    pub peers_relay: u32,
+    /// Sorties partagées du voisin (`nom@mesh`) actuellement utilisées (élues) par ce nœud.
+    #[serde(default)]
+    pub exits_used: u32,
+    /// Détail par pair étranger.
+    #[serde(default)]
+    pub peers: Vec<FederationPeerTraffic>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FederationPeerTraffic {
+    pub name: String,
+    pub path: String,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub rx_packets: u64,
+    pub tx_packets: u64,
+    #[serde(default)]
+    pub exit_used: bool,
+}
+
+impl FederationTraffic {
+    pub fn add(&mut self, o: &FederationTraffic) {
+        self.rx_bytes += o.rx_bytes;
+        self.tx_bytes += o.tx_bytes;
+        self.rx_packets += o.rx_packets;
+        self.tx_packets += o.tx_packets;
+        self.peers_seen += o.peers_seen;
+        self.peers_direct += o.peers_direct;
+        self.peers_relay += o.peers_relay;
+        self.exits_used += o.exits_used;
+    }
 }
 
 #[cfg(test)]

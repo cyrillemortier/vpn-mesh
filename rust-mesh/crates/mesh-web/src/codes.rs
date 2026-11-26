@@ -48,6 +48,9 @@ pub struct CodeEntry {
     /// Données attachées au code : jeton de l'offre de fédération pour `kind = "federation"` (Contrats v32).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload: Option<String>,
+    /// L'enrôlement avec ce code exige une connexion OIDC du porteur ; son `sub` est inscrit dans le certificat (Contrats v34).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_login: bool,
 }
 
 /// Type des codes d'offre de fédération (usage unique, 15 minutes) : jamais listés avec les invitations.
@@ -345,6 +348,23 @@ impl CodeStore {
         grant_invite: bool,
         now: u64,
     ) -> Result<CodeEntry, CodeError> {
+        self.create_ext(owner, owner_name, kind, ttl_secs, uses, note, grant_invite, false, now)
+    }
+
+    /// Comme `create_with`, avec `require_login` : l'enrôlement exige la connexion OIDC du porteur (Contrats v34).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_ext(
+        &self,
+        owner: &str,
+        owner_name: &str,
+        kind: &str,
+        ttl_secs: u64,
+        uses: u32,
+        note: &str,
+        grant_invite: bool,
+        require_login: bool,
+        now: u64,
+    ) -> Result<CodeEntry, CodeError> {
         if ttl_secs == 0 || !(1..=10).contains(&uses) {
             return Err(CodeError::Param("durée ou nombre d'usages invalide"));
         }
@@ -364,6 +384,7 @@ impl CodeStore {
             grant_invite,
             redeemed_by: Vec::new(),
             payload: None,
+            require_login,
         };
         match self.dispatch(CodeOp::Insert { entry, now })? {
             CodeReply::Entry(e) => Ok(e),
@@ -388,6 +409,7 @@ impl CodeStore {
             grant_invite: false,
             redeemed_by: Vec::new(),
             payload: Some(payload),
+            require_login: false,
         };
         match self.dispatch(CodeOp::Insert { entry, now })? {
             CodeReply::Entry(e) => Ok(e),
@@ -432,6 +454,12 @@ impl CodeStore {
         self.lock().iter().any(|e| {
             e.code == code && (e.is_active(now) || (!e.redeemed_by.is_empty() && !e.revoked && e.expires_at.saturating_add(RETRY_GRACE) > now))
         })
+    }
+
+    /// Le code (actif) exige-t-il une connexion OIDC à l'enrôlement ? (Contrats v34)
+    pub fn requires_login(&self, code: &str) -> bool {
+        let Some(code) = normalize_code(code) else { return false };
+        self.lock().iter().any(|e| e.code == code && e.require_login)
     }
 
     /// Consomme un usage (atomique). Toute raison de refus -> `Invalid`.

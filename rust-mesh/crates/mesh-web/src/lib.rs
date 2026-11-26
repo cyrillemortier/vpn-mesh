@@ -15,12 +15,15 @@ pub mod files_client;
 pub mod identity;
 pub mod k8s_join;
 pub mod mesh_api;
+pub mod oidc_login;
 mod pages;
 pub mod portal;
 pub mod ratelimit;
 pub mod relay;
 pub mod relay_ws;
 pub mod status;
+#[cfg(test)]
+mod keycloak_tests;
 #[cfg(test)]
 mod testutil;
 

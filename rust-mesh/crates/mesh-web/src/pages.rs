@@ -147,7 +147,7 @@ pub fn console_page() -> String {
 <div class="row"><label>Validité<br><select id="ttl"><option value="900">15 min</option><option value="3600" selected>1 h</option><option value="86400">1 jour</option><option value="604800">7 jours</option></select></label>
 <label>Utilisations<br><input id="uses" type="number" min="1" max="20" value="1" style="width:6em"></label>
 <label>Note<br><input id="note" maxlength="80" placeholder="ex. téléphone de Léa"></label>
-<label><input id="inv" type="checkbox"> peut inviter à son tour</label><button id="mk">Créer l'invitation</button></div>
+<label><input id="inv" type="checkbox"> peut inviter à son tour</label><label id="rl_wrap" style="display:none"><input id="rl" type="checkbox"> connexion Keycloak requise</label><button id="mk">Créer l'invitation</button></div>
 <div id="out" style="display:none;margin-top:12px"><div class="row" style="align-items:start"><div class="qr" id="qr"></div><div style="flex:1;min-width:240px"><p>Scannez ce QR avec l'application rust-mesh, ou ouvrez le lien sur l'appareil :</p><p class="mono" id="link"></p><button class="sec" id="cp">Copier le lien</button> <span class="mut" id="exp"></span></div></div></div>
 <p class="mut" id="imsg" style="margin:6px 0 0"></p></div>
 <div class="card"><h2>Carte</h2><svg id="map" viewBox="0 0 600 340" width="100%" role="img" aria-label="Carte du mesh"></svg><div id="rel" style="margin-top:8px"></div><p class="mut" style="margin:4px 0 0">Vue de la réplique d'autorité qui répond. Vert : LAN, bleu : Internet direct, orange : relais. Cliquez un nœud pour voir ses liens.</p></div>
@@ -173,7 +173,9 @@ pub fn console_page() -> String {
 <p class="mut" id="a_msg" style="margin:6px 0 0"></p></div>
 <div class="card"><h2>Pairs étrangers vus</h2><table><thead><tr><th>Nœud</th><th>Mesh d'origine</th><th>IP</th><th>État</th><th>Chemin</th><th>RTT</th><th>Reçu</th><th>Émis</th></tr></thead><tbody id="fpeers"></tbody></table>
 <p class="mut" style="margin:6px 0 0">Nœuds d'un mesh voisin acceptés par un accord actif (certificat vérifié avec la clé d'autorité de l'accord, nœud exporté, non révoqué). Vue de la réplique qui répond ; chaque appareil applique le même filtrage.</p></div>
-<div class="card"><h2>Accords de fédération</h2><table><thead><tr><th>Mesh pair</th><th>Empreinte</th><th>Nous exportons</th><th>Il exporte</th><th>Expire</th><th>État</th><th></th></tr></thead><tbody id="feds"></tbody></table>
+<div class="card"><h2>Flux par accord</h2><table><thead><tr><th>Mesh pair</th><th>Pairs vus</th><th>Direct / relais</th><th>Octets entrants</th><th>Octets sortants</th><th>Paquets (in / out)</th><th>Sorties partagées utilisées</th></tr></thead><tbody id="ftraf"></tbody></table>
+<p class="mut" id="ftr_note" style="margin:6px 0 0"></p></div>
+<div class="card"><h2>Accords de fédération</h2><table><thead><tr><th>Mesh pair</th><th>Empreinte</th><th>Nous exportons</th><th>Il exporte</th><th>Expire</th><th>Approuvé par</th><th>État</th><th></th></tr></thead><tbody id="feds"></tbody></table>
 <p class="mut" id="f_msg" style="margin:6px 0 0">Un accord actif ouvre la confiance croisée : chaque appareil n'accepte que les nœuds exportés par le voisin et n'expose que ce que ce mesh exporte. La révocation (de l'un ou l'autre côté) coupe aussitôt les liens.</p></div>
 </div>
 <p class="mut">Console réservée au réseau local · <a href="/api/console/overview">JSON</a></p>
@@ -218,9 +220,12 @@ const cb=$('codes');cb.replaceChildren();if(!o.codes.length){const tr=document.c
 for(const c of o.codes){const tr=document.createElement('tr');td(tr,(c.note||'—')+(c.can_invite?' (peut inviter)':''));td(tr,c.owner_name||'—');td(tr,new Date(c.expires_at*1000).toLocaleString());td(tr,c.uses_left+' / '+c.max_uses);
 td(tr,'').appendChild(btn('Annuler','sec',async()=>{try{await call('DELETE','/api/console/codes/'+c.id);tick()}catch(e){$('imsg').textContent=e.message}}));cb.appendChild(tr)}
 draw(o)}
-async function tick(){try{render(await(await fetch('/api/console/overview',{cache:'no-store'})).json())}catch(e){$('sub').textContent='console indisponible : '+e.message}}
+let LOGIN_REQ=false;
+async function needLogin(el){if(!LOGIN_REQ)return null;const s=await call('POST','/api/console/login/start',{});const u=s.verification_uri_complete||s.verification_uri;el.textContent='Connexion Keycloak : ouvrez '+u+' (code '+s.user_code+') puis revenez ici…';window.open(u,'_blank','noopener');for(let i=0;i<300;i++){await new Promise(r=>setTimeout(r,2000));const j=await call('GET','/api/console/login/'+s.login_id);if(j.state=='ok'){el.textContent='Connecté : '+j.identity;return s.login_id}if(j.state=='failed')throw new Error(j.error)}throw new Error('connexion expirée')}
+function setLogin(v){LOGIN_REQ=!!v;$('rl_wrap').style.display=LOGIN_REQ?'':'none'}
+async function tick(){try{const o=await(await fetch('/api/console/overview',{cache:'no-store'})).json();setLogin(o.login_required);render(o)}catch(e){$('sub').textContent='console indisponible : '+e.message}}
 $('showrev').onchange=()=>last&&render(last);
-$('mk').onclick=async()=>{$('imsg').textContent='';try{const c=await call('POST','/api/console/codes',{ttl_secs:+$('ttl').value,max_uses:+$('uses').value,note:$('note').value,can_invite:$('inv').checked});
+$('mk').onclick=async()=>{$('imsg').textContent='';try{const c=await call('POST','/api/console/codes',{ttl_secs:+$('ttl').value,max_uses:+$('uses').value,note:$('note').value,can_invite:$('inv').checked,require_login:$('rl').checked});
 $('qr').innerHTML=c.qr_svg||'';$('link').textContent=c.url;$('exp').textContent='expire le '+new Date(c.expires_at*1000).toLocaleString();$('out').style.display='';tick()}catch(e){$('imsg').textContent=e.message}};
 $('cp').onclick=()=>navigator.clipboard&&navigator.clipboard.writeText($('link').textContent).then(()=>{$('cp').textContent='Copié'});
 const LST=v=>v.split(',').map(x=>x.trim()).filter(Boolean);
@@ -230,21 +235,24 @@ const dt=s=>new Date(s*1000).toLocaleDateString();
 const FST={active:['actif','ok'],pending:['à venir','warn'],expired:['expiré','mut'],revoked:['révoqué','bad'],invalid:['invalide','bad']};
 function tab(f){$('tab-mesh').style.display=f?'none':'';$('tab-fed').style.display=f?'':'none';$('tabm').className=f?'sec':'';$('tabf').className=f?'':'sec';if(f)fedTick()}
 $('tabm').onclick=()=>tab(false);$('tabf').onclick=()=>tab(true);
-async function fedTick(){try{const o=await(await fetch('/api/console/federation',{cache:'no-store'})).json();
+async function fedTick(){try{const o=await(await fetch('/api/console/federation',{cache:'no-store'})).json();setLogin(o.login_required);
 const fp=$('fpeers');fp.replaceChildren();const fps=((last&&last.status&&last.status.peers)||[]).filter(p=>p.mesh);if(!fps.length){const tr=document.createElement('tr');td(tr,'aucun pair étranger vu','mut');fp.appendChild(tr)}
 for(const p of fps){const tr=document.createElement('tr');if(p.offline)tr.style.opacity='.5';td(tr,p.name);td(tr,p.mesh);td(tr,p.mesh_ip||'—','mono');td(tr,p.state=='connected'?'connecté':p.state,p.state=='connected'?'ok':'warn');td(tr,pth(p.path));td(tr,p.rtt_ms!=null?p.rtt_ms+' ms':'—');td(tr,fb(p.rx_bytes));td(tr,fb(p.tx_bytes));fp.appendChild(tr)}
-const fb=$('feds');fb.replaceChildren();if(!o.federations.length){const tr=document.createElement('tr');td(tr,'aucun accord','mut');fb.appendChild(tr)}
+const fdb=$('feds');fdb.replaceChildren();if(!o.federations.length){const tr=document.createElement('tr');td(tr,'aucun accord','mut');fdb.appendChild(tr)}
 for(const f of o.federations){const tr=document.createElement('tr');if(f.state!='active')tr.style.opacity='.6';td(tr,f.peer_name+' ('+f.peer_ipv4_range+')');td(tr,f.peer_fingerprint,'mono');td(tr,exT(f.exports_out));td(tr,exT(f.exports_in));
-td(tr,dt(f.not_after));const st=FST[f.state]||[f.state,''];td(tr,st[0]+(f.revoked_by?' par '+f.revoked_by:''),st[1]);const a=td(tr,'');
-if(f.state=='active'||f.state=='pending')a.appendChild(btn('Révoquer','sec',async()=>{if(!confirm('Révoquer l\'accord avec '+f.peer_name+' ?'))return;try{const r=await call('POST','/api/console/federation/'+f.peer_mesh_id+'/'+f.serial+'/revoke',{});$('f_msg').textContent='Accord révoqué'+(r.peer_notified?' ; l\'autre autorité est prévenue.':' ; l\'autre autorité est injoignable, prévenez son administrateur.');fedTick()}catch(e){$('f_msg').textContent=e.message}}));fb.appendChild(tr)}
+td(tr,dt(f.not_after));td(tr,(f.signed_by_local?'nous : '+f.signed_by_local:'')+(f.signed_by_local&&f.signed_by_peer?' · ':'')+(f.signed_by_peer?'eux : '+f.signed_by_peer:'')||'—','mut');const st=FST[f.state]||[f.state,''];td(tr,st[0]+(f.revoked_by?' par '+f.revoked_by:''),st[1]);const a=td(tr,'');
+if(f.state=='active'||f.state=='pending')a.appendChild(btn('Révoquer','sec',async()=>{if(!confirm('Révoquer l\'accord avec '+f.peer_name+' ?'))return;try{const r=await call('POST','/api/console/federation/'+f.peer_mesh_id+'/'+f.serial+'/revoke',{});$('f_msg').textContent='Accord révoqué'+(r.peer_notified?' ; l\'autre autorité est prévenue.':' ; l\'autre autorité est injoignable, prévenez son administrateur.');fedTick()}catch(e){$('f_msg').textContent=e.message}}));fdb.appendChild(tr)}
+const ft=$('ftraf');ft.replaceChildren();if(!o.federations.length){const tr=document.createElement('tr');td(tr,'aucun accord','mut');ft.appendChild(tr)}
+for(const f of o.federations){const q=f.traffic||{};const tr=document.createElement('tr');if(f.state!='active')tr.style.opacity='.6';td(tr,f.peer_name);td(tr,String(q.peers_seen||0));td(tr,(q.peers_direct||0)+' / '+(q.peers_relay||0));td(tr,fb(q.rx_bytes||0));td(tr,fb(q.tx_bytes||0));td(tr,(q.rx_packets||0)+' / '+(q.tx_packets||0));td(tr,String(q.exits_used||0));ft.appendChild(tr)}
+$('ftr_note').textContent=o.traffic_node?'Compteurs depuis le démarrage de la réplique d\'autorité « '+o.traffic_node+' » qui sert cette console : ils ne comptent que le trafic vu par ce nœud (la console n\'interroge pas les autres appareils). Rien n\'est conservé après un redémarrage.':'Statut de la réplique indisponible : aucun compteur.';
 const ob=$('offers');ob.replaceChildren();if(!o.offers.length){const tr=document.createElement('tr');td(tr,'aucune offre en attente','mut');ob.appendChild(tr)}
 for(const x of o.offers){const tr=document.createElement('tr');td(tr,x.url,'mono');td(tr,exT(x.exports));td(tr,new Date(x.expires_at*1000).toLocaleTimeString());td(tr,'').appendChild(btn('Annuler','sec',async()=>{try{await call('DELETE','/api/console/federation/offers/'+x.id);fedTick()}catch(e){$('o_msg').textContent=e.message}}));ob.appendChild(tr)}
 }catch(e){$('f_msg').textContent='indisponible : '+e.message}}
-$('o_mk').onclick=async()=>{$('o_msg').textContent='';try{const c=await call('POST','/api/console/federation/offers',{exports:rdx('o'),duration_days:+$('o_days').value});$('o_link').textContent=c.url;$('o_out').style.display='';fedTick()}catch(e){$('o_msg').textContent=e.message}};
+$('o_mk').onclick=async()=>{$('o_msg').textContent='';try{const lid=await needLogin($('o_msg'));const c=await call('POST','/api/console/federation/offers',{exports:rdx('o'),duration_days:+$('o_days').value,login_id:lid});$('o_link').textContent=c.url;$('o_out').style.display='';fedTick()}catch(e){$('o_msg').textContent=e.message}};
 $('o_cp').onclick=()=>navigator.clipboard&&navigator.clipboard.writeText($('o_link').textContent).then(()=>{$('o_cp').textContent='Copié'});
 $('a_look').onclick=async()=>{$('a_msg').textContent='';$('a_det').style.display='none';try{const v=await call('POST','/api/console/federation/preview',{link:$('a_link').value});
 $('a_txt').textContent='Le mesh « '+v.peer.name+' » (empreinte '+v.peer.fingerprint+', plage '+v.peer.ipv4_range+') propose : '+exT(v.exports_offered)+', jusqu\'au '+dt(v.not_after)+'. Vérifiez l\'empreinte auprès de son administrateur.';$('a_det').style.display=''}catch(e){$('a_msg').textContent=e.message}};
-$('a_ok').onclick=async()=>{$('a_msg').textContent='';try{const r=await call('POST','/api/console/federation/accept',{link:$('a_link').value,exports:rdx('a')});$('a_msg').textContent='Accord signé par les deux autorités avec '+r.peer+'.';$('a_det').style.display='none';$('a_link').value='';fedTick()}catch(e){$('a_msg').textContent=e.message}};
+$('a_ok').onclick=async()=>{$('a_msg').textContent='';try{const lid=await needLogin($('a_msg'));const r=await call('POST','/api/console/federation/accept',{link:$('a_link').value,exports:rdx('a'),login_id:lid});$('a_msg').textContent='Accord signé par les deux autorités avec '+r.peer+'.';$('a_det').style.display='none';$('a_link').value='';fedTick()}catch(e){$('a_msg').textContent=e.message}};
 tick();setInterval(tick,5000);setInterval(()=>{if($('tab-fed').style.display!='none')fedTick()},5000);
 </script>"##,
     )

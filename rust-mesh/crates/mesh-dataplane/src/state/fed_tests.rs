@@ -691,3 +691,37 @@ fn le_contexte_du_mesh_local_n_est_pas_envoye_a_un_voisin() {
     }
     let _ = Key32([0; 32]);
 }
+
+#[test]
+fn compteurs_par_accord_pour_un_pair_etranger() {
+    let mut w = world();
+    link(&mut w.a, &mut w.b);
+    let (ia, ib) = (ip("10.70.0.2"), ip("10.71.0.2"));
+    let t0 = w.a.st.status().federations[0].traffic.clone();
+    assert_eq!((t0.peers_seen, t0.peers_direct, t0.peers_relay), (1, 1, 0), "{t0:?}");
+    for _ in 0..3 {
+        assert!(send(&mut w.a, &mut w.b, &ipv4(ia, ib)));
+    }
+    assert!(send(&mut w.b, &mut w.a, &ipv4(ib, ia)));
+    let ta = w.a.st.status().federations[0].traffic.clone();
+    let tb = w.b.st.status().federations[0].traffic.clone();
+    assert_eq!(ta.tx_packets - t0.tx_packets, 3, "{ta:?}");
+    assert_eq!(ta.rx_packets - t0.rx_packets, 1, "{ta:?}");
+    assert!(ta.tx_bytes > t0.tx_bytes && ta.rx_bytes > t0.rx_bytes, "{ta:?}");
+    assert_eq!(tb.peers.len(), 1);
+    assert_eq!(tb.peers[0].name, "n2a@A");
+    assert_eq!(tb.peers[0].path, "internet");
+    // un paquet rejeté par le filtre (destination non exportée) n'est pas compté en réception
+    let before = w.a.st.status().federations[0].traffic.rx_packets;
+    assert!(!send(&mut w.b, &mut w.a, &ipv4(ib, ip("10.70.0.99"))));
+    assert_eq!(w.a.st.status().federations[0].traffic.rx_packets, before);
+    // le statut du pair reprend les mêmes compteurs
+    let s = w.a.st.status();
+    assert_eq!(s.peers[0].tx_packets, s.federations[0].traffic.peers[0].tx_packets);
+    // sans accord, aucun compteur
+    let (ma, mb) = (Mesh::new(1, "A", 70), Mesh::new(2, "B", 71));
+    let mut a = ma.node(2, "n2a", &["web"]).build();
+    deliver(&mut a, &ma, 1, FederationState::default(), ma.crl(1, &[]));
+    let _ = mb;
+    assert!(a.st.status().federations.is_empty());
+}

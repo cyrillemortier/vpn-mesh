@@ -180,6 +180,9 @@ pub fn views(state: &FederationState, me: &MeshId, now: u64) -> Vec<FederationVi
                 not_after: ag.not_after,
                 state: st.as_str().to_string(),
                 revoked_by,
+                signed_by_local: if &ag.a.mesh_id == me { ag.signed_by_a.clone() } else { ag.signed_by_b.clone() },
+                signed_by_peer: if &ag.a.mesh_id == me { ag.signed_by_b.clone() } else { ag.signed_by_a.clone() },
+                traffic: Default::default(),
             })
         })
         .collect()

@@ -157,6 +157,7 @@ fn tx_loop(
                     TunnResult::WriteToNetwork(d) => d.len(),
                     _ => continue,
                 };
+                table.peers[pi].shared.count_tx_pkt();
                 sb.commit(len, *ep);
             }
         }
@@ -258,6 +259,7 @@ impl Rx<'_> {
                     // Contrats v29/v30 : services protégés (SSH, écran) de ce nœud réservés aux pairs autorisés (paquet abandonné sinon).
                     if ip_allowed(&table.peers[pi].allowed, sip) && !table.service_denied(pi, p) {
                         let m = p.len();
+                        table.peers[pi].shared.count_rx_pkt();
                         self.outs[kk].truncate(OFF + m);
                         self.k += 1;
                     }
@@ -267,6 +269,7 @@ impl Rx<'_> {
                     // Anti-usurpation IPv6 (Contrats v21) : seule source admise, l'IPv6 déduite du certificat du pair.
                     if table.peers[pi].ip6 == Some(sip) && !table.service_denied(pi, p) {
                         let m = p.len();
+                        table.peers[pi].shared.count_rx_pkt();
                         self.outs[kk].truncate(OFF + m);
                         self.k += 1;
                     }
