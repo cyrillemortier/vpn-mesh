@@ -35,6 +35,7 @@
 | [v28](#contrats-v28-capacités-et-transfert-de-fichiers-090) | capacités par nœud (`capabilities` du Hello) et transfert de fichiers entre appareils, dans le mesh seulement | 0.9.0 |
 | [v29](#contrats-v29-capacité-ssh-090) | capacité SSH : port et clé d'hôte publique annoncés, accès filtré par le moteur, `mesh ssh` / `mesh ssh known-hosts` | 0.9.0 |
 | [v30](#contrats-v30-capacité-écran-090) | capacité écran : protocole (`vnc`/`rdp`) et port annoncés, accès filtré comme SSH (services protégés génériques), `mesh screen <nœud>`, bouton « Ouvrir l'écran » Android | 0.9.0 |
+| [v31](#contrats-v31-multi-mesh-sur-lappareil-090) | multi-mesh sur l'appareil (fédération F1) : `meshes/<uuid>/`, un moteur et une TUN par mesh, `mesh join` qui ajoute, `mesh meshes`, `--mesh`, une seule sortie | 0.9.0 |
 
 
 Ce document fige les API publiques entre crates pour permettre un développement
@@ -1369,3 +1370,51 @@ Voir et piloter l'écran d'un autre appareil du mesh. rust-mesh ne réimplément
 - Android n'offre pas son écran (`MediaProjection`, service au premier plan et consentement à chaque session : hors périmètre) ; il ne sait que l'ouvrir via une autre application.
 - Le client est choisi par `mesh screen` selon le PATH ; macOS (`open`) et Windows (`mstsc`) ne sont pas essayés.
 - Tests : `mesh-proto` (`screen::tests`, `hello_ecran_compatible`), `mesh-dataplane` (`services::tests` dont `plusieurs_services_ports_distincts` ; `state::tests::ssh_et_ecran_filtres_ensemble`, `ecran_annonce_dans_le_statut`, et les tests SSH de la v29 inchangés), `mesh-node` (`node.toml` : défauts, rdp, port, liste, coexistence avec ssh), `mesh-web` (`status::tests::dto_expose_les_capacites`), `mesh-agent` (`ecran_cible`, `ecran_choix_du_client`, `cli_ecran`).
+
+---
+
+# Contrats v31 : multi-mesh sur l'appareil (0.9.0)
+
+Première étape de la fédération ([infra-0040](https://archi.priv.mortier.live/), option 3, F1) : un appareil est membre de plusieurs meshes en même temps, chacun avec sa propre identité et son propre certificat, sans quitter le premier. Aucun changement de protocole sur le fil (Hello, WireGuard, API de l'autorité) : un nœud 0.8 ou 0.9 sans la v31 ne voit rien de différent.
+
+## A. État : un répertoire par mesh
+
+- `<état>/meshes/<mesh_uuid>/` contient ce que contenait l'ancien répertoire mono-mesh : `mesh.toml`, `cert.toml`, `node.toml`, `identity.key`, `wireguard.key`, `daemon.toml` (`want_up`), `revocations.toml`, `context.toml`, `authority/`… `<mesh_uuid>` est `MeshId::uuid()`. Chaque mesh a sa propre identité (`identity.key`, `wireguard.key`) : deux meshes ne partagent aucune clé ni aucun `node_id`. Code : `mesh_node::meshes`.
+- **Migration transparente et idempotente** au démarrage du démon (`migrate_legacy`) : si la racine de l'état porte `mesh.toml` + `cert.toml`, tout le contenu (hors `meshes/` et `status.json`) est copié dans `meshes/<uuid>.tmp/`, renommé en `meshes/<uuid>/`, puis l'uuid est ajouté au marqueur `meshes/.migrated`. Un uuid du marqueur n'est jamais re-migré (un mesh quitté ne ressuscite pas) ; un `.tmp` orphelin (arrêt brutal) est refait ; sans mesh à la racine, rien n'est créé.
+- **Retour arrière** : les fichiers de la racine sont conservés (copie, pas déplacement). Un démon antérieur à la v31 relit la racine et retrouve la même identité et le même mesh, tels qu'à la migration. Limites : (1) ce que la v31 écrit ensuite (certificats renouvelés, liste de révocation, réglages `mesh dns`/`mesh share`, `want_up`) reste dans `meshes/<uuid>/` et n'est pas vu par le démon ancien, qui reprend l'état figé à la migration (il renouvelle son certificat auprès de l'autorité si besoin, la même identité étant acceptée) ; (2) les meshes ajoutés après la migration n'existent que sous `meshes/` : un démon ancien ne voit que le mesh migré ; (3) `mesh leave` du mesh migré retire `mesh.toml`, `cert.toml` et `revocations.toml` de la racine, pour qu'un retour arrière ne ressuscite pas un mesh quitté (les clés restent) ; (4) les clés existent en double (racine et `meshes/<uuid>/`), avec les mêmes permissions 0600/0700.
+- **Mode serveur inchangé** : un démon avec `MESH_RAFT`, `MESH_K8S_*`, `MESH_INIT_MESH_NAME`, `MESH_PORTAL_ADDR`, `MESH_RELAY_ADDR` ou `MESH_CONSOLE_ADDR` (autorité, pods) reste mono-mesh, état à la racine, sans migration : ces déploiements sont pilotés par l'orchestrateur et un seul mesh y est la règle.
+- Les adhésions en cours vivent dans `meshes/.join-<n>/` (ignoré par l'énumération, supprimé en cas d'échec ou au redémarrage) et ne sont renommées en `meshes/<uuid>/` qu'une fois acceptées.
+
+## B. Démon : un moteur par mesh, une TUN par mesh
+
+- `mesh_daemon::fleet::Fleet` range un `Daemon` (un moteur, un socket UDP, une TUN, sa page de statut, son serveur de fichiers) par mesh, dans le même processus et derrière le même socket IPC.
+- **Décision (écart avec l'ADR)** : l'ADR décrit une TUN unique pour tous les meshes. Cette étape en crée **une par mesh** (`mesh0`, `mesh1`… sous Linux, `rust-mesh`, `rust-mesh-1`… sous Windows, `utunN` attribué par le système sous macOS). Raisons : le moteur existant suppose une TUN, un socket UDP, un plan d'adresses et une table de routage par mesh, et les paquets d'un mesh ne peuvent alors, par construction, jamais atteindre un pair de l'autre (aucune table partagée à protéger) ; routes, DNS fractionné, ULA /64 et NAT de sortie restent ceux de l'interface, sans réécriture du moteur ; chaque mesh s'arrête ou redémarre seul. Coût : une interface et un port UDP de plus par mesh. Une TUN unique reste possible plus tard (F5) ; elle n'est pas nécessaire à F1.
+- **Port UDP** : le premier mesh garde son port (51820) ; l'adhésion suivante prend le premier port libre au-dessus (51821…), écrit dans son `node.toml` (`listen_port`). **Interface** : `node.toml` `interface` est renseigné de la même façon si le nom par défaut est pris.
+- **Refus des chevauchements** (`check_overlap`, au moment de l'adhésion, avant tout démarrage) : plage IPv4 qui contient ou est contenue dans celle d'un mesh déjà rejoint, préfixe ULA /48 (déduit du `mesh_id`) qui chevauche, ou même `mesh_id` (« déjà membre »). Message : « la plage 10.70.0.0/16 du mesh « a » chevauche la plage … du mesh « b » ». Le répertoire d'adhésion est alors supprimé ; le certificat obtenu auprès de l'autorité reste inutilisé (à révoquer côté autorité). Les plages tirées au hasard dans `10.64.0.0/10` (v27) évitent ce cas en pratique.
+- **DNS** : un résolveur par mesh, sur l'adresse magique de son propre mesh (`dns_ip` de sa plage, `<préfixe ULA>::53`), avec le DNS fractionné du système posé sur l'interface du mesh. Chaque mesh garde son suffixe (`<nom>.mesh` par défaut) : `x.maison.mesh` n'est résolu que par la zone de « maison », un nom du suffixe de l'autre mesh y est NXDOMAIN, jamais l'adresse de l'autre. Choisi plutôt qu'un résolveur unique qui répondrait pour tous : pas de table commune, pas de collision de noms entre meshes, et `mesh dns on|off|share` reste par mesh. Deux meshes de même suffixe sont un cas de configuration à éviter (`mesh dns on <suffixe>`).
+- **Une seule sortie Internet par appareil, tous meshes confondus** : `mesh exit use` est refusé si un autre mesh a déjà une sortie choisie (« une sortie Internet est déjà active sur le mesh « x » … `mesh exit off --mesh x` d'abord ») ; au démarrage, si deux meshes ont une sortie dans leur `node.toml`, celui qui démarre en second la perd (avertissement dans le journal). `mesh exit off` est toujours permis.
+- **Offre de sortie, partage, SSH, écran, fichiers** : par mesh (chaque mesh a son `node.toml`). Deux meshes qui offrent le même port de fichiers (8090) ou la même page de statut (8080) ne se gênent pas : ils écoutent sur des adresses mesh différentes.
+- Au démarrage du démon : chaque mesh dont `want_up` est vrai (ou `MESH_AUTO_UP=on`) démarre, l'un après l'autre. `MESH_INVITE` sans mesh rejoint ce mesh.
+
+## C. IPC (`mesh-ipc`)
+
+- `Request::Join { invite, name, replace }` : `replace` (`serde(default)`) ; faux = ajouter un mesh ; vrai = remplacer le mesh unique (`mesh join --replace` : quitte l'ancien puis rejoint ; refusé s'il y en a plusieurs).
+- `Request::Meshes` → `Response.meshes: Vec<MeshInfo { name, uuid, range, mesh_ip, interface, state, status }>`.
+- `Request::OnMesh { mesh, req }` : exécute `req` sur le mesh désigné (nom exact, uuid ou préfixe d'au moins 4 caractères de l'uuid). `Request::Status` renvoie aussi `Response.meshes` (tous les meshes) ; `Response.status` est celui de l'adhésion en cours, sinon du premier mesh.
+- Sans sélection : `Up`, `Down` et `Renew` s'appliquent à tous les meshes ; `Leave` vise le seul mesh ; toute autre requête vise le seul mesh et échoue s'il y en a plusieurs : « plusieurs meshes sur cet appareil (a, b) : précisez --mesh <nom|uuid> ». Un démon mono-mesh (mode serveur) accepte `OnMesh` pour son mesh.
+
+## D. CLI
+
+- `mesh join <lien>` ajoute un mesh (le premier démarre comme avant) ; `--replace` remplace le mesh unique.
+- `mesh meshes [--json]` : nom, uuid, plage, IP, interface, état.
+- `mesh leave [<nom|uuid>]` (ou `--mesh`) : quitte ce mesh seul, efface son répertoire (identité comprise) sauf s'il porte une clé d'autorité (`authority/`, conservé).
+- `--mesh <nom|uuid>` global : `status`, `up`, `down`, `exit`, `dns`, `share`, `files`, `ssh`, `screen`, `invite`, `nodes`, `grant`, `revoke`, `oidc`, `renew`, `show`… Défaut : le seul mesh, sinon erreur claire. `mesh status` sans option affiche tous les meshes (JSON : liste `{name, uuid, status}`).
+- `mesh ssh`, `mesh files`, `mesh screen` résolvent un nom de pair dans UN mesh : avec plusieurs meshes, `--mesh` est exigé.
+- Hors ligne (`mesh init`, `mesh request`, `mesh admit`, `mesh apply`) : ces commandes écrivent toujours à la racine de l'état (flux d'autorité hors démon) ; une racine nouvelle est migrée au prochain démarrage du démon. `mesh show` suit `--mesh`.
+
+## E. Android et limites
+
+- **Android reste mono-mesh** dans cette étape (une liste de réseaux et « Rejoindre un autre réseau » demandent un `VpnService` à plusieurs interfaces ou une TUN unique, donc F1 côté Android relève de la suite). Rien ne change côté Android : l'application n'utilise pas le démon ni `meshes/`. Le plan d'adresses reste la protection (v27 : plage tirée au hasard).
+- Pas de routage entre meshes (c'est F3/F5) : deux meshes d'un appareil sont deux réseaux étanches ; l'appareil ne relaie pas de l'un à l'autre.
+- macOS/Windows : le code est le même (nom d'interface par OS), non essayé de bout en bout (pas de TUN réelle dans les tests).
+- Tests : `mesh-node` (`meshes::tests` : migration, idempotence, `.tmp` orphelin, `forget_legacy`, chevauchement, adoption avec port et interface distincts, sélection et ambiguïté, une seule sortie) ; `mesh-daemon` (`fleet::tests` : liste, `--mesh`, ambiguïté, refus de la seconde sortie, `leave` ciblé, adoption refusée sur chevauchement, mode serveur) ; `mesh-dataplane` (`state::tests::deux_meshes_sur_un_appareil_ne_se_melangent_pas`, deux moteurs sur le même plan d'adresses sans aucune trame croisée ; `dns::tests::deux_meshes_deux_suffixes`) ; `mesh-agent` (`federation_tests` : `--mesh`, `join --replace`, ambiguïté).
