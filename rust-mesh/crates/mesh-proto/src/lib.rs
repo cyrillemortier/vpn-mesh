@@ -196,6 +196,30 @@ pub struct Hello {
     /// certificat de l'émetteur n'a pas le rôle `dns` ou si un serveur n'est pas joignable par lui ; absents chez les nœuds <= 0.7.0.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dns_share: Vec<mesh_core::dns::DnsRoute>,
+    /// Capacités offertes par l'émetteur (Contrats v28) : `files`, … Informatif (l'accès est décidé par le service lui-même) ;
+    /// assaini à la réception (`sanitize_capabilities`). Absent chez les nœuds <= 0.8.0.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+}
+
+/// Capacité « partage de fichiers » (Contrats v28).
+pub const CAP_FILES: &str = "files";
+
+/// Nombre maximal de capacités retenues et longueur maximale d'un nom (un Hello est signé, mais pas de confiance aveugle).
+const MAX_CAPABILITIES: usize = 16;
+const MAX_CAPABILITY_LEN: usize = 32;
+
+/// Assainit une liste de capacités reçue : noms en minuscules `[a-z0-9_-]`, bornés, sans doublon, triés.
+pub fn sanitize_capabilities(caps: &[String]) -> Vec<String> {
+    let mut v: Vec<String> = caps
+        .iter()
+        .map(|c| c.trim().to_ascii_lowercase())
+        .filter(|c| !c.is_empty() && c.len() <= MAX_CAPABILITY_LEN && c.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'))
+        .collect();
+    v.sort();
+    v.dedup();
+    v.truncate(MAX_CAPABILITIES);
+    v
 }
 
 /// Type de NAT (Contrats v22) : adresse publique locale, mapping indépendant de la destination (« cône »),
@@ -662,6 +686,7 @@ mod tests {
             ctx_version: None,
             nat: None,
             dns_share: Vec::new(),
+            capabilities: Vec::new(),
         })
     }
 
@@ -794,6 +819,44 @@ mod tests {
         h.dns_share.clear();
         let with = to_cbor(&h).unwrap();
         assert!(!String::from_utf8_lossy(&with).contains("dns_share"));
+    }
+
+    /// Contrats v28 : un Hello portant `capabilities` se décode chez un nœud 0.8.0 (champ ignoré), un Hello ancien se décode
+    /// sans capacité, l'annonce survit à l'enveloppe signée et un champ vide n'est pas émis.
+    #[test]
+    fn hello_capacites_compatible() {
+        #[derive(Serialize, Deserialize)]
+        struct HelloV080 {
+            cert: SignedCert,
+            reply: bool,
+            observed_addr: Option<SocketAddr>,
+            local_endpoints: Vec<SocketAddr>,
+            hints: Vec<PeerHint>,
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            dns_share: Vec<mesh_core::dns::DnsRoute>,
+        }
+        let (_a, mesh, node, cert, id) = setup();
+        let Message::Hello(mut h) = hello(cert) else { unreachable!() };
+        h.capabilities = vec![CAP_FILES.to_string()];
+        let bytes = to_cbor(&h).unwrap();
+        let old: HelloV080 = from_cbor(&bytes).expect("0.8.0 ignore capabilities");
+        assert_eq!(old.local_endpoints, h.local_endpoints);
+        let back: Hello = from_cbor(&to_cbor(&old).unwrap()).unwrap();
+        assert!(back.capabilities.is_empty(), "Hello ancien : aucune capacité");
+        let pkt = encode_hello(&node, id, 1_000_000, h.clone()).unwrap();
+        assert_eq!(open(&pkt, &mesh, 1_000_500).unwrap().hello.capabilities, vec!["files".to_string()]);
+        h.capabilities.clear();
+        assert!(!String::from_utf8_lossy(&to_cbor(&h).unwrap()).contains("capabilities"));
+    }
+
+    #[test]
+    fn capacites_assainies() {
+        let v = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(sanitize_capabilities(&v(&["Files", "files", " x-y_1 ", "a b", "", "é"])), v(&["files", "x-y_1"]));
+        let longue = "a".repeat(33);
+        assert!(sanitize_capabilities(&[longue]).is_empty());
+        let beaucoup: Vec<String> = (0..40).map(|i| format!("c{i:02}")).collect();
+        assert_eq!(sanitize_capabilities(&beaucoup).len(), 16);
     }
 
     #[test]

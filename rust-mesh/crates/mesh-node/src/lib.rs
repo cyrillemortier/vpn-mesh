@@ -118,6 +118,35 @@ pub struct NodeConfig {
     /// équivalent de `MESH_DEFAULT_ROLES` pour un mesh sans manifeste (créé depuis Android). La variable d'environnement l'emporte.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub default_roles: Vec<String>,
+    /// Capacités offertes par ce nœud (Contrats v28) : `[capabilities] files = true`. Table TOML : dernier champ.
+    #[serde(default, skip_serializing_if = "CapabilitiesConfig::is_default")]
+    pub capabilities: CapabilitiesConfig,
+}
+
+/// Capacités par nœud dans `node.toml` (Contrats v28) : transfert de fichiers entre appareils, DANS le mesh seulement.
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CapabilitiesConfig {
+    /// Offre le partage de fichiers (défaut : non). Annoncé dans le Hello (`files`).
+    #[serde(default)]
+    pub files: bool,
+    /// Autorise aussi la suppression (`DELETE`) dans le dossier partagé (défaut : non). Le dépôt (`PUT`) est permis avec `files`.
+    #[serde(default)]
+    pub files_write: bool,
+    /// Accès élargi : noms de nœuds du mesh (insensible à la casse), `*` = tout membre. Par défaut, seuls les nœuds du MÊME propriétaire.
+    #[serde(default)]
+    pub files_allow: Vec<String>,
+    /// Dossier partagé (défaut : `<dossier d'état>/partage`, ou `~/rust-mesh-partage` choisi par `mesh share on`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_dir: Option<String>,
+    /// Taille maximale d'un dépôt, en octets (défaut : 2 Gio).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_max_bytes: Option<u64>,
+}
+
+impl CapabilitiesConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// Un DNS partagé dans `node.toml` (Contrats v25).
@@ -306,6 +335,7 @@ fn ensure_node_config(dir: &Path, name: &str, port: u16) -> Result<NodeConfig> {
             dns_share: Vec::new(),
             dns_use_shared: true,
             default_roles: Vec::new(),
+            capabilities: CapabilitiesConfig::default(),
             ipv6: true,
         }
     };
@@ -1418,6 +1448,29 @@ pub fn set_exit_offer(dir: &Path, on: bool, dns: Option<Option<std::net::IpAddr>
     Ok(())
 }
 
+/// Active ou coupe le partage de fichiers (`node.toml` `[capabilities]`, Contrats v28). `share_dir` : dossier choisi (chemin absolu),
+/// `allow` : remplace la liste d'accès élargi, `write` : suppression distante. Pris en compte au prochain démarrage du moteur.
+pub fn set_files_share(dir: &Path, on: bool, share_dir: Option<String>, allow: Option<Vec<String>>, write: Option<bool>) -> Result<CapabilitiesConfig> {
+    if let Some(d) = &share_dir
+        && !Path::new(d).is_absolute()
+    {
+        bail!("le dossier partagé doit être un chemin absolu : {d}");
+    }
+    let cfg = update_node_config(dir, |c| {
+        c.capabilities.files = on;
+        if share_dir.is_some() {
+            c.capabilities.share_dir = share_dir;
+        }
+        if let Some(a) = allow {
+            c.capabilities.files_allow = a;
+        }
+        if let Some(w) = write {
+            c.capabilities.files_write = w;
+        }
+    })?;
+    Ok(cfg.capabilities)
+}
+
 /// Active ou coupe le DNS du mesh sur cet appareil (`node.toml` `dns`) ; `suffix` : `Some(None)` efface le suffixe imposé.
 /// Pris en compte au prochain démarrage du démon.
 pub fn set_dns(dir: &Path, on: bool, suffix: Option<Option<String>>) -> Result<()> {
@@ -1819,6 +1872,7 @@ impl LoadedNode {
             exit_route_assumed: false,
             dns: self.dns_config(),
             ipv6: self.config.ipv6,
+            capabilities: self.capabilities(),
         }
     }
 
@@ -1853,6 +1907,23 @@ impl LoadedNode {
     /// Sortie choisie sur ce client (persistée dans `node.toml`).
     pub fn exit_selection(&self) -> mesh_dataplane::ExitSelection {
         selection_of(&self.config)
+    }
+
+    /// Capacités annoncées dans le Hello (Contrats v28) : `files` si `[capabilities] files = true`.
+    pub fn capabilities(&self) -> Vec<String> {
+        let mut v = Vec::new();
+        if self.config.capabilities.files {
+            v.push(mesh_proto::CAP_FILES.to_string());
+        }
+        v
+    }
+
+    /// Dossier partagé effectif : `share_dir` de `node.toml`, sinon `<dossier d'état>/partage`.
+    pub fn share_dir(&self) -> PathBuf {
+        match self.config.capabilities.share_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(d) => PathBuf::from(d),
+            None => self.dir.join("partage"),
+        }
     }
 
     /// Offre de sortie locale : `MESH_EXIT_NODE=on|off` l'emporte sur `node.toml` ; DNS : `MESH_EXIT_DNS`, sinon `exit_dns`.
@@ -3013,6 +3084,26 @@ mod tests {
         assert_eq!(o.dns, Some("9.9.9.9".parse().unwrap()));
         set_exit_offer(&b, false, None).unwrap();
         assert!(load(&b).unwrap().exit_offer().is_none());
+
+        // capacités (Contrats v28) : défaut sans partage, opt-in persisté, annoncé au moteur, node.toml ancien relu
+        let n = load(&b).unwrap();
+        assert!(n.capabilities().is_empty() && n.engine_config(None).capabilities.is_empty());
+        assert_eq!(n.share_dir(), b.join("partage"));
+        assert!(set_files_share(&b, true, Some("relatif/dossier".into()), None, None).is_err(), "chemin relatif refusé");
+        let partage = b.join("mon-partage").to_string_lossy().to_string();
+        set_files_share(&b, true, Some(partage.clone()), Some(vec!["portable".into()]), Some(true)).unwrap();
+        let n = load(&b).unwrap();
+        assert_eq!(n.engine_config(None).capabilities, vec!["files".to_string()]);
+        assert_eq!((n.share_dir(), n.config.capabilities.files_allow.clone()), (PathBuf::from(&partage), vec!["portable".to_string()]));
+        assert!(n.config.capabilities.files_write);
+        let text = std::fs::read_to_string(b.join(NODE_FILE)).unwrap();
+        assert!(text.contains("[capabilities]"), "{text}");
+        set_files_share(&b, false, None, None, None).unwrap();
+        assert!(load(&b).unwrap().capabilities().is_empty());
+        let text = std::fs::read_to_string(b.join(NODE_FILE)).unwrap();
+        let legacy: String = text.lines().take_while(|l| !l.starts_with("[capabilities]")).map(|l| format!("{l}\n")).collect();
+        std::fs::write(b.join(NODE_FILE), legacy).unwrap();
+        assert!(load(&b).unwrap().capabilities().is_empty(), "node.toml 0.8.0 sans [capabilities]");
 
         // rôle `exit` : accordé par l'autorité, repris au renouvellement (nouvelle série)
         assert!(!cert.roles.iter().any(|r| r == "exit"));

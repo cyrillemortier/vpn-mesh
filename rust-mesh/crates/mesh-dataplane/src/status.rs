@@ -55,6 +55,13 @@ pub struct Status {
     /// Ce nœud offre une sortie Internet (rôle `exit` + opt-in local, Contrats v12).
     #[serde(default)]
     pub exit_offering: bool,
+    /// Capacités offertes par CE nœud (Contrats v28), propriétaire de son certificat.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub owner_sub: Option<String>,
     /// Nœuds de sortie connus (annonce valide d'un pair dont le certificat porte le rôle `exit`).
     #[serde(default)]
     pub exit_nodes: Vec<ExitNodeStatus>,
@@ -201,6 +208,14 @@ pub struct PeerStatus {
     /// Type de NAT annoncé par le pair (Contrats v22).
     #[serde(default)]
     pub nat: crate::nat::NatKind,
+    /// Capacités annoncées par le pair (Contrats v28) : `files`, …
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    /// Propriétaire humain du pair (certificat, Contrats v4) : sert aux services entre appareils (même propriétaire).
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub owner_sub: Option<String>,
 }
 
 /// Écrit tmp puis renomme.

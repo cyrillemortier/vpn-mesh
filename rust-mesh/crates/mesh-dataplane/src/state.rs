@@ -157,6 +157,8 @@ pub struct State {
     sink_dns_domains: Option<Vec<String>>,
     /// Port des serveurs DNS partagés (53 ; modifiable par les tests pour viser un serveur local).
     dns_share_port: u16,
+    /// Capacités annoncées par CE nœud (Contrats v28).
+    capabilities: Vec<String>,
     /// Membres du dernier contexte du mesh adopté (noms connus même sans pair établi).
     ctx_members: Vec<mesh_core::ContextMember>,
 }
@@ -331,6 +333,7 @@ impl State {
             dns_back: None,
             sink_dns_domains: None,
             dns_share_port: 53,
+            capabilities: mesh_proto::sanitize_capabilities(&cfg.capabilities),
             ctx_members: Vec::new(),
         };
         if st.exit_offer.is_some() && !st.own.can_exit() {
@@ -1490,6 +1493,14 @@ impl State {
             }
         }
 
+        // Contrats v28 : capacités annoncées par le pair (assainies ; informatives).
+        if let Some(p) = self.peers.get_mut(&sender) {
+            let caps = mesh_proto::sanitize_capabilities(&hello.capabilities);
+            if p.capabilities != caps {
+                p.capabilities = caps;
+            }
+        }
+
         // Contrats v25 : DNS partagés, retenus si le certificat porte `dns` et si les serveurs sont joignables par ce pair.
         if let Some(p) = self.peers.get_mut(&sender) {
             let (share, warns) = crate::dnsshare::validate(&p.cert, &hello.dns_share);
@@ -1710,6 +1721,7 @@ impl State {
             exit: self.exit_offer.clone().filter(|_| self.own.can_exit()),
             nat: Some(self.nat_kind(now).as_u8()).filter(|n| *n != mesh_proto::NAT_UNKNOWN),
             dns_share: crate::dnsshare::validate(&self.own, &self.dns.share).0,
+            capabilities: self.capabilities.clone(),
         };
         let ts = self.next_ts();
         match mesh_proto::encode_hello(&self.identity, self.node_id, ts, msg) {
@@ -1932,6 +1944,9 @@ impl State {
                     last_seen_secs: Some(idle.as_secs()),
                     roles: p.cert.roles.clone(),
                     nat: p.nat,
+                    capabilities: p.capabilities.clone(),
+                    owner: p.cert.owner.clone(),
+                    owner_sub: p.cert.owner_sub.clone(),
                 }
             })
             .collect();
@@ -1976,6 +1991,9 @@ impl State {
             can_invite: self.own.can_invite(),
             internal_network: self.inside,
             exit_offering: self.exit_offer.is_some() && self.own.can_exit(),
+            capabilities: self.capabilities.clone(),
+            owner: self.own.owner.clone(),
+            owner_sub: self.own.owner_sub.clone(),
             exit_nodes: self.exit_nodes(now),
             exit_selected: self.exit_active.first().copied().or(self.exit_sel.node).map(|n| n.to_string()),
             exit_mode: self.exit_sel.mode.as_str().to_string(),
@@ -2274,7 +2292,7 @@ mod tests {
                 internal_cidrs: vec![],
                 relay_out: None,
                 exit_offer: None,
-                exit: Default::default(), exit_route_assumed: false, dns: Default::default(), ipv6: true,
+                exit: Default::default(), exit_route_assumed: false, dns: Default::default(), ipv6: true, capabilities: Vec::new(),
                 authority_signer: None,
             };
             let st = State::new(cfg, Arc::new(NoRoutes), port, vec![addr]).unwrap();
@@ -2691,7 +2709,7 @@ mod tests {
             announce_relay_url: None,
             authority_cert,
             internal_cidrs: vec![],
-            relay_out: None, exit_offer: None, exit: Default::default(), exit_route_assumed: false, dns: Default::default(), ipv6: true,
+            relay_out: None, exit_offer: None, exit: Default::default(), exit_route_assumed: false, dns: Default::default(), ipv6: true, capabilities: Vec::new(),
             authority_signer: None,
         };
         let st = State::new(cfg, Arc::new(NoRoutes), 1000, vec![addr]).unwrap();
@@ -3267,7 +3285,7 @@ mod tests {
             mesh: mesh.clone(), node_id: nid, identity: Arc::new(id), wg,
             cert: mesh_crypto::sign_cert(&auth, &cert).unwrap(), seeds: vec![], persistent_keepalive: 0,
             status_file: None, admission: None, revocations: Some(crl(&auth, &mesh, 1, &[nid])),
-            persist: None, commands: None, relay_url: None, announce_relay_url: None, authority_cert: None, internal_cidrs: vec![], relay_out: None, authority_signer: None, exit_offer: None, exit: Default::default(), exit_route_assumed: false, dns: Default::default(), ipv6: true,
+            persist: None, commands: None, relay_url: None, announce_relay_url: None, authority_cert: None, internal_cidrs: vec![], relay_out: None, authority_signer: None, exit_offer: None, exit: Default::default(), exit_route_assumed: false, dns: Default::default(), ipv6: true, capabilities: Vec::new(),
         };
         let st = State::new(cfg, Arc::new(NoRoutes), 1, vec![]).unwrap();
         assert_eq!(st.self_revoked(), Some("test"));
@@ -3378,6 +3396,30 @@ mod tests {
         pump(&mut a, &mut b);
         a.st.on_timer(&mut out, &mut a.io);
         (a, b, rec)
+    }
+
+    /// Contrats v28 : les capacités annoncées dans le Hello sont retenues (assainies) et exposées dans le statut du pair,
+    /// avec son propriétaire ; le statut local porte les capacités de ce nœud.
+    #[test]
+    fn capacites_annoncees_dans_le_statut() {
+        let (mut a, mut b) = mk_nodes();
+        assert!(a.st.status().capabilities.is_empty());
+        b.st.capabilities = mesh_proto::sanitize_capabilities(&["files".to_string(), "Mauvais Nom".to_string()]);
+        assert_eq!(b.st.status().capabilities, vec!["files".to_string()]);
+        let h = b.st.build_hello(false, None).unwrap();
+        let v = mesh_proto::open(&h, &b.st.mesh, mesh_core::now_millis()).unwrap();
+        assert_eq!(v.hello.capabilities, vec!["files".to_string()]);
+        b.io.udp.push((a.addr, h));
+        pump(&mut b, &mut a);
+        let st = a.st.status();
+        assert_eq!(st.peers.len(), 1);
+        assert_eq!(st.peers[0].capabilities, vec!["files".to_string()]);
+        // un Hello ancien (sans capacité) efface l'annonce
+        b.st.capabilities.clear();
+        let h = b.st.build_hello(false, None).unwrap();
+        b.io.udp.push((a.addr, h));
+        pump(&mut b, &mut a);
+        assert!(a.st.status().peers[0].capabilities.is_empty());
     }
 
     #[test]

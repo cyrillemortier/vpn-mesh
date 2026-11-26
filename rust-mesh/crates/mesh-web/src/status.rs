@@ -46,6 +46,8 @@ pub struct PeerDto {
     pub last_seen_secs: Option<u64>,
     /// Type de NAT annoncé par le pair : `inconnu`, `aucun`, `independant`, `dependant` (Contrats v22).
     pub nat_type: mesh_dataplane::nat::NatKind,
+    /// Capacités annoncées par le pair (Contrats v28) : `files`, …
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -90,6 +92,8 @@ pub struct StatusDto {
     pub dns_shared: Vec<mesh_dataplane::SharedDnsStatus>,
     pub dns_share_own: Vec<mesh_core::dns::DnsRoute>,
     pub dns_use_shared: bool,
+    /// Capacités offertes par CE nœud (Contrats v28).
+    pub capabilities: Vec<String>,
 }
 
 pub use mesh_dataplane::path_kind;
@@ -125,6 +129,7 @@ pub fn to_dto(s: &Status) -> StatusDto {
         dns_shared: s.dns_shared.clone(),
         dns_share_own: s.dns_share_own.clone(),
         dns_use_shared: s.dns_use_shared,
+        capabilities: s.capabilities.clone(),
         peers: s
             .peers
             .iter()
@@ -144,6 +149,7 @@ pub fn to_dto(s: &Status) -> StatusDto {
                 offline: p.offline,
                 last_seen_secs: p.last_seen_secs,
                 nat_type: p.nat,
+                capabilities: p.capabilities.clone(),
             })
             .collect(),
     }
@@ -274,6 +280,20 @@ mod tests {
         assert_eq!(d["dns_shared"][0]["used"], true);
         assert_eq!(v["exit_route_on"], true);
         assert_eq!(serde_json::to_value(to_dto(&Status::default())).unwrap()["exit_nodes"], serde_json::json!([]));
+    }
+
+    /// Contrats v28 : les capacités de ce nœud et de chaque pair sont exposées (page de statut, console).
+    #[test]
+    fn dto_expose_les_capacites() {
+        let s = Status {
+            capabilities: vec!["files".into()],
+            peers: vec![mesh_dataplane::PeerStatus { name: "tel".into(), capabilities: vec!["files".into()], ..Default::default() }, mesh_dataplane::PeerStatus::default()],
+            ..Default::default()
+        };
+        let v = serde_json::to_value(to_dto(&s)).unwrap();
+        assert_eq!(v["capabilities"], serde_json::json!(["files"]));
+        assert_eq!(v["peers"][0]["capabilities"], serde_json::json!(["files"]));
+        assert_eq!(v["peers"][1]["capabilities"], serde_json::json!([]));
     }
 
     async fn run(cidr: &str) -> (SocketAddr, watch::Sender<bool>, watch::Sender<Status>) {

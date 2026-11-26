@@ -65,6 +65,8 @@ pub struct EngineConfig {
     pub dns: DnsConfig,
     /// IPv6 dans le mesh (Contrats v21) : routage des paquets IPv6 vers les adresses déduites des pairs, AAAA du DNS. `false` : IPv4 seul.
     pub ipv6: bool,
+    /// Capacités annoncées dans le Hello (Contrats v28) : `files`, … Décidé par `mesh-node` (`node.toml` `[capabilities]`).
+    pub capabilities: Vec<String>,
 }
 
 pub enum EngineCmd {

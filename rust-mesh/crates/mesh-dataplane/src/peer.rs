@@ -179,6 +179,8 @@ pub struct Peer {
     pub dns_share: Vec<mesh_core::dns::DnsRoute>,
     /// Dernière annonce brute reçue (pour ne journaliser les refus qu'à chaque changement).
     pub dns_share_raw: Vec<mesh_core::dns::DnsRoute>,
+    /// Capacités annoncées par ce pair (Contrats v28), assainies.
+    pub capabilities: Vec<String>,
 }
 
 /// Initiation de handshake WireGuard (type 1, 148 octets).
@@ -212,6 +214,7 @@ impl Peer {
             probe: crate::nat::ProbeSchedule::default(),
             dns_share: Vec::new(),
             dns_share_raw: Vec::new(),
+            capabilities: Vec::new(),
         }
     }
 
