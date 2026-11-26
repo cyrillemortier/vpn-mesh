@@ -16,7 +16,7 @@ Légende : ✅ fait et testé en vrai · 🟢 fait, testé seulement en automati
 
 ## 1. Où on en est
 
-**Dernière version publiée : 0.7.1** (25/11/2026) : **console d'administration accessible seulement depuis le réseau local** (`https://87a940a0-f19b-d05b-4474-83ced5ba1b42.priv.mortier.live/`, alias `https://mesh.priv.mortier.live/`) : inviter un appareil par QR, voir la carte et les nœuds en ligne, accorder `invite` / `exit`, révoquer ; nom public par mesh `<uuid>.mortier.live` en service ; rôles par défaut du réseau (`MESH_DEFAULT_ROLES=member,invite`) ; un pod relancé garde ses rôles `exit` / `invite` ; Android relance le VPN après redémarrage ou mise à jour. Avant : quorum Raft de 3 votants en mémoire dans k3s, admission des pods par jeton Kubernetes, ancre publique du mesh, mise à jour un pod à la fois. Mesh `homelab` courant : UUID `87a940a0…`.
+**Dernière version publiée : 0.8.0** (25/11/2026) : **console d'administration accessible seulement depuis le réseau local** (`https://87a940a0-f19b-d05b-4474-83ced5ba1b42.priv.mortier.live/`, alias `https://mesh.priv.mortier.live/`) : inviter un appareil par QR, voir la carte et les nœuds en ligne, accorder `invite` / `exit`, révoquer ; nom public par mesh `<uuid>.mortier.live` en service ; rôles par défaut du réseau (`MESH_DEFAULT_ROLES=member,invite`) ; un pod relancé garde ses rôles `exit` / `invite` ; Android relance le VPN après redémarrage ou mise à jour. Avant : quorum Raft de 3 votants en mémoire dans k3s, admission des pods par jeton Kubernetes, ancre publique du mesh, mise à jour un pod à la fois. Mesh `homelab` courant : UUID `87a940a0…`.
 
 | Où | Version | État |
 | --- | --- | --- |
@@ -171,5 +171,6 @@ xychart-beta
 | 0.6.3 | 25/11 | réessai d'enrôlement idempotent (N6), lien d'invitation qui ouvre l'app Android par `intent://`, console élargie |
 | 0.7.0 | 25/11 | DNS du mesh (`<nom>.homelab.mesh`), IPv6 dans le mesh, appairage Bluetooth LE (Android), invitation demandée à une autorité connectée, licence GPL v3 |
 | 0.7.1 | 25/11 | chemins directs (underlay IPv6, diagnostic NAT, perçage borné), DNS partagés annoncés par les nœuds (`priv.mortier.live`), URL de relais suivie depuis l'autorité, correctif du second cluster Raft |
+| 0.8.0 | 26/11 | relais entre répliques d'autorité, sorties Internet multiples (choix par nom, élection automatique, répartition de charge), purge des identités révoquées |
 | 0.7 | à venir | FROST branché à l'autorité, parts de secours, rotation de la clé du mesh |
 | 0.8+ | à venir | capacités (fichiers, SSH, écran), fédération |
