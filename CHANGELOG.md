@@ -10,6 +10,8 @@ Versions [semver](https://semver.org/lang/fr/) : un tag `vX.Y.Z` publie la relea
 
 ## Non publié
 
+## 0.9.1 — 2026-11-26
+
 - Android : « Scanner un QR code » installe d'abord le module de scanner de Google Play Services s'il manque (ModuleInstall), puis lance le scan ; en cas d'échec, une fenêtre donne la cause et les autres moyens (appareil photo ou Google Lens, Bluetooth, lien collé) au lieu d'un simple message.
 
 ## 0.9.0 — 2026-11-26
