@@ -9,6 +9,7 @@
 
 pub mod codes;
 pub mod console;
+pub mod federation;
 pub mod files;
 pub mod files_client;
 pub mod identity;

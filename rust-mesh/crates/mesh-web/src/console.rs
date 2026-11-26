@@ -10,7 +10,8 @@
 //! - `GET /api/console/overview` : mesh, statut de la réplique (pairs, topologie, sorties), registre des nœuds, codes ;
 //! - `POST /api/console/codes`, `DELETE /api/console/codes/{id}` : invitations (QR et lien) ;
 //! - `POST /api/console/nodes/{node}/role` (`{role, grant}`) : `invite` ou `exit` ;
-//! - `POST /api/console/nodes/{node}/revoke` (`{reason}`).
+//! - `POST /api/console/nodes/{node}/revoke` (`{reason}`) ;
+//! - `/api/console/federation…` : accords de fédération (offre, lien collé, accords, révocation ; Contrats v32).
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -236,6 +237,82 @@ async fn revoke_node(State(st): State<ConsoleState>, ConnectInfo(peer): ConnectI
     }
 }
 
+#[derive(Deserialize)]
+struct NewOffer {
+    exports: mesh_core::federation::Exports,
+    duration_days: u64,
+}
+
+#[derive(Deserialize)]
+struct LinkReq {
+    link: String,
+    #[serde(default)]
+    exports: mesh_core::federation::Exports,
+}
+
+/// Exécute une action de fédération (bloquante : fichiers, HTTP vers l'autre autorité) et la met en réponse JSON.
+async fn fed_run<F>(p: Arc<PortalState>, f: F) -> Response
+where
+    F: FnOnce(&PortalState) -> Result<serde_json::Value, String> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(move || f(&p)).await {
+        Ok(Ok(v)) => json_resp(StatusCode::OK, v),
+        Ok(Err(e)) => refuse(StatusCode::BAD_REQUEST, &e),
+        Err(_) => generic_error(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+async fn fed_overview(State(st): State<ConsoleState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap) -> Response {
+    match guard(&st, peer, &h, false) {
+        Ok(p) => fed_run(p, |p| Ok(crate::federation::overview(p))).await,
+        Err(r) => r,
+    }
+}
+
+async fn fed_offer(State(st): State<ConsoleState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap, body: Bytes) -> Response {
+    let p = match guard(&st, peer, &h, true) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Ok(n) = serde_json::from_slice::<NewOffer>(&body) else { return generic_error(StatusCode::BAD_REQUEST) };
+    fed_run(p, move |p| crate::federation::create_offer(p, n.exports, n.duration_days)).await
+}
+
+async fn fed_offer_delete(State(st): State<ConsoleState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap, Path(id): Path<String>) -> Response {
+    let p = match guard(&st, peer, &h, true) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let ok = tokio::task::spawn_blocking(move || p.store.revoke(&id, Some("console"))).await.unwrap_or(false);
+    if ok { json_resp(StatusCode::OK, json!({ "ok": true })) } else { generic_error(StatusCode::NOT_FOUND) }
+}
+
+async fn fed_preview(State(st): State<ConsoleState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap, body: Bytes) -> Response {
+    let p = match guard(&st, peer, &h, true) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Ok(n) = serde_json::from_slice::<LinkReq>(&body) else { return generic_error(StatusCode::BAD_REQUEST) };
+    fed_run(p, move |p| crate::federation::preview(p, &n.link)).await
+}
+
+async fn fed_accept(State(st): State<ConsoleState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap, body: Bytes) -> Response {
+    let p = match guard(&st, peer, &h, true) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Ok(n) = serde_json::from_slice::<LinkReq>(&body) else { return generic_error(StatusCode::BAD_REQUEST) };
+    fed_run(p, move |p| crate::federation::accept(p, &n.link, n.exports)).await
+}
+
+async fn fed_revoke(State(st): State<ConsoleState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap, Path((mesh, serial)): Path<(String, u64)>) -> Response {
+    let p = match guard(&st, peer, &h, true) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    fed_run(p, move |p| crate::federation::revoke(p, &mesh, serial)).await
+}
+
 /// Routes de la console. `portal` : état de l'autorité résolu à chaque requête (une réplique admise après le démarrage
 /// la sert aussi).
 pub fn console_router(portal: LocalPortal) -> Router {
@@ -247,6 +324,12 @@ pub fn console_router(portal: LocalPortal) -> Router {
         .route("/api/console/codes/{id}", delete(revoke_code))
         .route("/api/console/nodes/{node}/role", post(set_role))
         .route("/api/console/nodes/{node}/revoke", post(revoke_node))
+        .route("/api/console/federation", get(fed_overview))
+        .route("/api/console/federation/offers", post(fed_offer))
+        .route("/api/console/federation/offers/{id}", delete(fed_offer_delete))
+        .route("/api/console/federation/preview", post(fed_preview))
+        .route("/api/console/federation/accept", post(fed_accept))
+        .route("/api/console/federation/{mesh}/{serial}/revoke", post(fed_revoke))
         .with_state(st)
 }
 

@@ -87,6 +87,10 @@ pub enum AuthCmd {
     PruneRevoked { days: u64, now: u64 },
     /// Commande d'un module tiers (codes du portail) : routée vers l'[`ExtApplier`] enregistré.
     Ext { kind: String, payload: Vec<u8> },
+    /// Accord de fédération complet (deux signatures) et URL du portail du pair (Contrats v32).
+    FedAdd { signed: Box<mesh_core::federation::SignedAgreement>, peer_urls: Vec<String>, now: u64 },
+    /// Révocation d'un accord de fédération, signée par l'une ou l'autre autorité (Contrats v32).
+    FedRevoke { rev: mesh_core::federation::SignedAgreementRevocation, now: u64 },
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -183,7 +187,7 @@ pub fn submit(dir: &Path, cmd: AuthCmd) -> Result<AuthReply, String> {
 }
 
 /// Fichiers d'état de l'autorité, répliqués (instantané Raft, import).
-const STATE_FILES: [&str; 7] = [
+const STATE_FILES: [&str; 8] = [
     IPAM_FILE,
     REVOCATIONS_FILE,
     INVITES_FILE,
@@ -191,6 +195,7 @@ const STATE_FILES: [&str; 7] = [
     "authority/portal-codes.json",
     super::context::CONTEXT_FILE,
     super::context::CONTEXT_INFO_FILE,
+    super::federation::FEDERATION_FILE,
 ];
 
 /// Applique une commande à l'état local. Déterministe ; une erreur métier (nœud révoqué, invitation épuisée…) donne
@@ -198,7 +203,7 @@ const STATE_FILES: [&str; 7] = [
 pub fn apply_cmd(dir: &Path, cmd: AuthCmd) -> AuthReply {
     let _g = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let now = match &cmd {
-        AuthCmd::Admit { now, .. } | AuthCmd::Revoke { now, .. } | AuthCmd::Renew { now, .. } | AuthCmd::SetRole { now, .. } | AuthCmd::SetContext { now, .. } | AuthCmd::PruneRevoked { now, .. } => Some(*now),
+        AuthCmd::Admit { now, .. } | AuthCmd::Revoke { now, .. } | AuthCmd::Renew { now, .. } | AuthCmd::SetRole { now, .. } | AuthCmd::SetContext { now, .. } | AuthCmd::PruneRevoked { now, .. } | AuthCmd::FedAdd { now, .. } | AuthCmd::FedRevoke { now, .. } => Some(*now),
         AuthCmd::Files { .. } | AuthCmd::Ext { .. } => None,
     };
     let reply = apply_inner(dir, cmd);
@@ -257,6 +262,7 @@ fn apply_inner(dir: &Path, cmd: AuthCmd) -> AuthReply {
             Ok(()) => AuthReply::default(),
             Err(e) => AuthReply::err(e),
         },
+        c @ (AuthCmd::FedAdd { .. } | AuthCmd::FedRevoke { .. }) => super::federation::apply(dir, c),
         AuthCmd::Ext { kind, payload } => match ext_applier(dir) {
             Some(a) => match a.apply(&kind, &payload) {
                 Ok(ext) => AuthReply { ext, ..Default::default() },

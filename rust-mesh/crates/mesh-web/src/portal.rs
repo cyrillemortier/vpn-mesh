@@ -70,8 +70,8 @@ pub struct PortalState {
     pub(crate) fingerprint: String,
     pub(crate) public_url: String,
     pub(crate) store: Arc<CodeStore>,
-    ip_rl: RateLimiter,
-    code_rl: RateLimiter,
+    pub(crate) ip_rl: RateLimiter,
+    pub(crate) code_rl: RateLimiter,
     /// Diffusion d'une nouvelle liste de révocation (Contrats v10 : admission qui remplace d'anciennes identités).
     crl_sink: std::sync::Mutex<Option<CrlSink>>,
 }
@@ -397,6 +397,9 @@ pub fn public_router(st: Arc<PortalState>) -> Router {
         .route("/j/{code}", get(landing))
         .route("/api/info", get(info_route))
         .route("/api/enroll", post(enroll))
+        .route("/api/federation/offer/{code}", get(crate::federation::public_offer))
+        .route("/api/federation/accept", post(crate::federation::public_accept))
+        .route("/api/federation/revoke", post(crate::federation::public_revoke))
         .route("/.well-known/assetlinks.json", get(assetlinks))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .with_state(st)

@@ -119,6 +119,9 @@ pub struct Status {
     /// DNS partagés reçus des pairs (validés), avec celui qui est utilisé pour chaque domaine.
     #[serde(default)]
     pub dns_shared: Vec<SharedDnsStatus>,
+    /// Accords de fédération connus de ce mesh, d'après le contexte signé (Contrats v32) : affichage seulement.
+    #[serde(default)]
+    pub federations: Vec<mesh_core::federation::FederationView>,
 }
 
 /// Un DNS partagé reçu d'un pair (`mesh dns status`, `/api/status`, console, Android).

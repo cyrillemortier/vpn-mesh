@@ -141,6 +141,8 @@ pub fn console_page() -> String {
     page(
         "Console du mesh",
         r##"<style>main{max-width:1280px}td .sec{padding:3px 8px}</style><h1 id="t">Console du mesh</h1><p class="mut" id="sub">chargement…</p>
+<div class="row" style="margin:8px 0"><button id="tabm">Mesh</button><button class="sec" id="tabf">Fédérations</button></div>
+<div id="tab-mesh">
 <div class="card"><h2>Inviter un appareil</h2>
 <div class="row"><label>Validité<br><select id="ttl"><option value="900">15 min</option><option value="3600" selected>1 h</option><option value="86400">1 jour</option><option value="604800">7 jours</option></select></label>
 <label>Utilisations<br><input id="uses" type="number" min="1" max="20" value="1" style="width:6em"></label>
@@ -154,6 +156,24 @@ pub fn console_page() -> String {
 <div class="card"><h2>Sorties Internet</h2><table><thead><tr><th>Nom</th><th>IP mesh</th><th>État</th><th>Chemin</th><th>RTT</th><th>DNS</th></tr></thead><tbody id="exits"></tbody></table><p class="mut" style="margin:6px 0 0">Un appareil choisit sa sortie dans son application (Android) ou avec <code>mesh exit use &lt;nom&gt;</code>. Le rôle <code>exit</code> s'accorde ici ; le nœud doit aussi l'offrir (<code>MESH_EXIT_NODE=on</code>).</p></div>
 <div class="card"><h2>DNS partagés</h2><table><thead><tr><th>Domaine</th><th>Nœud</th><th>Serveurs</th></tr></thead><tbody id="dsh"></tbody></table><p class="mut" style="margin:6px 0 0">Un nœud avec le rôle <code>dns</code> annonce <code>MESH_DNS_SHARE</code> (<code>priv.mortier.live=192.168.60.200</code>) ; les appareils du mesh y résolvent ces noms à travers le tunnel. Vue de la réplique qui répond.</p></div>
 <div class="card"><h2>Invitations en cours</h2><table><thead><tr><th>Note</th><th>Créée par</th><th>Expire</th><th>Restant</th><th></th></tr></thead><tbody id="codes"></tbody></table></div>
+</div>
+<div id="tab-fed" style="display:none">
+<div class="card"><h2>Proposer une fédération</h2>
+<p class="mut" style="margin-top:0">Choisissez ce que ce mesh met à disposition de l'autre, puis donnez le lien (valable 15 minutes, usage unique) à l'administrateur de l'autre mesh : il le colle dans sa propre console.</p>
+<div class="row"><label>Rôles exportés<br><input id="o_roles" placeholder="ex. exit, dns"></label><label>Nœuds exportés<br><input id="o_nodes" placeholder="ex. nas, imprimante"></label>
+<label>Sous-réseaux<br><input id="o_subnets" placeholder="ex. 192.168.1.0/24"></label><label><input id="o_exits" type="checkbox"> sorties Internet</label>
+<label>Durée de l'accord (jours)<br><input id="o_days" type="number" min="1" max="400" value="90" style="width:6em"></label><button id="o_mk">Créer l'offre</button></div>
+<div id="o_out" style="display:none;margin-top:12px"><p>Lien à transmettre à l'autre administrateur :</p><p class="mono" id="o_link"></p><button class="sec" id="o_cp">Copier</button></div>
+<p class="mut" id="o_msg" style="margin:6px 0 0"></p>
+<table style="margin-top:8px"><thead><tr><th>Offre en attente</th><th>Exporte</th><th>Expire</th><th></th></tr></thead><tbody id="offers"></tbody></table></div>
+<div class="card"><h2>Accepter une offre reçue</h2>
+<div class="row"><label style="flex:1;min-width:280px">Lien reçu<br><input id="a_link" style="width:100%" placeholder="https://…/f/…#ak=…"></label><button class="sec" id="a_look">Voir l'offre</button></div>
+<div id="a_det" style="display:none;margin-top:12px"><p id="a_txt"></p><p class="mut">Ce que CE mesh exporte en retour :</p>
+<div class="row"><label>Rôles<br><input id="a_roles"></label><label>Nœuds<br><input id="a_nodes"></label><label>Sous-réseaux<br><input id="a_subnets"></label><label><input id="a_exits" type="checkbox"> sorties Internet</label><button id="a_ok">Signer et accepter</button></div></div>
+<p class="mut" id="a_msg" style="margin:6px 0 0"></p></div>
+<div class="card"><h2>Accords de fédération</h2><table><thead><tr><th>Mesh pair</th><th>Empreinte</th><th>Nous exportons</th><th>Il exporte</th><th>Expire</th><th>État</th><th></th></tr></thead><tbody id="feds"></tbody></table>
+<p class="mut" id="f_msg" style="margin:6px 0 0">Étape actuelle : les accords sont signés, stockés et diffusés aux nœuds ; ils n'ouvrent pas encore de trafic entre les deux meshes.</p></div>
+</div>
 <p class="mut">Console réservée au réseau local · <a href="/api/console/overview">JSON</a></p>
 <script>
 const $=id=>document.getElementById(id),H={'Content-Type':'application/json','X-Requested-With':'mesh-console'};
@@ -201,7 +221,27 @@ $('showrev').onchange=()=>last&&render(last);
 $('mk').onclick=async()=>{$('imsg').textContent='';try{const c=await call('POST','/api/console/codes',{ttl_secs:+$('ttl').value,max_uses:+$('uses').value,note:$('note').value,can_invite:$('inv').checked});
 $('qr').innerHTML=c.qr_svg||'';$('link').textContent=c.url;$('exp').textContent='expire le '+new Date(c.expires_at*1000).toLocaleString();$('out').style.display='';tick()}catch(e){$('imsg').textContent=e.message}};
 $('cp').onclick=()=>navigator.clipboard&&navigator.clipboard.writeText($('link').textContent).then(()=>{$('cp').textContent='Copié'});
-tick();setInterval(tick,5000);
+const LST=v=>v.split(',').map(x=>x.trim()).filter(Boolean);
+const rdx=p=>({roles:LST($(p+'_roles').value),nodes:LST($(p+'_nodes').value),subnets:LST($(p+'_subnets').value),exits:$(p+'_exits').checked});
+const exT=e=>{const r=[];if(e.roles&&e.roles.length)r.push('rôles '+e.roles.join(', '));if(e.nodes&&e.nodes.length)r.push('nœuds '+e.nodes.join(', '));if(e.subnets&&e.subnets.length)r.push('réseaux '+e.subnets.join(', '));if(e.exits)r.push('sorties Internet');return r.join(' · ')||'rien'};
+const dt=s=>new Date(s*1000).toLocaleDateString();
+const FST={active:['actif','ok'],pending:['à venir','warn'],expired:['expiré','mut'],revoked:['révoqué','bad'],invalid:['invalide','bad']};
+function tab(f){$('tab-mesh').style.display=f?'none':'';$('tab-fed').style.display=f?'':'none';$('tabm').className=f?'sec':'';$('tabf').className=f?'':'sec';if(f)fedTick()}
+$('tabm').onclick=()=>tab(false);$('tabf').onclick=()=>tab(true);
+async function fedTick(){try{const o=await(await fetch('/api/console/federation',{cache:'no-store'})).json();
+const fb=$('feds');fb.replaceChildren();if(!o.federations.length){const tr=document.createElement('tr');td(tr,'aucun accord','mut');fb.appendChild(tr)}
+for(const f of o.federations){const tr=document.createElement('tr');if(f.state!='active')tr.style.opacity='.6';td(tr,f.peer_name+' ('+f.peer_ipv4_range+')');td(tr,f.peer_fingerprint,'mono');td(tr,exT(f.exports_out));td(tr,exT(f.exports_in));
+td(tr,dt(f.not_after));const st=FST[f.state]||[f.state,''];td(tr,st[0]+(f.revoked_by?' par '+f.revoked_by:''),st[1]);const a=td(tr,'');
+if(f.state=='active'||f.state=='pending')a.appendChild(btn('Révoquer','sec',async()=>{if(!confirm('Révoquer l\'accord avec '+f.peer_name+' ?'))return;try{const r=await call('POST','/api/console/federation/'+f.peer_mesh_id+'/'+f.serial+'/revoke',{});$('f_msg').textContent='Accord révoqué'+(r.peer_notified?' ; l\'autre autorité est prévenue.':' ; l\'autre autorité est injoignable, prévenez son administrateur.');fedTick()}catch(e){$('f_msg').textContent=e.message}}));fb.appendChild(tr)}
+const ob=$('offers');ob.replaceChildren();if(!o.offers.length){const tr=document.createElement('tr');td(tr,'aucune offre en attente','mut');ob.appendChild(tr)}
+for(const x of o.offers){const tr=document.createElement('tr');td(tr,x.url,'mono');td(tr,exT(x.exports));td(tr,new Date(x.expires_at*1000).toLocaleTimeString());td(tr,'').appendChild(btn('Annuler','sec',async()=>{try{await call('DELETE','/api/console/federation/offers/'+x.id);fedTick()}catch(e){$('o_msg').textContent=e.message}}));ob.appendChild(tr)}
+}catch(e){$('f_msg').textContent='indisponible : '+e.message}}
+$('o_mk').onclick=async()=>{$('o_msg').textContent='';try{const c=await call('POST','/api/console/federation/offers',{exports:rdx('o'),duration_days:+$('o_days').value});$('o_link').textContent=c.url;$('o_out').style.display='';fedTick()}catch(e){$('o_msg').textContent=e.message}};
+$('o_cp').onclick=()=>navigator.clipboard&&navigator.clipboard.writeText($('o_link').textContent).then(()=>{$('o_cp').textContent='Copié'});
+$('a_look').onclick=async()=>{$('a_msg').textContent='';$('a_det').style.display='none';try{const v=await call('POST','/api/console/federation/preview',{link:$('a_link').value});
+$('a_txt').textContent='Le mesh « '+v.peer.name+' » (empreinte '+v.peer.fingerprint+', plage '+v.peer.ipv4_range+') propose : '+exT(v.exports_offered)+', jusqu\'au '+dt(v.not_after)+'. Vérifiez l\'empreinte auprès de son administrateur.';$('a_det').style.display=''}catch(e){$('a_msg').textContent=e.message}};
+$('a_ok').onclick=async()=>{$('a_msg').textContent='';try{const r=await call('POST','/api/console/federation/accept',{link:$('a_link').value,exports:rdx('a')});$('a_msg').textContent='Accord signé par les deux autorités avec '+r.peer+'.';$('a_det').style.display='none';$('a_link').value='';fedTick()}catch(e){$('a_msg').textContent=e.message}};
+tick();setInterval(tick,5000);setInterval(()=>{if($('tab-fed').style.display!='none')fedTick()},5000);
 </script>"##,
     )
 }

@@ -17,6 +17,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 pub use ipnet;
 
 pub mod dns;
+pub mod federation;
 pub mod ipv6;
 pub use dns::DnsPolicy;
 
@@ -50,6 +51,9 @@ pub mod sig_context {
     pub const REPLACE: &[u8] = b"rust-mesh/replace/v1\0";
     /// Contexte de membres du mesh, signé par l'autorité (Contrats v13).
     pub const MESH_CONTEXT: &[u8] = b"rust-mesh/mesh-context/v1\0";
+    /// Accord de fédération (chaque autorité signe) et sa révocation (Contrats v32).
+    pub const FEDERATION_AGREEMENT: &[u8] = b"rust-mesh/federation-agreement/v1\0";
+    pub const FEDERATION_REVOKE: &[u8] = b"rust-mesh/federation-revoke/v1\0";
 }
 
 // ---------------------------------------------------------------------------
@@ -634,6 +638,9 @@ pub struct MeshContext {
     /// Politique DNS du mesh (Contrats v20).
     #[serde(default)]
     pub dns: DnsPolicy,
+    /// Accords de fédération et leurs révocations (Contrats v32) ; absent des contextes anciens.
+    #[serde(default)]
+    pub federation: federation::FederationState,
 }
 
 impl MeshContext {
@@ -648,6 +655,7 @@ impl MeshContext {
             && self.voters == o.voters
             && self.entry_points == o.entry_points
             && self.dns == o.dns
+            && self.federation == o.federation
     }
 }
 

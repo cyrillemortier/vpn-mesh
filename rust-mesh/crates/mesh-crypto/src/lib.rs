@@ -38,6 +38,7 @@ impl From<mesh_core::CoreError> for CryptoError {
     }
 }
 
+pub mod federation;
 pub mod threshold;
 
 pub type Result<T> = std::result::Result<T, CryptoError>;
@@ -298,6 +299,8 @@ pub fn verify_context(mesh: &MeshParams, signed: &mesh_core::SignedContext) -> R
             return Err(CryptoError::Format("version de la liste de révocation incohérente".into()));
         }
     }
+    // Les accords de fédération sont affichés tels quels : un accord aux signatures invalides est ignoré à l'usage
+    // (`federation::agreement_status`), pas une raison de rejeter tout le contexte (l'autorité l'a signé).
     Ok(ctx)
 }
 
@@ -488,7 +491,7 @@ mod tests {
             authority_key: auth.public(),
             created_at: 0,
         };
-        let ctx = mesh_core::MeshContext { mesh: mesh.clone(), version: 1, issued_at: 0, members: vec![], crl_version: 0, crl: None, voters: vec![], entry_points: Default::default(), dns: Default::default() };
+        let ctx = mesh_core::MeshContext { mesh: mesh.clone(), version: 1, issued_at: 0, members: vec![], crl_version: 0, crl: None, voters: vec![], entry_points: Default::default(), dns: Default::default(), federation: Default::default() };
         let signed = sign_context(&auth, &ctx).unwrap();
         assert_eq!(verify_context(&mesh, &signed).unwrap().version, 1);
         let thief = DeviceIdentity::generate().unwrap();

@@ -167,6 +167,8 @@ pub struct State {
     guard: Option<crate::services::ServiceGuard>,
     /// Membres du dernier contexte du mesh adopté (noms connus même sans pair établi).
     ctx_members: Vec<mesh_core::ContextMember>,
+    /// Accords de fédération du dernier contexte adopté (Contrats v32) : mémoire et statut seulement.
+    ctx_federation: mesh_core::federation::FederationState,
 }
 
 /// Vrai si l'une des adresses locales appartient à un réseau interne (jamais pour une liste vide).
@@ -362,6 +364,7 @@ impl State {
             }),
             guard: None,
             ctx_members: Vec::new(),
+            ctx_federation: Default::default(),
         };
         if st.exit_offer.is_some() && !st.own.can_exit() {
             warn!("offre de sortie demandée mais le certificat n'a pas le rôle `exit` : rien n'est annoncé (`mesh grant <nœud> exit` sur l'autorité)");
@@ -383,6 +386,7 @@ impl State {
         {
             st.ctx_version = ctx.version;
             st.ctx_members = ctx.members;
+            st.ctx_federation = ctx.federation;
             st.ctx_signed = Some(c);
         }
         Ok(st)
@@ -1173,6 +1177,7 @@ impl State {
         info!(version = ctx.version, members = ctx.members.len(), "contexte du mesh mis à jour");
         self.ctx_version = ctx.version;
         self.ctx_members = ctx.members;
+        self.ctx_federation = ctx.federation;
         self.ctx_signed = Some(signed);
         if let Some(crl) = ctx.crl {
             self.apply_crl(crl, from, io);
@@ -2080,6 +2085,7 @@ impl State {
             dns_share_cfg: self.dns.share.clone(),
             dns_use_shared: self.dns.use_shared,
             dns_shared: self.dns_shared_status(now),
+            federations: mesh_crypto::federation::views(&self.ctx_federation, &self.mesh.mesh_id, mesh_core::now_secs()),
         }
     }
 
@@ -3280,8 +3286,31 @@ mod tests {
                 serial: 1,
             })
             .collect();
-        let ctx = mesh_core::MeshContext { mesh: mesh.clone(), version, issued_at: 1, members, crl_version, crl, voters: vec![], entry_points: Default::default(), dns: Default::default() };
+        let ctx = mesh_core::MeshContext { mesh: mesh.clone(), version, issued_at: 1, members, crl_version, crl, voters: vec![], entry_points: Default::default(), dns: Default::default(), federation: Default::default() };
         mesh_crypto::sign_context(auth, &ctx).unwrap()
+    }
+
+    /// Contrats v32 : les accords de fédération du contexte signé sont gardés en mémoire et exposés dans le statut ;
+    /// un contexte sans ce champ (ancien) donne une liste vide.
+    #[test]
+    fn contexte_diffuse_les_accords_de_federation_dans_le_statut() {
+        use mesh_core::federation::{Exports, FederationAgreement, FederationState, MeshRef, SignedAgreement};
+        let (mut a, _b, auth, mesh) = mk_full(None);
+        let peer_id = DeviceIdentity::generate().unwrap();
+        let me = MeshRef { mesh_id: mesh.mesh_id, name: mesh.name.clone(), authority_key: mesh.authority_key, ipv4_range: mesh.address_space, ula_prefix: mesh_core::ipv6::mesh_prefix(&mesh.mesh_id) };
+        let peer = MeshRef { mesh_id: mesh_core::MeshId([0x55; 16]), name: "voisin".into(), authority_key: peer_id.public(), ipv4_range: "172.31.0.0/16".parse().unwrap(), ula_prefix: "fd12:3456:789a::/48".parse().unwrap() };
+        let now = mesh_core::now_secs();
+        let ag = FederationAgreement { serial: 1, a: me, b: peer, exports_a: Exports { exits: true, ..Default::default() }, exports_b: Exports::default(), not_before: now - 10, not_after: now + 3600, signed_by_a: None, signed_by_b: None };
+        let signed = SignedAgreement { sig_a: Some(mesh_crypto::federation::sign_agreement(&auth, &ag).unwrap()), sig_b: Some(mesh_crypto::federation::sign_agreement(&peer_id, &ag).unwrap()), agreement: ag };
+        assert!(a.st.status().federations.is_empty());
+        let mut ctx = mesh_crypto::verify_context(&mesh, &context(&auth, &mesh, 4, None, 0, 1)).unwrap();
+        ctx.federation = FederationState { agreements: vec![signed], revocations: vec![] };
+        let signed_ctx = mesh_crypto::sign_context(&auth, &ctx).unwrap();
+        a.st.adopt_context(signed_ctx, None, false, &mut a.io);
+        let f = a.st.status().federations;
+        assert_eq!(f.len(), 1);
+        assert_eq!((f[0].peer_name.as_str(), f[0].state.as_str()), ("voisin", "active"));
+        assert!(f[0].exports_out.exits && f[0].exports_in.is_empty());
     }
 
     #[test]

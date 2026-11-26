@@ -97,6 +97,8 @@ pub struct StatusDto {
     pub dns_shared: Vec<mesh_dataplane::SharedDnsStatus>,
     pub dns_share_own: Vec<mesh_core::dns::DnsRoute>,
     pub dns_use_shared: bool,
+    /// Accords de fédération connus de ce mesh (Contrats v32).
+    pub federations: Vec<mesh_core::federation::FederationView>,
     /// Capacités offertes par CE nœud (Contrats v28).
     pub capabilities: Vec<String>,
     /// Port SSH annoncé par CE nœud (capacité `ssh`, Contrats v29) et empreinte de sa clé d'hôte publique.
@@ -140,6 +142,7 @@ pub fn to_dto(s: &Status) -> StatusDto {
         dns_shared: s.dns_shared.clone(),
         dns_share_own: s.dns_share_own.clone(),
         dns_use_shared: s.dns_use_shared,
+        federations: s.federations.clone(),
         capabilities: s.capabilities.clone(),
         ssh_port: s.ssh_port,
         screen_proto: s.screen_proto.clone(),

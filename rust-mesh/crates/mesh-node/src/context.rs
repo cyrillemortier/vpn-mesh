@@ -93,6 +93,7 @@ pub(crate) fn rebuild_context(dir: &Path, now: u64) -> Result<Option<SignedConte
         voters: info.voters,
         entry_points: info.entry_points,
         dns: dns_policy_from_env(),
+        federation: crate::federation::load_federation(dir),
     };
     if let Some((p, signed)) = &prev
         && p.same_content(&ctx)

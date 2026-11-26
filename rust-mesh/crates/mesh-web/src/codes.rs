@@ -45,7 +45,15 @@ pub struct CodeEntry {
     /// un second usage (réponse perdue, Contrats v18).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub redeemed_by: Vec<String>,
+    /// Données attachées au code : jeton de l'offre de fédération pour `kind = "federation"` (Contrats v32).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<String>,
 }
+
+/// Type des codes d'offre de fédération (usage unique, 15 minutes) : jamais listés avec les invitations.
+pub const KIND_FEDERATION: &str = "federation";
+/// Durée de vie d'un code d'offre de fédération.
+pub const FEDERATION_CODE_TTL: u64 = 900;
 
 impl CodeEntry {
     pub fn is_active(&self, now: u64) -> bool {
@@ -355,11 +363,49 @@ impl CodeStore {
             revoked: false,
             grant_invite,
             redeemed_by: Vec::new(),
+            payload: None,
         };
         match self.dispatch(CodeOp::Insert { entry, now })? {
             CodeReply::Entry(e) => Ok(e),
             _ => Err(CodeError::Io("réponse inattendue".into())),
         }
+    }
+
+    /// Code d'offre de fédération : usage unique, 15 minutes, `payload` = jeton de l'offre (Contrats v32).
+    pub fn create_federation(&self, owner: &str, payload: String, now: u64) -> Result<CodeEntry, CodeError> {
+        let entry = CodeEntry {
+            id: random_id()?,
+            code: random_code()?,
+            owner: owner.to_string(),
+            owner_name: owner.to_string(),
+            note: String::new(),
+            kind: KIND_FEDERATION.to_string(),
+            created_at: now,
+            expires_at: now.saturating_add(FEDERATION_CODE_TTL),
+            max_uses: 1,
+            uses_left: 1,
+            revoked: false,
+            grant_invite: false,
+            redeemed_by: Vec::new(),
+            payload: Some(payload),
+        };
+        match self.dispatch(CodeOp::Insert { entry, now })? {
+            CodeReply::Entry(e) => Ok(e),
+            _ => Err(CodeError::Io("réponse inattendue".into())),
+        }
+    }
+
+    /// Lecture seule : l'offre de fédération attachée à ce code, tant que le code est actif (non consommé, non expiré).
+    pub fn peek_federation(&self, code: &str, now: u64) -> Option<CodeEntry> {
+        let code = normalize_code(code)?;
+        self.lock().iter().find(|e| e.code == code && e.kind == KIND_FEDERATION && e.is_active(now)).cloned()
+    }
+
+    /// Offres de fédération en attente (codes actifs).
+    pub fn list_federation(&self, now: u64) -> Vec<CodeEntry> {
+        let mut out: Vec<CodeEntry> = self.lock().iter().filter(|e| e.kind == KIND_FEDERATION && e.is_active(now)).cloned().collect();
+        out.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+        out
     }
 
     /// Code court de la page d'accueil : réutilise celui de l'utilisateur s'il reste > 2 min, sinon en crée un.

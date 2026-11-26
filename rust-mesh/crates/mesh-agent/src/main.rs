@@ -76,6 +76,11 @@ enum Cmd {
         #[arg(long)]
         replace: bool,
     },
+    /// Accords de fédération avec d'autres meshes (Contrats v32) : lecture seule ; création et révocation dans la console
+    Federation {
+        #[command(subcommand)]
+        cmd: FedCmd,
+    },
     /// Liste les meshes rejoints par cet appareil (nom, uuid, plage, IP, état)
     Meshes {
         #[arg(long)]
@@ -469,6 +474,7 @@ fn run(cli: Cli) -> Result<()> {
             eprintln!("Mesh rejoint et démarré.");
             Ok(())
         }
+        Cmd::Federation { cmd: FedCmd::Ls { json } } => federation_ls(&ep, json),
         Cmd::Meshes { json } => meshes_cmd(&ep, json),
         Cmd::Leave { target } => {
             match target.or_else(|| MESH_SEL.get().cloned().flatten()) {
@@ -686,6 +692,60 @@ fn mesh_state_dir(root: &std::path::Path) -> Result<PathBuf> {
         None => mesh_node::meshes::default_mesh(&list)?,
     };
     Ok(e.dir.clone())
+}
+
+#[derive(Subcommand)]
+enum FedCmd {
+    /// Liste les accords de fédération connus de ce mesh (pair, exports dans chaque sens, expiration, état)
+    Ls {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn exports_text(e: &mesh_core::federation::Exports) -> String {
+    let mut v = Vec::new();
+    if !e.roles.is_empty() {
+        v.push(format!("rôles {}", e.roles.join(",")));
+    }
+    if !e.nodes.is_empty() {
+        v.push(format!("nœuds {}", e.nodes.join(",")));
+    }
+    if !e.subnets.is_empty() {
+        v.push(format!("réseaux {}", e.subnets.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",")));
+    }
+    if e.exits {
+        v.push("sorties".into());
+    }
+    if v.is_empty() { "rien".into() } else { v.join(" ") }
+}
+
+/// `mesh federation ls` : accords annoncés par le contexte signé du mesh (état local du nœud).
+fn federation_ls(ep: &str, json: bool) -> Result<()> {
+    let st = ipc(ep, Request::Status)?.status.context("réponse sans statut")?.mesh.context("le mesh n'est pas démarré (`mesh up`)")?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&st.federations)?);
+        return Ok(());
+    }
+    if st.federations.is_empty() {
+        println!("Aucun accord de fédération.");
+        return Ok(());
+    }
+    for f in &st.federations {
+        let now = mesh_core::now_secs();
+        let left = if f.not_after > now { format!("expire dans {}", human_span(f.not_after - now)) } else { "expiré".to_string() };
+        println!(
+            "{} ({}) · {} · {}{}\n  nous exportons : {}\n  il exporte     : {}",
+            f.peer_name,
+            f.peer_ipv4_range,
+            f.state,
+            left,
+            f.revoked_by.as_ref().map(|b| format!(" · révoqué par {b}")).unwrap_or_default(),
+            exports_text(&f.exports_out),
+            exports_text(&f.exports_in)
+        );
+    }
+    Ok(())
 }
 
 /// `mesh meshes` : meshes rejoints (nom, uuid, plage, IP, état).
@@ -1992,6 +2052,7 @@ mod federation_tests {
         assert!(matches!(Cli::try_parse_from(["mesh", "join", "lien", "--replace"]).unwrap().cmd, Cmd::Join { replace: true, .. }));
         assert!(matches!(Cli::try_parse_from(["mesh", "join", "lien"]).unwrap().cmd, Cmd::Join { replace: false, .. }));
         assert!(matches!(Cli::try_parse_from(["mesh", "meshes"]).unwrap().cmd, Cmd::Meshes { json: false }));
+        assert!(matches!(Cli::try_parse_from(["mesh", "federation", "ls", "--json"]).unwrap().cmd, Cmd::Federation { cmd: FedCmd::Ls { json: true } }));
         assert!(matches!(Cli::try_parse_from(["mesh", "leave", "maison"]).unwrap().cmd, Cmd::Leave { target: Some(_) }));
     }
 
