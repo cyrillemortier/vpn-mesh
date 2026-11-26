@@ -172,5 +172,6 @@ xychart-beta
 | 0.7.0 | 25/11 | DNS du mesh (`<nom>.homelab.mesh`), IPv6 dans le mesh, appairage Bluetooth LE (Android), invitation demandée à une autorité connectée, licence GPL v3 |
 | 0.7.1 | 25/11 | chemins directs (underlay IPv6, diagnostic NAT, perçage borné), DNS partagés annoncés par les nœuds (`priv.mortier.live`), URL de relais suivie depuis l'autorité, correctif du second cluster Raft |
 | 0.8.0 | 26/11 | relais entre répliques d'autorité, sorties Internet multiples (choix par nom, élection automatique, répartition de charge), purge des identités révoquées |
+| 0.9.0 | 26/11 | création de réseau depuis Android, capacités (fichiers, SSH, écran), fédération de meshes F1–F7 (multi-mesh Linux, accords signés, confiance croisée, sorties partagées, flux, Keycloak optionnel, migration, relais entre meshes) |
 | 0.7 | à venir | FROST branché à l'autorité, parts de secours, rotation de la clé du mesh |
 | 0.8+ | à venir | capacités (fichiers, SSH, écran), fédération |
