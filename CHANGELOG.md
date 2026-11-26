@@ -10,6 +10,8 @@ Versions [semver](https://semver.org/lang/fr/) : un tag `vX.Y.Z` publie la relea
 
 ## Non publié
 
+- Android : « Scanner un QR code » installe d'abord le module de scanner de Google Play Services s'il manque (ModuleInstall), puis lance le scan ; en cas d'échec, une fenêtre donne la cause et les autres moyens (appareil photo ou Google Lens, Bluetooth, lien collé) au lieu d'un simple message.
+
 ## 0.9.0 — 2026-11-26
 
 - **Relais entre meshes** (Contrats v35 E) : un accord peut annoncer l'URL du relais WSS d'un mesh (`MeshRef.relay_url`, signée avec l'accord ; `MESH_FEDERATION_RELAY_URL` ou `federation_relay_url` de `node.toml`) ; deux nœuds de meshes différents sans chemin direct (NAT symétrique des deux côtés, UDP bloqué) se joignent par ce relais, en repli seulement (8 s sans pair du voisin connecté). Le relais reste aveugle et n'admet un pair étranger que sur preuve : certificat vérifié avec la clé d'autorité de l'accord, accord actif signé des deux côtés et identique à celui du relais, non révoqué, nœud exporté, liste de révocation du mesh voisin connue (sinon refus) ; il n'atteint que les nœuds locaux exportés. Révocation ou expiration de l'accord, nœud révoqué ou retiré de l'export : trames refusées aussitôt, session fermée dans la seconde. `ClientHello` étendu d'un accord facultatif (un relais antérieur refuse proprement, un client antérieur n'est pas affecté) ; accords v32 à v34 sans URL : comportement inchangé. Testé entre deux moteurs simulés et par WebSocket ; pas d'essai réel entre deux meshes.

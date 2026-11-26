@@ -18,6 +18,8 @@ import android.view.View
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+import com.google.android.gms.common.moduleinstall.ModuleInstall
+import com.google.android.gms.common.moduleinstall.ModuleInstallRequest
 import java.io.File
 import android.widget.ArrayAdapter
 import android.widget.Button
@@ -235,18 +237,47 @@ class MainActivity : Activity() {
         Regex("https?://[^\\s\"<>]+/j/[^\\s\"<>]+").find(text)?.value
             ?: Regex("rminv1\\.[A-Za-z0-9_=\\-]+").find(text)?.value
 
+    /**
+     * Scanner Google (Play Services) : le module se télécharge au premier usage. S'il manque, on demande son
+     * installation (ModuleInstall) puis on relance le scan, au lieu d'échouer avec « Scanner indisponible ».
+     */
     private fun scanQr() {
-        val opts = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
-        GmsBarcodeScanning.getClient(this, opts).startScan()
+        val opts = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).enableAutoZoom().build()
+        val scanner = GmsBarcodeScanning.getClient(this, opts)
+        val installer = ModuleInstall.getClient(this)
+        installer.areModulesAvailable(scanner)
+            .addOnSuccessListener { r ->
+                if (r.areModulesAvailable()) startScan(scanner)
+                else {
+                    toast("Installation du scanner de QR code (Google Play Services)…")
+                    installer.installModules(ModuleInstallRequest.newBuilder().addApi(scanner).build())
+                        .addOnSuccessListener { startScan(scanner) }
+                        .addOnFailureListener { scanUnavailable(it) }
+                }
+            }
+            .addOnFailureListener { scanUnavailable(it) }
+    }
+
+    private fun startScan(scanner: com.google.mlkit.vision.codescanner.GmsBarcodeScanner) {
+        scanner.startScan()
             .addOnSuccessListener { code ->
                 val raw = code.rawValue.orEmpty()
                 val input = extractInput(raw)
                 if (input != null) showJoinDialog(input) else toast("Ce QR code n'est pas un lien rust-mesh")
             }
             .addOnCanceledListener { }
-            .addOnFailureListener {
-                toast("Scanner indisponible sur cet appareil : scannez le QR code avec l'appareil photo, le lien ouvrira l'application.")
-            }
+            .addOnFailureListener { scanUnavailable(it) }
+    }
+
+    private fun scanUnavailable(e: Exception) {
+        android.util.Log.w("rust-mesh", "scanner QR indisponible", e)
+        AlertDialog.Builder(this)
+            .setTitle("Scanner indisponible")
+            .setMessage("Le scanner de Google Play Services n'a pas pu démarrer (${e.message ?: e.javaClass.simpleName}).\n\n" +
+                "Autres moyens : scannez le QR avec l'appareil photo ou Google Lens (le lien ouvre l'application), " +
+                "utilisez « Rejoindre par Bluetooth », ou collez le lien dans « Rejoindre le mesh ».")
+            .setPositiveButton("OK", null)
+            .show()
     }
 
     override fun onResume() {
