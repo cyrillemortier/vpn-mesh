@@ -157,6 +157,7 @@ impl Engine {
         let mut state = State::new(cfg, routes, port, crate::local_endpoints_for(port, udp_v6))?;
         let (dns_back_tx, mut dns_back_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         state.set_dns_back(dns_back_tx);
+        #[cfg(target_os = "linux")]
         let dns_targets = state.dns_targets();
 
         // Relais (Contrats v8) : sockets virtuels par nœud, client WSS éventuel.

@@ -10,6 +10,10 @@ Versions [semver](https://semver.org/lang/fr/) : un tag `vX.Y.Z` publie la relea
 
 ## Non publié
 
+## 0.9.2 — 2026-11-26
+
+- **Routes d'un pod relancé** : une nouvelle identité de pod (mise à jour du StatefulSet, admission Kubernetes) reprend les routes de sous-réseau de la précédente, comme ses rôles ; le pod `MESH_INIT_NODE` reçoit en outre d'office `MESH_INIT_ROUTES`. Avant, le fondateur perdait `192.168.60.0/24` au premier redémarrage : plus d'accès au réseau local ni de DNS partagé (`priv.mortier.live`) depuis les appareils.
+- Compilation Android sans avertissement : code du chemin rapide Linux marqué comme tel (mort sous Android), `allNetworks` déprécié annoté, champ `rust-version` inutilisé retiré du workspace.
 ## 0.9.1 — 2026-11-26
 
 - Android : « Scanner un QR code » installe d'abord le module de scanner de Google Play Services s'il manque (ModuleInstall), puis lance le scan ; en cas d'échec, une fenêtre donne la cause et les autres moyens (appareil photo ou Google Lens, Bluetooth, lien collé) au lieu d'un simple message.

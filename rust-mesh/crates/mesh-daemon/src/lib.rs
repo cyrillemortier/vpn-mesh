@@ -1473,7 +1473,11 @@ async fn run_single(opts: DaemonOptions, mut shutdown: watch::Receiver<bool>) ->
             (None, _) => error!("MESH_K8S_ADMISSION : espace de noms inconnu (POD_NAMESPACE) : serveur d'admission non démarré"),
             (Some(ns), false) => match k8s_leader::KubeClient::from_env("") {
                 Ok(kube) => {
-                    let policy = mesh_node::k8s::K8sPolicy { audience: k.audience.clone(), namespace: ns, service_account: k.service_account.clone(), peers };
+                    let pod_routes = match (&env.init_node, env.init_routes.is_empty()) {
+                        (Some(n), false) => vec![(n.clone(), env.init_routes.clone())],
+                        _ => Vec::new(),
+                    };
+                    let policy = mesh_node::k8s::K8sPolicy { audience: k.audience.clone(), namespace: ns, service_account: k.service_account.clone(), peers, pod_routes };
                     let dd = d.clone();
                     let sink: mesh_web::k8s_join::CrlSink = Arc::new(move |crl| {
                         let dd = dd.clone();

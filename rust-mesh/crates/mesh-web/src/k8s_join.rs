@@ -172,6 +172,7 @@ mod tests {
             namespace: "mesh".into(),
             service_account: "rust-mesh".into(),
             peers: vec!["rust-mesh-0".into(), "rust-mesh-1".into()],
+            pod_routes: vec![],
         };
         let sunk = Arc::new(Mutex::new(0u32));
         let s2 = sunk.clone();

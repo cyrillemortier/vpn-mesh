@@ -197,7 +197,8 @@ class InviteActivity : Activity() {
         show(url, lanNote)
     }
 
-    /** IP Wi-Fi (ou point d'accès) du téléphone, hors adresse mesh. */
+    /** IP Wi-Fi (ou point d'accès) du téléphone, hors adresse mesh. `allNetworks` est déprécié sans remplaçant synchrone : gardé. */
+    @Suppress("DEPRECATION")
     private fun wifiIp(meshIp: String): String? {
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         for (n in cm.allNetworks) {

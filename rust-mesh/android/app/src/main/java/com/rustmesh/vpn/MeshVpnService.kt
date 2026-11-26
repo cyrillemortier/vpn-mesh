@@ -164,6 +164,7 @@ class MeshVpnService : VpnService() {
     /**
      * DNS du réseau actif hors VPN (LinkProperties), séparés par des virgules ; vide si aucun. À lire avant `establish()`.
      */
+    @Suppress("DEPRECATION") // `allNetworks` : pas de remplaçant synchrone (lecture ponctuelle avant establish()).
     private fun underlyingDns(): String = runCatching {
         val cm = getSystemService(ConnectivityManager::class.java)
         val nets = listOfNotNull(cm.activeNetwork) + cm.allNetworks.toList()

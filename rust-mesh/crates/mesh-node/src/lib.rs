@@ -638,9 +638,9 @@ pub(crate) fn admit_core(authority_dir: &Path, body: &JoinRequestBody, o: &Admit
     let key = body.node_id.to_string();
     // Contrats v10 : remplacement prouvé d'anciennes identités (révocation dans la même transaction).
     let (new_crl, freed_ip) = apply_replacements(authority_dir, &mesh, &identity, &body, &mut ipam, now)?;
-    let (new_crl, freed_ip, inherited_roles) = match &o.replace_name {
+    let (new_crl, freed_ip, inherited_roles, inherited_routes) = match &o.replace_name {
         Some(name) => k8s::replace_by_name(authority_dir, &mesh, &identity, &body, &mut ipam, name, now, new_crl, freed_ip)?,
-        None => (new_crl, freed_ip, Vec::new()),
+        None => (new_crl, freed_ip, Vec::new(), Vec::new()),
     };
     // Contrats v20 : la dernière adresse hôte est celle du résolveur DNS du mesh, jamais attribuée à un nœud.
     let dns_ip = mesh_core::dns::dns_ip(&mesh.address_space);
@@ -686,6 +686,12 @@ pub(crate) fn admit_core(authority_dir: &Path, body: &JoinRequestBody, o: &Admit
             roles.push(r);
         }
     }
+    let mut routes = o.routes.clone();
+    for r in inherited_routes {
+        if !routes.contains(&r) {
+            routes.push(r);
+        }
+    }
     let ttl = o.ttl_secs.filter(|t| *t > 0);
     let cert = MemberCert {
         version: 1,
@@ -695,7 +701,7 @@ pub(crate) fn admit_core(authority_dir: &Path, body: &JoinRequestBody, o: &Admit
         identity_key: body.identity_key,
         wg_key: body.wg_key,
         mesh_ip: ip,
-        routes: o.routes.clone(),
+        routes,
         roles,
         serial,
         issued_at: now,

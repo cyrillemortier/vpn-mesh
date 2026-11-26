@@ -73,6 +73,7 @@ fn policy() -> mesh_node::k8s::K8sPolicy {
         namespace: "mesh".into(),
         service_account: "rust-mesh".into(),
         peers: (0..3).map(|i| format!("rust-mesh-{i}")).collect(),
+        pod_routes: vec![],
     }
 }
 

@@ -2,6 +2,9 @@
 //! Le contrôle reconstruit un instantané immuable à chaque changement (pair ajouté/retiré,
 //! allowed IPs, index) ; les threads de données le relisent une fois par lot (compteur de version).
 
+// Lu seulement par le chemin rapide Linux (`pump::linux`) : code mort ailleurs (Android, macOS, Windows).
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};

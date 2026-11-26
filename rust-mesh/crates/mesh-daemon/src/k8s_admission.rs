@@ -308,6 +308,7 @@ mod tests {
             namespace: "mesh".into(),
             service_account: "rust-mesh".into(),
             peers: vec!["rust-mesh-0".into(), "rust-mesh-1".into(), "rust-mesh-2".into()],
+            pod_routes: vec![],
         };
         let st = mesh_web::K8sJoinState::new(dir.clone(), policy, Arc::new(Fake), Arc::new(|_| {}));
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

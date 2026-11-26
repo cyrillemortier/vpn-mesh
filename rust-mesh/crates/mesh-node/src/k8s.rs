@@ -67,6 +67,9 @@ pub struct K8sPolicy {
     pub service_account: String,
     /// `MESH_RAFT_PEERS` : noms des pods autorisés (jamais vide : une liste vide refuse tout).
     pub peers: Vec<String>,
+    /// Routes de sous-réseau attribuées d'office à un pod nommé (`MESH_INIT_NODE` + `MESH_INIT_ROUTES` : le fondateur garde
+    /// l'accès au réseau local à chaque nouvelle identité, même si la précédente l'avait perdu).
+    pub pod_routes: Vec<(String, Vec<ipnet::Ipv4Net>)>,
 }
 
 impl K8sPolicy {
@@ -121,7 +124,8 @@ pub fn admit_pod(
     if !super::is_authority(authority_dir) {
         return Err(Unavailable("cette réplique n'a pas (encore) la clé d'autorité".into()));
     }
-    let opts = AdmitOptions { roles: vec!["member".into(), "authority".into()], replace_name: Some(pod), ..Default::default() };
+    let routes = policy.pod_routes.iter().find(|(n, _)| *n == pod).map(|(_, r)| r.clone()).unwrap_or_default();
+    let opts = AdmitOptions { roles: vec!["member".into(), "authority".into()], routes, replace_name: Some(pod), ..Default::default() };
     let (bundle, crl) = admit_body(authority_dir, &body, &opts).map_err(|e| Unavailable(format!("{e:#}")))?;
     let cert = mesh_crypto::verify_cert(&bundle.mesh.authority_key, &bundle.mesh.mesh_id, &bundle.cert, mesh_core::now_secs())
         .map_err(|e| Unavailable(format!("{e:#}")))?;
@@ -130,6 +134,9 @@ pub fn admit_pod(
 
 /// Rôles qu'une nouvelle identité de pod reprend de la précédente (`authority` vient de l'admission elle-même).
 const INHERITED_ROLES: [&str; 3] = [mesh_core::ROLE_EXIT, mesh_core::ROLE_DNS, mesh_core::ROLE_INVITE];
+
+/// Résultat d'un remplacement par nom : liste de révocation à diffuser, IP reprise, rôles et routes hérités.
+pub(crate) type Replaced = (Option<SignedRevocationList>, Option<Ipv4Addr>, Vec<String>, Vec<ipnet::Ipv4Net>);
 
 /// Remplacement par nom de pod vérifié (appelé par `admit_core` sous le verrou d'admission, après les preuves `replaces`).
 /// Toute autre identité du même nom est révoquée, y compris celle du fondateur (dont la clé d'identité EST la clé d'autorité :
@@ -146,12 +153,12 @@ pub(crate) fn replace_by_name(
     now: u64,
     crl: Option<SignedRevocationList>,
     freed: Option<Ipv4Addr>,
-) -> Result<(Option<SignedRevocationList>, Option<Ipv4Addr>, Vec<String>)> {
+) -> Result<Replaced> {
     let me = body.node_id.to_string();
     let olds: Vec<(String, Ipv4Addr, u64)> =
         ipam.nodes.iter().filter(|(k, r)| r.name == name && **k != me).map(|(k, r)| (k.clone(), r.mesh_ip, r.serial)).collect();
     if olds.is_empty() {
-        return Ok((crl, freed, Vec::new()));
+        return Ok((crl, freed, Vec::new(), Vec::new()));
     }
     // Rôles accordés à la main (`exit`, `invite`) : hérités de la dernière identité de ce nom, sinon une mise à jour
     // du StatefulSet (nouvelle identité à chaque pod, état en mémoire) les perdait (nœud de sortie disparu en 0.5.x).
@@ -160,6 +167,14 @@ pub(crate) fn replace_by_name(
         .max_by_key(|(_, _, serial)| *serial)
         .and_then(|(k, _, _)| ipam.nodes.get(k))
         .map(|r| r.roles.iter().filter(|x| INHERITED_ROLES.contains(&x.as_str())).cloned().collect())
+        .unwrap_or_default();
+    // Routes de sous-réseau (ex. `MESH_INIT_ROUTES` du fondateur) : héritées de même, sinon le pod relancé n'annonce plus
+    // le réseau local (accès au LAN et DNS partagé perdus, incident du 26/11/2026).
+    let inherited_routes: Vec<ipnet::Ipv4Net> = olds
+        .iter()
+        .max_by_key(|(_, _, serial)| *serial)
+        .and_then(|(k, _, _)| ipam.nodes.get(k))
+        .map(|r| r.routes.clone())
         .unwrap_or_default();
     let (cur, _) = load_revocations(dir, mesh);
     let mut entries = cur.entries.clone();
@@ -179,13 +194,13 @@ pub(crate) fn replace_by_name(
     let preferred = olds.iter().max_by_key(|(_, _, serial)| *serial).map(|(_, ip, _)| *ip);
     let freed = freed.or(preferred);
     if !changed {
-        return Ok((crl, freed, inherited));
+        return Ok((crl, freed, inherited, inherited_routes));
     }
     let list = RevocationList { mesh_id: mesh.mesh_id, version: cur.version + 1, entries, issued_at: now };
     let signed = mesh_crypto::sign_revocations(identity, &list)?;
     write_toml(&dir.join(REVOCATIONS_FILE), &signed)?;
     tracing::info!(pod = name, new = %body.node_id.short(), ?inherited, "identités précédentes du pod révoquées");
-    Ok((Some(signed), freed, inherited))
+    Ok((Some(signed), freed, inherited, inherited_routes))
 }
 
 #[cfg(test)]
@@ -227,6 +242,7 @@ mod tests {
             namespace: "mesh".into(),
             service_account: "rust-mesh".into(),
             peers: vec!["rust-mesh-0".into(), "rust-mesh-1".into(), "rust-mesh-2".into()],
+            pod_routes: vec![],
         }
     }
 
@@ -348,6 +364,40 @@ mod tests {
         let (_d3, r3) = pod_request("rust-mesh-2");
         let (c3, _, _) = admit_pod(&a, &policy(), &f, "pod:rust-mesh-2", &r3).unwrap();
         assert!(!c3.roles.iter().any(|r| r == mesh_core::ROLE_EXIT));
+    }
+
+    /// Routes du fondateur (`MESH_INIT_ROUTES`) : reprises par la nouvelle identité du pod relancé, et seulement par lui.
+    #[test]
+    fn pod_relance_garde_ses_routes() {
+        let a = tmp();
+        let lan: ipnet::Ipv4Net = "192.168.60.0/24".parse().unwrap();
+        crate::init_mesh(&a, &crate::InitOptions { mesh_name: "m".into(), cidr: "10.73.0.0/16".parse().unwrap(), node_name: "rust-mesh-0".into(), listen_port: 51820, routes: vec![lan] }).unwrap();
+        let f = Fake(Mutex::new(0));
+        let (_d1, r1) = pod_request("rust-mesh-0");
+        let (c1, _, _) = admit_pod(&a, &policy(), &f, "pod:rust-mesh-0", &r1).unwrap();
+        assert_eq!(c1.routes, vec![lan], "routes du fondateur reprises");
+        let (_d2, r2) = pod_request("rust-mesh-0");
+        let (c2, _, _) = admit_pod(&a, &policy(), &f, "pod:rust-mesh-0", &r2).unwrap();
+        assert_ne!(c2.node_id, c1.node_id);
+        assert_eq!(c2.routes, vec![lan], "routes reprises au second redémarrage");
+        let (_d3, r3) = pod_request("rust-mesh-1");
+        let (c3, _, _) = admit_pod(&a, &policy(), &f, "pod:rust-mesh-1", &r3).unwrap();
+        assert!(c3.routes.is_empty());
+    }
+
+    /// Identité précédente sans route (perdue avant le correctif) : `MESH_INIT_ROUTES` les rend au pod fondateur.
+    #[test]
+    fn pod_fondateur_recoit_les_routes_de_la_politique() {
+        let a = authority();
+        let lan: ipnet::Ipv4Net = "192.168.60.0/24".parse().unwrap();
+        let pol = K8sPolicy { pod_routes: vec![("rust-mesh-0".into(), vec![lan])], ..policy() };
+        let f = Fake(Mutex::new(0));
+        let (_d1, r1) = pod_request("rust-mesh-0");
+        let (c1, _, _) = admit_pod(&a, &pol, &f, "pod:rust-mesh-0", &r1).unwrap();
+        assert_eq!(c1.routes, vec![lan]);
+        let (_d2, r2) = pod_request("rust-mesh-1");
+        let (c2, _, _) = admit_pod(&a, &pol, &f, "pod:rust-mesh-1", &r2).unwrap();
+        assert!(c2.routes.is_empty());
     }
 
     #[test]

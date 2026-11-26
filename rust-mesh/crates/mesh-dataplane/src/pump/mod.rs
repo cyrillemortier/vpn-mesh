@@ -14,7 +14,8 @@ mod batch;
 #[cfg(target_os = "linux")]
 pub mod linux;
 
-/// Événements des threads de données vers le thread de contrôle.
+/// Événements des threads de données vers le thread de contrôle (émis seulement par le chemin rapide Linux).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub enum Event {
     /// Datagramme UDP non traité par le chemin rapide (contrôle Hello/Join, handshake WG).
     Udp { src: SocketAddr, data: Vec<u8> },

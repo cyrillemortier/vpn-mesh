@@ -380,7 +380,7 @@ mod tests {
         // Pod 1 admis par jeton : à son démarrage il n'a ni mesh, ni clé d'autorité.
         let pod = tmp_dir();
         let req = mesh_node::create_join_request(&pod, "rust-mesh-1", 51820).unwrap();
-        let policy = mesh_node::k8s::K8sPolicy { audience: "rust-mesh".into(), namespace: "mesh".into(), service_account: "rust-mesh".into(), peers: vec!["rust-mesh-0".into(), "rust-mesh-1".into()] };
+        let policy = mesh_node::k8s::K8sPolicy { audience: "rust-mesh".into(), namespace: "mesh".into(), service_account: "rust-mesh".into(), peers: vec!["rust-mesh-0".into(), "rust-mesh-1".into()], pod_routes: vec![] };
         // Le relais démarre AVANT l'admission (comme dans le démon) : fournisseurs tardifs.
         let (p2, up2) = (pod.clone(), up);
         let state: Arc<Mutex<Option<Arc<crate::PortalState>>>> = Arc::new(Mutex::new(None));
