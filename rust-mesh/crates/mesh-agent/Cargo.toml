@@ -16,6 +16,7 @@ mesh-dataplane.workspace = true
 mesh-platform.workspace = true
 mesh-ipc.workspace = true
 mesh-daemon.workspace = true
+mesh-web.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 ipnet.workspace = true

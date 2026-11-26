@@ -447,6 +447,16 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
                     let _ = tx.send(mesh_dataplane::EngineCmd::Revocations(crl));
                 }));
             }
+            // Partage de fichiers (Contrats v28) : uniquement sur les adresses mesh de ce nœud, si `[capabilities] files = true`.
+            if node.config.capabilities.files {
+                let c = &node.config.capabilities;
+                let cfg = mesh_web::FilesConfig::new(node.share_dir(), c.files_allow.clone(), c.files_write, c.files_max_bytes);
+                let ip6 = if ipv6_ok { node.mesh_ip6() } else { None };
+                match mesh_web::start_files(cert.mesh_ip, ip6, mesh_web::FILES_PORT, cfg, status_rx.clone(), web_rx.clone()).await {
+                    Ok(()) => {}
+                    Err(e) => warn!(error = %e, "partage de fichiers indisponible"),
+                }
+            }
             match mesh_web::start_status(cert.mesh_ip, port, node.mesh.address_space, status_rx.clone(), web_rx, api).await {
                 Ok(_) => info!("page de statut : http://{}:{port}/", cert.mesh_ip),
                 Err(e) => warn!(error = %e, "page de statut indisponible"),
@@ -1006,6 +1016,19 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
                     };
                     mesh_node::set_exit_offer(&self.dir, on, dns)?;
                     // Le NAT et ip_forward sont posés au démarrage du moteur : on le redémarre s'il tourne.
+                    if self.is_running().await {
+                        self.stop().await;
+                        self.start().await?;
+                    }
+                    Ok(Response::ok())
+                }
+                Request::Share { on, dir, allow, write } => {
+                    let allow = allow.map(|v| v.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect());
+                    let c = mesh_node::set_files_share(&self.dir, on, dir, allow, write)?;
+                    if on && let Err(e) = std::fs::create_dir_all(c.share_dir.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| self.dir.join("partage"))) {
+                        warn!(error = %e, "création du dossier partagé impossible");
+                    }
+                    // Le serveur de fichiers et l'annonce de capacité sont posés au démarrage du moteur.
                     if self.is_running().await {
                         self.stop().await;
                         self.start().await?;

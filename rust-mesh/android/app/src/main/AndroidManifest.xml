@@ -53,6 +53,10 @@
         </activity>
 
         <activity
+            android:name=".FilesActivity"
+            android:exported="false" />
+
+        <activity
             android:name=".InviteActivity"
             android:exported="false"
             android:launchMode="singleTop" />

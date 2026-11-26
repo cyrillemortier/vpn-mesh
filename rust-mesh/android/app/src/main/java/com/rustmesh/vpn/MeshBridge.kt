@@ -100,6 +100,21 @@ object MeshBridge {
     /** Choix courant lu dans node.toml (VPN arrêté) : JSON `{ok, selected, names[], all, mode, killSwitch, allowLan}`. */
     @JvmStatic external fun nativeExitState(stateDir: String): String
 
+    /**
+     * Partage d'un dossier (Contrats v28) : `on` = `1` activer, `0` couper, autre = lire l'état ; `shareDir` = dossier de l'application
+     * (créé). JSON `{ok, on, dir, allow[]}`. Pris en compte au prochain démarrage du VPN (`MeshVpnService.ACTION_RESTART`).
+     */
+    @JvmStatic external fun nativeFilesShare(stateDir: String, on: String, shareDir: String): String
+
+    /**
+     * Client de fichiers d'un pair, par le tunnel (bloquant : hors du fil principal). `op` : `list` (path) -> `{ok, path, entries[{name,size,modified,dir}]}`,
+     * `get` (path -> fichier local `local`), `put` (fichier local `local` -> path), `delete` (path). Erreur : `{ok:false, error}`.
+     */
+    @JvmStatic external fun nativeFiles(op: String, ip: String, path: String, local: String): String
+
+    /** Progression du transfert en cours : `<octets faits>/<total>` (total 0 : inconnu). */
+    @JvmStatic external fun nativeFilesProgress(): String
+
     @JvmStatic external fun nativeStop()
 
     /** JSON du dernier Status (`{}` si arrêté). */

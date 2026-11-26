@@ -1532,6 +1532,7 @@ dependencies = [
  "mesh-ipc",
  "mesh-node",
  "mesh-platform",
+ "mesh-web",
  "qrcode",
  "serde_json",
  "tokio",

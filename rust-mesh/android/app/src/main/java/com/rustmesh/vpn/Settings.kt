@@ -25,6 +25,9 @@ object Settings {
     fun dnsSharedEnabled(ctx: Context): Boolean = p(ctx).getBoolean("mesh_dns_shared", true)
     fun setDnsSharedEnabled(ctx: Context, v: Boolean) = p(ctx).edit().putBoolean("mesh_dns_shared", v).apply()
 
+    /** Dossier partagé par l'application (Contrats v28) : dossier de l'application, visible dans le gestionnaire de fichiers. */
+    fun shareDir(ctx: Context): String = java.io.File(ctx.getExternalFilesDir(null) ?: ctx.filesDir, "partage").absolutePath
+
     /** Le propriétaire veut le VPN actif : relancé après un redémarrage ou une mise à jour (StartReceiver). */
     fun wantUp(ctx: Context): Boolean = p(ctx).getBoolean("want_up", false)
     fun setWantUp(ctx: Context, v: Boolean) = p(ctx).edit().putBoolean("want_up", v).apply()

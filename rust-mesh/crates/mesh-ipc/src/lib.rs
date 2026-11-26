@@ -89,6 +89,18 @@ pub enum Request {
         #[serde(default)]
         servers: Vec<String>,
     },
+    /// Partage de fichiers de ce nœud (Contrats v28) : `on`/`off` (capacité `files`), dossier partagé (chemin absolu choisi par
+    /// la CLI : le démon tourne souvent sous un autre compte), liste d'accès élargi (`allow`, remplace l'existante), suppression
+    /// distante (`write`). Persistant ; le démon redémarre le moteur s'il tourne. L'état vient du statut (`capabilities`).
+    Share {
+        on: bool,
+        #[serde(default)]
+        dir: Option<String>,
+        #[serde(default)]
+        allow: Option<Vec<String>>,
+        #[serde(default)]
+        write: Option<bool>,
+    },
     /// Autorité : accorde (ou retire) un rôle (`exit`, `dns`, `invite`) à un nœud ; effectif à son prochain renouvellement.
     Grant {
         target: String,

@@ -40,6 +40,7 @@ class MainActivity : Activity() {
     private lateinit var inviteButton: Button
     private lateinit var createButton: Button
     private lateinit var networkButton: Button
+    private lateinit var filesButton: Button
     private var dialog: AlertDialog? = null
     private lateinit var bleButton: Button
     private var bleScanner: BlePairing.Scanner? = null
@@ -134,6 +135,12 @@ class MainActivity : Activity() {
             setOnClickListener { showNetworkSettings() }
         }
         root.addView(networkButton, LinearLayout.LayoutParams(-1, -2))
+        // Fichiers des autres appareils (Contrats v28) : pairs qui annoncent la capacité `files`.
+        filesButton = Button(this).apply {
+            text = "Fichiers"
+            setOnClickListener { startActivity(Intent(this@MainActivity, FilesActivity::class.java)) }
+        }
+        root.addView(filesButton, LinearLayout.LayoutParams(-1, -2))
         // Visible si le VPN est actif et que le certificat local porte le droit d'inviter.
         inviteButton = Button(this).apply {
             text = "Inviter un appareil"
@@ -716,6 +723,7 @@ class MainActivity : Activity() {
         createButton.visibility = if (running) View.GONE else View.VISIBLE
         networkButton.visibility = if (isAuthority()) View.VISIBLE else View.GONE
         inviteButton.visibility = if (running && st.optBoolean("can_invite")) View.VISIBLE else View.GONE
+        filesButton.visibility = if (running) View.VISIBLE else View.GONE
 
         val snap = TrafficMonitor.snapshot(this)
         rateSection.visibility = if (running) View.VISIBLE else View.GONE
@@ -911,8 +919,23 @@ class MainActivity : Activity() {
             textSize = 12f
         })
 
-        // Nœud de sortie : tout le trafic de l'appareil passe par le nœud choisi (il voit ce trafic en clair).
+        // Partage d'un dossier (Contrats v28) : accessible aux appareils du même propriétaire, dans le mesh seulement.
         val dir = MeshVpnService.stateDir(this)
+        val share = MeshBridge.parse(MeshBridge.nativeFilesShare(dir, "", ""))
+        val shareWas = share.optBoolean("on", false)
+        val shareBox = CheckBox(this).apply {
+            text = "Partager un dossier"
+            isChecked = shareWas
+            isEnabled = isMember()
+        }
+        box.addView(shareBox)
+        box.addView(TextView(this).apply {
+            text = "Les appareils de votre compte (même propriétaire) peuvent lister, télécharger et déposer des fichiers dans " +
+                Settings.shareDir(this@MainActivity) + ", à travers le mesh uniquement (jamais depuis Internet). Pris en compte au redémarrage du VPN."
+            textSize = 12f
+        })
+
+        // Nœud de sortie : tout le trafic de l'appareil passe par le nœud choisi (il voit ce trafic en clair).
         val cur = MeshBridge.parse(MeshBridge.nativeExitState(dir))
         val curMode = cur.optString("mode", "fixe")
         val curAll = cur.optBoolean("all", false)
@@ -1014,6 +1037,14 @@ class MainActivity : Activity() {
                 Settings.setIntervalSec(this, Settings.intervalsSec[spin.selectedItemPosition])
                 Settings.setDnsEnabled(this, dnsBox.isChecked)
                 Settings.setDnsSharedEnabled(this, dnsSharedBox.isChecked)
+                if (shareBox.isChecked != shareWas) {
+                    val r = MeshBridge.parse(MeshBridge.nativeFilesShare(dir, if (shareBox.isChecked) "1" else "0", Settings.shareDir(this)))
+                    if (!r.optBoolean("ok")) {
+                        toast("Partage : ${r.optString("error", "échec")}")
+                    } else if (MeshVpnService.running) {
+                        startForegroundService(Intent(this, MeshVpnService::class.java).setAction(MeshVpnService.ACTION_RESTART))
+                    }
+                }
                 val checked = radios.indexOfChild(radios.findViewById(radios.checkedRadioButtonId))
                 val newKey = ids.getOrElse(checked) { curKey }
                 val picked = nodeNames.filterIndexed { i, _ -> setBoxes[i].isChecked }

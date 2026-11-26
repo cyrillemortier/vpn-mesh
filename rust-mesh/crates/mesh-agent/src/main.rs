@@ -139,6 +139,25 @@ enum Cmd {
     },
     /// Redemande tout de suite le certificat de ce nœud à l'autorité (prise en compte d'un rôle accordé)
     Renew,
+    /// Partage de fichiers de CE nœud (capacité `files`, dans le mesh seulement) : `mesh share on|off`, sans argument : état
+    Share {
+        /// `on` ou `off` ; absent : affiche l'état
+        state: Option<String>,
+        /// Dossier partagé (défaut : ~/rust-mesh-partage, créé)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Nœuds autorisés EN PLUS du même propriétaire : noms séparés par des virgules, `*` = tout membre du mesh (`--allow ''` : aucun)
+        #[arg(long)]
+        allow: Option<String>,
+        /// Autorise les pairs à supprimer des fichiers du dossier partagé
+        #[arg(long)]
+        write: Option<bool>,
+    },
+    /// Fichiers des autres appareils du mesh : `ls <nœud>[:/chemin]`, `get <nœud>:<chemin> [dest]`, `put <fichier> <nœud>[:/chemin]`
+    Files {
+        #[command(subcommand)]
+        cmd: FilesCmd,
+    },
     /// Sortie Internet : liste des nœuds de sortie, choix sur ce client, offre sur ce nœud
     Exit {
         #[command(subcommand)]
@@ -196,6 +215,35 @@ enum DnsCmd {
     Shared {
         /// `on` ou `off`
         state: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum FilesCmd {
+    /// Liste un dossier d'un pair (qui annonce `files`) : `mesh files ls portable:/docs`
+    Ls {
+        /// `<nœud>` ou `<nœud>:/chemin`
+        target: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Télécharge un fichier : `mesh files get portable:/docs/a.pdf [destination]`
+    Get {
+        /// `<nœud>:<chemin>`
+        target: String,
+        /// Fichier ou dossier de destination (défaut : dossier courant)
+        dest: Option<PathBuf>,
+    },
+    /// Dépose un fichier : `mesh files put ./a.pdf portable:/docs/` (chemin finissant par `/` : garde le nom du fichier)
+    Put {
+        file: PathBuf,
+        /// `<nœud>` ou `<nœud>:/chemin`
+        target: String,
+    },
+    /// Supprime un fichier du pair (si ce pair a activé `--write`)
+    Rm {
+        /// `<nœud>:<chemin>`
+        target: String,
     },
 }
 
@@ -451,6 +499,8 @@ fn run(cli: Cli) -> Result<()> {
             eprintln!("Renouvellement demandé (suivre les journaux du démon ; `mesh show` affiche les rôles).");
             Ok(())
         }
+        Cmd::Share { state, dir, allow, write } => share_cmd(&ep, state, dir, allow, write),
+        Cmd::Files { cmd } => files_cmd(&ep, cmd),
         Cmd::Exit { cmd } => exit_cmd(&ep, cmd),
         Cmd::Dns { cmd } => dns_cmd(&ep, cmd),
         Cmd::Nodes { json } => nodes(&ep, json),
@@ -863,6 +913,143 @@ fn show(dir: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// Dossier partagé par défaut : `~/rust-mesh-partage` du compte qui lance la commande (sous `sudo`, celui de l'utilisateur d'origine).
+fn default_share_dir() -> Result<PathBuf> {
+    let home = std::env::var("SUDO_USER")
+        .ok()
+        .filter(|u| !u.is_empty() && u != "root")
+        .map(|u| PathBuf::from(format!("/home/{u}")))
+        .filter(|p| p.is_dir())
+        .or_else(|| std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from))
+        .context("dossier personnel introuvable : indiquez --dir")?;
+    Ok(home.join("rust-mesh-partage"))
+}
+
+fn share_cmd(ep: &str, state: Option<String>, dir: Option<PathBuf>, allow: Option<String>, write: Option<bool>) -> Result<()> {
+    let on = match state.as_deref() {
+        None => {
+            let ds = ipc(ep, Request::Status)?.status.context("réponse sans statut")?;
+            let on = ds.mesh.as_ref().is_some_and(|m| m.capabilities.iter().any(|c| c == "files"));
+            println!("Partage de fichiers : {}", if on { "actif (`mesh share off` pour l'arrêter)" } else { "inactif (`mesh share on` pour l'activer)" });
+            return Ok(());
+        }
+        Some("on") => true,
+        Some("off") => false,
+        Some(s) => bail!("`on` ou `off` attendu, pas « {s} »"),
+    };
+    // Le dossier est choisi et créé ICI (avec les droits de l'utilisateur) : le démon tourne souvent sous un autre compte.
+    let dir = if on && dir.is_none() { Some(default_share_dir()?) } else { dir };
+    let dir = match dir {
+        Some(d) => {
+            std::fs::create_dir_all(&d).with_context(|| format!("création de {}", d.display()))?;
+            Some(std::path::absolute(&d)?.to_string_lossy().to_string())
+        }
+        None => None,
+    };
+    let allow = allow.map(|a| a.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect::<Vec<_>>());
+    ipc(ep, Request::Share { on, dir: dir.clone(), allow, write })?;
+    if on {
+        eprintln!(
+            "Partage de fichiers activé{} : accessible aux appareils du même propriétaire, DANS le mesh seulement (port {}).",
+            dir.map(|d| format!(" ({d})")).unwrap_or_default(),
+            mesh_web::FILES_PORT
+        );
+    } else {
+        eprintln!("Partage de fichiers désactivé.");
+    }
+    Ok(())
+}
+
+/// Résout un nom de nœud en adresse du serveur de fichiers (via le statut du démon) ; refuse un pair qui n'annonce pas `files`.
+fn files_peer(ep: &str, node: &str) -> Result<std::net::SocketAddr> {
+    let ds = ipc(ep, Request::Status)?.status.context("réponse sans statut")?;
+    let st = ds.mesh.context("le mesh n'est pas démarré (`mesh up`)")?;
+    let (ip, caps, name) = if st.node_name.eq_ignore_ascii_case(node) {
+        (st.mesh_ip, st.capabilities.clone(), st.node_name.clone())
+    } else {
+        let p = st
+            .peers
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(node))
+            .with_context(|| format!("nœud « {node} » inconnu (`mesh status` liste les pairs)"))?;
+        (p.mesh_ip, p.capabilities.clone(), p.name.clone())
+    };
+    if !caps.iter().any(|c| c == "files") {
+        bail!("« {name} » n'offre pas le partage de fichiers (`mesh share on` sur ce nœud)");
+    }
+    let ip = ip.with_context(|| format!("« {name} » n'a pas d'IP mesh"))?;
+    Ok(mesh_web::files_client::addr(ip.into()))
+}
+
+fn bar(done: u64, total: Option<u64>) {
+    use std::io::Write;
+    let line = match total {
+        Some(t) if t > 0 => {
+            let pct = (done.min(t) * 100 / t) as usize;
+            format!("[{:<30}] {pct:>3} %  {} / {}", "#".repeat(pct * 30 / 100), human_bytes(done), human_bytes(t))
+        }
+        _ => human_bytes(done),
+    };
+    eprint!("\r{line}   ");
+    let _ = std::io::stderr().flush();
+}
+
+fn files_cmd(ep: &str, cmd: FilesCmd) -> Result<()> {
+    use mesh_web::files_client as fc;
+    match cmd {
+        FilesCmd::Ls { target, json } => {
+            let (node, path) = fc::parse_target(&target).map_err(anyhow::Error::msg)?;
+            let addr = files_peer(ep, &node)?;
+            let l = fc::list(addr, &path).map_err(anyhow::Error::msg)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "path": l.path, "entries": l.entries.iter().map(|e| serde_json::json!({ "name": e.name, "size": e.size, "modified": e.modified, "dir": e.dir })).collect::<Vec<_>>() }))?);
+                return Ok(());
+            }
+            println!("{node}:{}", l.path);
+            if l.entries.is_empty() {
+                println!("(vide)");
+            }
+            for e in &l.entries {
+                println!("{:>10}  {}{}", if e.dir { "-".to_string() } else { human_bytes(e.size) }, e.name, if e.dir { "/" } else { "" });
+            }
+            Ok(())
+        }
+        FilesCmd::Get { target, dest } => {
+            let (node, path) = fc::parse_target(&target).map_err(anyhow::Error::msg)?;
+            let name = path.rsplit('/').next().filter(|n| !n.is_empty()).context("indiquez le fichier : <nœud>:<chemin>")?.to_string();
+            let dest = match dest {
+                Some(d) if d.is_dir() => d.join(&name),
+                Some(d) => d,
+                None => PathBuf::from(&name),
+            };
+            let addr = files_peer(ep, &node)?;
+            let n = fc::get(addr, &path, &dest, &mut bar).map_err(|e| anyhow::anyhow!("{e}"))?;
+            eprintln!("\n{} reçu ({}).", dest.display(), human_bytes(n));
+            Ok(())
+        }
+        FilesCmd::Put { file, target } => {
+            let (node, mut path) = fc::parse_target(&target).map_err(anyhow::Error::msg)?;
+            if path.ends_with('/') {
+                let name = file.file_name().context("nom de fichier invalide")?.to_string_lossy();
+                path.push_str(&name);
+            }
+            let addr = files_peer(ep, &node)?;
+            let n = fc::put(addr, &path, &file, &mut bar).map_err(|e| anyhow::anyhow!("{e}"))?;
+            eprintln!("\n{node}:{path} déposé ({}).", human_bytes(n));
+            Ok(())
+        }
+        FilesCmd::Rm { target } => {
+            let (node, path) = fc::parse_target(&target).map_err(anyhow::Error::msg)?;
+            if path == "/" {
+                bail!("indiquez le fichier : <nœud>:<chemin>");
+            }
+            fc::delete(files_peer(ep, &node)?, &path).map_err(anyhow::Error::msg)?;
+            eprintln!("{node}:{path} supprimé.");
+            Ok(())
+        }
+    }
+}
+
 fn human_bytes(b: u64) -> String {
     const U: [&str; 4] = ["o", "Kio", "Mio", "Gio"];
     let mut v = b as f64;
@@ -949,6 +1136,9 @@ fn status(endpoint: &str, json: bool) -> Result<()> {
     if st.exit_offering {
         println!("Offre une sortie Internet");
     }
+    if !st.capabilities.is_empty() {
+        println!("Capacités offertes : {}", st.capabilities.join(", "));
+    }
     if st.dns_enabled {
         println!("DNS  : <nom>.{} via {}", st.dns_suffix, st.dns_ip.map(|i| i.to_string()).unwrap_or_default());
     }
@@ -962,7 +1152,7 @@ fn status(endpoint: &str, json: bool) -> Result<()> {
         println!("Aucun pair.");
         return Ok(());
     }
-    println!("{:<16} {:<15} {:<22} {:<12} {:<16} {:>10} {:>10}  IPV6", "PAIR", "IP MESH", "ENDPOINT", "ÉTAT", "HANDSHAKE", "RX", "TX");
+    println!("{:<16} {:<15} {:<22} {:<12} {:<16} {:>10} {:>10}  {:<39} CAPACITÉS", "PAIR", "IP MESH", "ENDPOINT", "ÉTAT", "HANDSHAKE", "RX", "TX", "IPV6");
     for p in &st.peers {
         let ip = p.mesh_ip.map(|i| i.to_string()).unwrap_or_else(|| "-".into());
         let ep = match (p.endpoint, p.path.as_str()) {
@@ -973,7 +1163,8 @@ fn status(endpoint: &str, json: bool) -> Result<()> {
         let hs = p.last_handshake_secs.map(human_age).unwrap_or_else(|| "jamais".into());
         let state = if p.offline { "hors ligne" } else { p.state.as_str() };
         let ip6 = p.mesh_ip6.map(|i| i.to_string()).unwrap_or_else(|| "-".into());
-        println!("{:<16} {:<15} {:<22} {:<12} {:<16} {:>10} {:>10}  {}", p.name, ip, ep, state, hs, human_bytes(p.rx_bytes), human_bytes(p.tx_bytes), ip6);
+        let caps = if p.capabilities.is_empty() { "-".to_string() } else { p.capabilities.join(",") };
+        println!("{:<16} {:<15} {:<22} {:<12} {:<16} {:>10} {:>10}  {:<39} {}", p.name, ip, ep, state, hs, human_bytes(p.rx_bytes), human_bytes(p.tx_bytes), ip6, caps);
     }
     Ok(())
 }
@@ -1043,6 +1234,27 @@ async fn wait_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Contrats v28 : la CLI `mesh files` / `mesh share` analyse `<nœud>[:/chemin]`.
+    #[test]
+    fn cli_fichiers_analyse_noeud_et_chemin() {
+        let p = |a: &[&str]| Cli::try_parse_from(std::iter::once("mesh").chain(a.iter().copied())).map(|c| c.cmd);
+        match p(&["files", "get", "portable:/docs/a b.pdf", "/tmp"]).unwrap() {
+            Cmd::Files { cmd: FilesCmd::Get { target, dest } } => {
+                assert_eq!(mesh_web::files_client::parse_target(&target).unwrap(), ("portable".into(), "/docs/a b.pdf".into()));
+                assert_eq!(dest, Some(PathBuf::from("/tmp")));
+            }
+            _ => panic!("files get attendu"),
+        }
+        assert!(matches!(p(&["files", "ls", "portable"]).unwrap(), Cmd::Files { cmd: FilesCmd::Ls { .. } }));
+        match p(&["files", "put", "./a.pdf", "tel:/docs/"]).unwrap() {
+            Cmd::Files { cmd: FilesCmd::Put { file, target } } => assert_eq!((file, target.as_str()), (PathBuf::from("./a.pdf"), "tel:/docs/")),
+            _ => panic!("files put attendu"),
+        }
+        assert!(p(&["files", "get"]).is_err());
+        assert!(matches!(p(&["share", "on", "--allow", "*"]).unwrap(), Cmd::Share { state: Some(_), allow: Some(_), .. }));
+        assert!(matches!(p(&["share"]).unwrap(), Cmd::Share { state: None, .. }));
+    }
 
     #[test]
     fn liste_des_sorties() {

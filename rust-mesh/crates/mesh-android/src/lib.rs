@@ -372,6 +372,76 @@ fn op_invite_revoke(authority_ip: &str, id: &str) -> String {
     op_invite_call(authority_ip, "DELETE", &format!("/api/mesh/codes/{id}"), None)
 }
 
+// ---------------------------------------------------------------------------
+// Partage de fichiers (Contrats v28)
+// ---------------------------------------------------------------------------
+
+/// Progression du transfert en cours (octets faits, total ; 0 = inconnu), lue par l'interface.
+static FILES_DONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FILES_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn files_progress() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    format!("{}/{}", FILES_DONE.load(Relaxed), FILES_TOTAL.load(Relaxed))
+}
+
+/// Active ou coupe le partage d'un dossier (`node.toml`), pris en compte au prochain démarrage du VPN ; sans `on` (`""`) : état.
+/// `share_dir` : dossier de l'application (chemin absolu), créé.
+fn op_files_share(dir: &Path, on: &str, share_dir: &str) -> String {
+    let res: anyhow::Result<serde_json::Value> = (|| {
+        match on {
+            "1" | "0" => {
+                if !share_dir.is_empty() {
+                    std::fs::create_dir_all(share_dir)?;
+                }
+                let sd = (!share_dir.is_empty()).then(|| share_dir.to_string());
+                mesh_node::set_files_share(dir, on == "1", sd, None, None)?;
+            }
+            _ => {}
+        }
+        let n = mesh_node::load(dir)?;
+        Ok(serde_json::json!({ "on": n.config.capabilities.files, "dir": n.share_dir().to_string_lossy(), "allow": n.config.capabilities.files_allow }))
+    })();
+    match res {
+        Ok(mut v) => {
+            v["ok"] = serde_json::json!(true);
+            v.to_string()
+        }
+        Err(e) => jerr(e),
+    }
+}
+
+/// Opérations du client de fichiers, par le tunnel (le socket sortant de l'app passe par le VPN). `op` : `list` (path),
+/// `get` (path -> fichier local `local`), `put` (fichier local `local` -> path), `delete` (path).
+fn op_files(op: &str, ip: &str, path: &str, local: &str) -> String {
+    use mesh_web::files_client as fc;
+    use std::sync::atomic::Ordering::Relaxed;
+    let Ok(ip) = ip.parse::<std::net::IpAddr>() else { return jerr("adresse du pair invalide") };
+    let addr = fc::addr(ip);
+    FILES_DONE.store(0, Relaxed);
+    FILES_TOTAL.store(0, Relaxed);
+    let mut prog = |d: u64, t: Option<u64>| {
+        FILES_DONE.store(d, Relaxed);
+        FILES_TOTAL.store(t.unwrap_or(0), Relaxed);
+    };
+    let res: Result<serde_json::Value, String> = match op {
+        "list" => fc::list(addr, path).map(|l| {
+            serde_json::json!({ "path": l.path, "entries": l.entries.iter().map(|e| serde_json::json!({ "name": e.name, "size": e.size, "modified": e.modified, "dir": e.dir })).collect::<Vec<_>>() })
+        }),
+        "get" => fc::get(addr, path, Path::new(local), &mut prog).map(|n| serde_json::json!({ "size": n })),
+        "put" => fc::put(addr, path, Path::new(local), &mut prog).map(|n| serde_json::json!({ "size": n })),
+        "delete" => fc::delete(addr, path).map(|_| serde_json::json!({})),
+        _ => Err("opération inconnue".into()),
+    };
+    match res {
+        Ok(mut v) => {
+            v["ok"] = serde_json::json!(true);
+            v.to_string()
+        }
+        Err(e) => jerr(e),
+    }
+}
+
 /// Matrice du QR : première ligne = largeur, puis une ligne de `0`/`1` par rangée (sans marge).
 fn op_qr(text: &str) -> String {
     match qrcode::QrCode::new(text.as_bytes()) {
@@ -701,9 +771,17 @@ impl Default for Controller {
 
 static CONTROLLER: Controller = Controller::new();
 
+/// Serveur de fichiers à lancer avec le moteur (Contrats v28).
+struct FilesServe {
+    ip4: std::net::Ipv4Addr,
+    ip6: Option<std::net::Ipv6Addr>,
+    cfg: mesh_web::FilesConfig,
+}
+
 /// Corps du thread moteur : runtime tokio + Engine::run.
 fn run_engine(
     mut cfg: mesh_dataplane::EngineConfig,
+    files: Option<FilesServe>,
     tun_fd: OwnedFd,
     udp_fd: OwnedFd,
     shutdown: watch::Receiver<bool>,
@@ -748,6 +826,13 @@ fn run_engine(
         cfg.commands = Some(cmd_rx);
         // Les actions de l'autorité locale (révocation, Contrats v27) atteignent le moteur par ce canal.
         *ENGINE_CMD.lock().unwrap_or_else(|e| e.into_inner()) = Some(cmd_tx);
+        // Partage de fichiers (Contrats v28) : sur les adresses mesh de l'appareil seulement ; arrêté avec le moteur.
+        if let Some(f) = files {
+            let rx = status.subscribe();
+            if let Err(e) = mesh_web::start_files(f.ip4, f.ip6, mesh_web::FILES_PORT, f.cfg, rx, shutdown.clone()).await {
+                tracing::warn!("partage de fichiers indisponible : {e}");
+            }
+        }
         if let Err(e) = mesh_dataplane::Engine::run(cfg, tun, udp, routes, status, shutdown).await {
             tracing::error!("engine: {e:#}");
         }
@@ -773,7 +858,15 @@ fn op_start(dir: &Path, tun_fd: i32, udp_fd: i32, exit_route: bool, dns_on: bool
     let mut cfg = node.engine_config(None);
     cfg.exit_route_assumed = exit_route;
     apply_dns(&mut cfg.dns, dns_on, dns_shared, dns_upstream);
-    CONTROLLER.start(move |sd, st, ready| run_engine(cfg, tun, udp, sd, st, ready))
+    let files = node.config.capabilities.files.then(|| {
+        let c = &node.config.capabilities;
+        FilesServe {
+            ip4: node.cert_body.mesh_ip,
+            ip6: node.mesh_ip6(),
+            cfg: mesh_web::FilesConfig::new(node.share_dir(), c.files_allow.clone(), c.files_write, c.files_max_bytes),
+        }
+    });
+    CONTROLLER.start(move |sd, st, ready| run_engine(cfg, files, tun, udp, sd, st, ready))
 }
 
 // ---------------------------------------------------------------------------
@@ -1117,6 +1210,46 @@ mod jni_glue {
         .resolve::<ThrowRuntimeExAndDefault>()
     }
 
+    /// Partage de fichiers (Contrats v28) : `on` = `1` activer, `0` couper, autre = lire l'état ; `share_dir` : dossier de l'app.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_rustmesh_vpn_MeshBridge_nativeFilesShare<'l>(
+        mut env: EnvUnowned<'l>,
+        _c: JClass<'l>,
+        state_dir: JString<'l>,
+        on: JString<'l>,
+        share_dir: JString<'l>,
+    ) -> JString<'l> {
+        env.with_env(|env| -> JResult<_> {
+            let dir = dir_of(env, &state_dir)?;
+            let (on, sd) = (arg(env, &on)?, arg(env, &share_dir)?);
+            JString::from_str(env, op_files_share(&dir, &on, &sd))
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+    }
+
+    /// Client de fichiers : `op` = `list` | `get` | `put` | `delete` ; bloquant (à appeler hors du fil principal).
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_rustmesh_vpn_MeshBridge_nativeFiles<'l>(
+        mut env: EnvUnowned<'l>,
+        _c: JClass<'l>,
+        op: JString<'l>,
+        ip: JString<'l>,
+        path: JString<'l>,
+        local: JString<'l>,
+    ) -> JString<'l> {
+        env.with_env(|env| -> JResult<_> {
+            let (op, ip, path, local) = (arg(env, &op)?, arg(env, &ip)?, arg(env, &path)?, arg(env, &local)?);
+            JString::from_str(env, op_files(&op, &ip, &path, &local))
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+    }
+
+    /// Progression du transfert en cours : `<octets faits>/<total>` (total 0 : inconnu).
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_rustmesh_vpn_MeshBridge_nativeFilesProgress<'l>(mut env: EnvUnowned<'l>, _c: JClass<'l>) -> JString<'l> {
+        env.with_env(|env| -> JResult<_> { JString::from_str(env, files_progress()) }).resolve::<ThrowRuntimeExAndDefault>()
+    }
+
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_com_rustmesh_vpn_MeshBridge_nativeStart<'l>(
         mut env: EnvUnowned<'l>,
@@ -1394,5 +1527,24 @@ mod tests {
         assert_eq!(j(op_portal_start(&second, "127.0.0.1", 0))["ok"], false);
         assert_eq!(j(op_mesh_admin(&second, "info", "", "", ""))["ok"], false);
     }
-}
 
+    /// Contrats v28 : l'interrupteur « Partager un dossier » écrit `node.toml` (capacité annoncée au démarrage du moteur),
+    /// le client de fichiers refuse une adresse invalide, la progression est lisible.
+    #[test]
+    fn partage_de_fichiers_android() {
+        let dir = tmp();
+        assert_eq!(j(op_files_share(&dir, "", ""))["ok"], false, "pas encore membre");
+        assert_eq!(j(op_mesh_admin(&dir, "create", "maison", "Tablette", ""))["ok"], true);
+        let etat = j(op_files_share(&dir, "", ""));
+        assert_eq!(etat["on"], false, "défaut : pas de partage");
+        let partage = dir.join("fichiers-app").join("partage");
+        let r = j(op_files_share(&dir, "1", &partage.to_string_lossy()));
+        assert_eq!((r["ok"].clone(), r["on"].clone()), (true.into(), true.into()), "{r}");
+        assert!(partage.is_dir(), "dossier créé");
+        assert_eq!(mesh_node::load(&dir).unwrap().engine_config(None).capabilities, vec!["files".to_string()]);
+        assert_eq!(j(op_files_share(&dir, "0", ""))["on"], false);
+        assert!(mesh_node::load(&dir).unwrap().engine_config(None).capabilities.is_empty());
+        assert_eq!(j(op_files("list", "pas-une-ip", "/", ""))["ok"], false);
+        assert_eq!(files_progress(), "0/0");
+    }
+}
