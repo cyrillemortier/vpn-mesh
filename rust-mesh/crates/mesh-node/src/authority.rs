@@ -83,6 +83,8 @@ pub enum AuthCmd {
     SetContext { voters: Vec<String>, entry_points: mesh_core::EntryPoints, now: u64 },
     /// Écrit des fichiers d'état (import de l'état d'une autorité unique, `authority/authority.key` compris).
     Files { files: BTreeMap<String, Vec<u8>> },
+    /// Purge des identités révoquées depuis au moins `days` jours (Contrats v26) ; `now` et `days` viennent de la commande.
+    PruneRevoked { days: u64, now: u64 },
     /// Commande d'un module tiers (codes du portail) : routée vers l'[`ExtApplier`] enregistré.
     Ext { kind: String, payload: Vec<u8> },
 }
@@ -196,7 +198,7 @@ const STATE_FILES: [&str; 7] = [
 pub fn apply_cmd(dir: &Path, cmd: AuthCmd) -> AuthReply {
     let _g = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let now = match &cmd {
-        AuthCmd::Admit { now, .. } | AuthCmd::Revoke { now, .. } | AuthCmd::Renew { now, .. } | AuthCmd::SetRole { now, .. } | AuthCmd::SetContext { now, .. } => Some(*now),
+        AuthCmd::Admit { now, .. } | AuthCmd::Revoke { now, .. } | AuthCmd::Renew { now, .. } | AuthCmd::SetRole { now, .. } | AuthCmd::SetContext { now, .. } | AuthCmd::PruneRevoked { now, .. } => Some(*now),
         AuthCmd::Files { .. } | AuthCmd::Ext { .. } => None,
     };
     let reply = apply_inner(dir, cmd);
@@ -245,6 +247,10 @@ fn apply_inner(dir: &Path, cmd: AuthCmd) -> AuthReply {
         AuthCmd::SetRole { target, role, grant, now: _ } => crate::apply_set_role(dir, &target, &role, grant),
         AuthCmd::Renew { cert, now } => match renew_core(dir, &cert, now) {
             Ok(c) => AuthReply { cert: Some(c), ..Default::default() },
+            Err(e) => AuthReply::err(e),
+        },
+        AuthCmd::PruneRevoked { days, now } => match super::prune::prune_core(dir, days, now) {
+            Ok((report, crl)) => AuthReply { crl, ext: serde_json::to_vec(&report).unwrap_or_default(), ..Default::default() },
             Err(e) => AuthReply::err(e),
         },
         AuthCmd::Files { files } => match restore_files(dir, &files) {

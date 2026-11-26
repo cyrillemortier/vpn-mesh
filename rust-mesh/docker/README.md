@@ -19,6 +19,7 @@ Image publiée par la CI Gitea (`.gitea/workflows/`) sur Harbor :
 | `MESH_INIT_MESH_NAME`, `MESH_INIT_CIDR` | crée un nouveau mesh (ce nœud devient l'autorité) |
 | `MESH_INIT_ROUTES` | avec `MESH_INIT_*` : sous-réseaux routés par le nœud fondateur, séparés par des virgules (ex. `192.168.60.0/24`) |
 | `MESH_DNS_SHARE` | DNS partagés annoncés aux autres nœuds (Contrats v25) : `domaine=serveur[,serveur];domaine=serveur…` (ex. `priv.mortier.live=192.168.60.200`) ; l'emporte sur `dns_share` de `node.toml`. Exige le rôle `dns` et des serveurs joignables par le mesh à travers ce nœud |
+| `MESH_PRUNE_REVOKED_DAYS` | Purge des identités révoquées (Contrats v26) : nombre de jours après lesquels une identité révoquée est retirée de l'IPAM (défaut `7` ; `0` = immédiat ; `off` = jamais). Appliquée par le leader Raft ; l'entrée de la liste de révocation reste sauf certificat expiré. |
 | `MESH_STATE_DIR` | état persistant (défaut de l'image : `/var/lib/rust-mesh`, à monter en volume) |
 | `MESH_SOCKET` | socket IPC (défaut `/run/rust-mesh/meshd.sock`) |
 | `MESH_WEB` | `off` : désactive la page de statut (sinon servie sur `<IP mesh>:MESH_WEB_PORT`, réservée aux clients du mesh) |

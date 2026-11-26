@@ -30,6 +30,7 @@ const AUTHORITY_KEY_FILE: &str = "authority/authority.key";
 const AUTHORITY_KEY_SEALED: &str = "authority/authority.key.sealed";
 
 pub mod authority;
+pub mod prune;
 pub mod k8s;
 pub mod context;
 pub use context::{load_context_info, context_version, load_context, save_context, verify_member_in_context, ContextInfo};

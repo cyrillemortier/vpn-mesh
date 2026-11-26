@@ -554,6 +554,29 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
         self.joined_quorum.store(true, std::sync::atomic::Ordering::SeqCst);
         *self.raft.lock().unwrap_or_else(|e| e.into_inner()) = Some(r.clone());
 
+        // Contrats v26 : le leader purge périodiquement les identités révoquées depuis assez longtemps.
+        if let Some(days) = mesh_node::prune::parse_prune_days(env_str("MESH_PRUNE_REVOKED_DAYS").as_deref()) {
+            let (r2, dir) = (r.clone(), self.dir.clone());
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+                    if !r2.is_leader() {
+                        continue;
+                    }
+                    let d = dir.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        mesh_node::prune::prune_due(&d, days, mesh_core::now_secs()).then(|| mesh_node::prune::prune_revoked(&d, days))
+                    })
+                    .await;
+                    match res {
+                        Ok(Some(Ok(rep))) => info!(identites = rep.nodes.len(), entrees_crl = rep.crl_entries, "identités révoquées purgées"),
+                        Ok(Some(Err(e))) => warn!(error = %format!("{e:#}"), "purge des identités révoquées"),
+                        _ => {}
+                    }
+                }
+            });
+        }
+
         // Label du pod leader suivant la direction Raft (remplace le Lease Kubernetes pour le point d'entrée).
         if self.env.k8s_leader_label {
             match k8s_leader::KubeClient::from_env("") {
