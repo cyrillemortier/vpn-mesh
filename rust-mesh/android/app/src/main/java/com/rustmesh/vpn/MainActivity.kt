@@ -782,6 +782,22 @@ class MainActivity : Activity() {
                 }
             })
         }
+        p.screenUrl?.let { url ->
+            // Capacité `screen` du pair (Contrats v30) : l'application n'embarque aucun client ; on délègue à une application VNC ou RDP
+            // installée (Intent ACTION_VIEW). Android n'offre pas son propre écran (MediaProjection hors périmètre).
+            box.addView(TextView(this).apply { text = "Écran : $url" })
+            box.addView(Button(this).apply {
+                text = "Ouvrir l'écran"
+                setOnClickListener {
+                    try {
+                        startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url)))
+                    } catch (e: android.content.ActivityNotFoundException) {
+                        val kind = if (url.startsWith("rdp")) "RDP (par exemple Microsoft Remote Desktop)" else "VNC (par exemple bVNC ou RealVNC Viewer)"
+                        Toast.makeText(this@MainActivity, "Aucune application ne sait ouvrir $url : installez un client $kind", Toast.LENGTH_LONG).show()
+                    }
+                }
+            })
+        }
         return box
     }
 

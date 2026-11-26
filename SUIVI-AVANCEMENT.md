@@ -6,7 +6,7 @@
 | --- | --- |
 | Ce qui a changé, version par version | [CHANGELOG.md](CHANGELOG.md) |
 | Les décisions d'architecture | ADR [infra-0037](https://archi.priv.mortier.live/) (rust-mesh), infra-0038 (portail et relais par le tunnel), infra-0039 (réplicas, FROST, nom public par mesh), infra-0040 (fédération, Keycloak optionnel) |
-| Les protocoles et formats (v1 à v29) | [rust-mesh/docs/CONTRACTS.md](rust-mesh/docs/CONTRACTS.md) |
+| Les protocoles et formats (v1 à v30) | [rust-mesh/docs/CONTRACTS.md](rust-mesh/docs/CONTRACTS.md) |
 | Le journal technique (choix, tests, mesures) | [rust-mesh/PROGRESS.md](rust-mesh/PROGRESS.md) |
 | Toute la documentation | [rust-mesh/docs/README.md](rust-mesh/docs/README.md) |
 
@@ -42,7 +42,7 @@ Légende : ✅ fait et testé en vrai · 🟢 fait, testé seulement en automati
 | Routage | `███████░░░` 70 % | ✅ | sous-réseau `192.168.60.0/24` ✅ ; nœud de sortie ✅ Linux et ✅ Android (testés le 25/11 par `homelab-k3s`) | DNS mesh, IPv6, Windows/macOS |
 | Clients | `███████░░░` 70 % | ✅ | Linux, Android (testé en 4G), k3s/Docker ; Windows en VM | macOS réel, optimisation Android en veille |
 | Livraison | `██████████` 100 % | ✅ | CI parallèle (z640 + gmktec), releases 4 OS, image Harbor, ArgoCD, APK signé par le keystore de Vaultwarden | — |
-| Capacités (fichiers, écran, SSH) | `███░░░░░░░` 30 % | 🟡 | F0 (annonce des capacités, `node.toml`, `mesh share`) et F1 (fichiers : serveur sur l'IP mesh, CLI `mesh files`, écran Android) et F3 (SSH : annonce du port et de la clé d'hôte, filtre du plan de données, `mesh ssh`) en code (0.9.0), essais réels à faire | partage d'écran (F4), essais réels |
+| Capacités (fichiers, écran, SSH) | `████░░░░░░` 40 % | 🟡 | F0 (annonce des capacités, `node.toml`, `mesh share`) et F1 (fichiers : serveur sur l'IP mesh, CLI `mesh files`, écran Android) et F3 (SSH : annonce du port et de la clé d'hôte, filtre du plan de données, `mesh ssh`) et F4 (écran : annonce VNC/RDP, filtre générique des services protégés, `mesh screen`, bouton Android) en code (0.9.0), essais réels à faire | essais réels, écran d'Android (MediaProjection) |
 | Fédération de meshes | `░░░░░░░░░░` 0 % | ⬜ | décidée (ADR infra-0040 : multi-mesh, accord signé, Keycloak optionnel) | tout |
 
 ```mermaid
@@ -89,7 +89,7 @@ xychart-beta
 | # | Tâche | Version visée |
 | :---: | --- | :---: |
 | L1 | FROST 2 sur 3 **branché** à la signature de l'autorité (la clé complète n'existe nulle part ; bibliothèque, DKG, parts de secours déjà livrés en 0.5.0) : signer avant de proposer la commande Raft, DKG par le mesh, `mesh frost backup-share`, `mesh recover --with-shares`, rafraîchissement des parts ; puis rotation de la clé du mesh `homelab` | 0.7 |
-| L2 | Capacités par nœud (F0 🟡 code 0.9.0, contrats v28) : transfert de fichiers et exploration de dossiers (F1 🟡 code 0.9.0, essai PC ↔ Android à faire ; reste : reprise de téléchargement, lecture seule par nœud), SSH (F3 🟡 code 0.9.0, contrats v29 : annonce du port et de la clé d'hôte, accès filtré par le moteur, `mesh ssh` ; reste : essai réel, certificats SSH courts signés par le mesh), partage d'écran (F4) | 0.8+ |
+| L2 | Capacités par nœud (F0 🟡 code 0.9.0, contrats v28) : transfert de fichiers et exploration de dossiers (F1 🟡 code 0.9.0, essai PC ↔ Android à faire ; reste : reprise de téléchargement, lecture seule par nœud), SSH (F3 🟡 code 0.9.0, contrats v29 : annonce du port et de la clé d'hôte, accès filtré par le moteur, `mesh ssh` ; reste : essai réel, certificats SSH courts signés par le mesh), écran (F4 🟡 code 0.9.0, contrats v30 : annonce du protocole VNC/RDP et du port, filtrage générique des services protégés, `mesh screen`, « Ouvrir l'écran » sur Android ; reste : essai réel, écran d'Android hors périmètre) | 0.8+ |
 | L3 | Fédération ([infra-0040](https://archi.priv.mortier.live/), acceptée le 25/11) : F1 multi-mesh sur l'appareil et plage tirée au hasard, F2 accord signé par les deux autorités + onglet Fédérations de la console, F3 confiance croisée filtrée, F4 sorties partagées, F5 flux par accord, F6 mode Keycloak (optionnel par mesh, jamais indispensable), F7 migration | 0.8+ |
 | L4 | Royaume Keycloak dédié : protège l'ajout d'un membre (S1 : liaison jeton/demande, S2 : UI Android du device flow) | — |
 | L5 | PKI interne step-ca (CA Devices, CA SSH) qui ancre la clé de l'autorité ; HTTPS des navigateurs reste public. Note : [pki-interne.md](rust-mesh/docs/pki-interne.md) | — |

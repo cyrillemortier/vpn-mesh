@@ -81,6 +81,8 @@ class PeerSample(
     val offline: Boolean = false,
     /** Port SSH annoncé quand le pair offre la capacité `ssh` (Contrats v29) ; `null` sinon. */
     val sshPort: Int? = null,
+    /** Écran offert par le pair (capacité `screen`, Contrats v30) : lien `vnc://ip:port` ou `rdp://ip:port` ; `null` sinon. */
+    val screenUrl: String? = null,
 ) {
     val path: PathKind get() = PathKind.of(endpoint, state, handshakeSecs, wirePath)
 }
@@ -346,7 +348,24 @@ object TrafficMonitor {
         sshPort = o.optJSONArray("capabilities")?.let { caps ->
             if ((0 until caps.length()).any { caps.optString(it) == "ssh" }) (if (o.isNull("ssh_port")) 22 else o.optInt("ssh_port", 22)) else null
         },
+        screenUrl = o.optJSONArray("capabilities")?.let { caps ->
+            if ((0 until caps.length()).any { caps.optString(it) == "screen" }) {
+                screenUrl(if (o.isNull("mesh_ip")) "" else o.optString("mesh_ip"), if (o.isNull("screen_proto")) null else o.optString("screen_proto"),
+                    if (o.isNull("screen_port")) null else o.optInt("screen_port", 0))
+            } else null
+        },
     )
+
+    /**
+     * Lien d'ouverture de l'écran d'un pair (Contrats v30) : `vnc://ip:port` ou `rdp://ip:port`. Protocole inconnu, ou pair sans IP mesh :
+     * `null` (annonce ignorée). Port absent ou nul : défaut du protocole (5900 en vnc, 3389 en rdp).
+     */
+    fun screenUrl(ip: String, proto: String?, port: Int?): String? {
+        val p = proto?.trim()?.lowercase()
+        if (ip.isEmpty() || (p != "vnc" && p != "rdp")) return null
+        val n = if (port == null || port <= 0 || port > 65535) (if (p == "rdp") 3389 else 5900) else port
+        return "$p://$ip:$n"
+    }
 
     // ------------------------------------------------------------ réseau sous-jacent
 

@@ -139,19 +139,22 @@ enum Cmd {
     },
     /// Redemande tout de suite le certificat de ce nœud à l'autorité (prise en compte d'un rôle accordé)
     Renew,
-    /// Partage de CE nœud dans le mesh : fichiers (`mesh share on|off`) ou SSH (`mesh share ssh on|off`), sans argument : état
+    /// Partage de CE nœud dans le mesh : fichiers (`mesh share on|off`), SSH (`mesh share ssh on|off`) ou écran (`mesh share screen on|off`), sans argument : état
     Share {
-        /// `on` ou `off` (fichiers), ou `ssh` suivi de `on` ou `off` ; absent : affiche l'état
+        /// `on` ou `off` (fichiers), ou `ssh` / `screen` suivi de `on` ou `off` ; absent : affiche l'état
         state: Option<String>,
-        /// Avec `ssh` : `on` ou `off`
+        /// Avec `ssh` ou `screen` : `on` ou `off`
         sub: Option<String>,
-        /// Avec `ssh` : port du serveur SSH du système (défaut 22)
+        /// Avec `ssh` ou `screen` : port du serveur du système (SSH : 22 ; écran : 5900 en vnc, 3389 en rdp)
         #[arg(long)]
         port: Option<u16>,
+        /// Avec `screen` : protocole du serveur de bureau à distance du système, `vnc` (défaut) ou `rdp`
+        #[arg(long)]
+        proto: Option<String>,
         /// Dossier partagé (défaut : ~/rust-mesh-partage, créé)
         #[arg(long)]
         dir: Option<PathBuf>,
-        /// Nœuds autorisés EN PLUS du même propriétaire (fichiers, ou SSH avec `ssh`) : noms séparés par des virgules, `*` = tout membre du mesh (`--allow ''` : aucun)
+        /// Nœuds autorisés EN PLUS du même propriétaire (fichiers, ou SSH / écran avec `ssh` / `screen`) : noms séparés par des virgules, `*` = tout membre du mesh (`--allow ''` : aucun)
         #[arg(long)]
         allow: Option<String>,
         /// Autorise les pairs à supprimer des fichiers du dossier partagé
@@ -162,6 +165,11 @@ enum Cmd {
     Ssh {
         #[command(subcommand)]
         cmd: SshCmd,
+    },
+    /// Ouvre l'écran d'un nœud qui l'offre (capacité `screen`) avec le client VNC ou RDP du système : `mesh screen <nœud>`
+    Screen {
+        /// Nom du nœud (voir `mesh status`)
+        node: String,
     },
     /// Fichiers des autres appareils du mesh : `ls <nœud>[:/chemin]`, `get <nœud>:<chemin> [dest]`, `put <fichier> <nœud>[:/chemin]`
     Files {
@@ -518,12 +526,16 @@ fn run(cli: Cli) -> Result<()> {
             eprintln!("Renouvellement demandé (suivre les journaux du démon ; `mesh show` affiche les rôles).");
             Ok(())
         }
-        Cmd::Share { state, sub, port, dir, allow, write } => match state.as_deref() {
-            Some("ssh") => share_ssh_cmd(&ep, sub, port, allow),
-            _ if sub.is_some() || port.is_some() => bail!("usage : `mesh share on|off` (fichiers) ou `mesh share ssh on|off [--port N]`"),
+        Cmd::Share { state, sub, port, proto, dir, allow, write } => match state.as_deref() {
+            Some("ssh") if proto.is_none() => share_ssh_cmd(&ep, sub, port, allow),
+            Some("screen") => share_screen_cmd(&ep, sub, proto, port, allow),
+            _ if sub.is_some() || port.is_some() || proto.is_some() => {
+                bail!("usage : `mesh share on|off` (fichiers), `mesh share ssh on|off [--port N]` ou `mesh share screen on|off [--proto vnc|rdp] [--port N]`")
+            }
             _ => share_cmd(&ep, state, dir, allow, write),
         },
         Cmd::Ssh { cmd } => ssh_cmd(&ep, cmd),
+        Cmd::Screen { node } => screen_cmd(&ep, &node),
         Cmd::Files { cmd } => files_cmd(&ep, cmd),
         Cmd::Exit { cmd } => exit_cmd(&ep, cmd),
         Cmd::Dns { cmd } => dns_cmd(&ep, cmd),
@@ -1015,6 +1027,129 @@ fn share_ssh_cmd(ep: &str, sub: Option<String>, port: Option<u16>, allow: Option
     Ok(())
 }
 
+fn share_screen_cmd(ep: &str, sub: Option<String>, proto: Option<String>, port: Option<u16>, allow: Option<String>) -> Result<()> {
+    let on = match sub.as_deref() {
+        None => {
+            let ds = ipc(ep, Request::Status)?.status.context("réponse sans statut")?;
+            match ds.mesh.as_ref().filter(|m| m.capabilities.iter().any(|c| c == "screen")) {
+                Some(m) => println!(
+                    "Écran par le mesh : actif, {} sur le port {} (`mesh share screen off` pour l'arrêter)",
+                    m.screen_proto.as_deref().unwrap_or("vnc"),
+                    m.screen_port.unwrap_or(5900)
+                ),
+                None => println!("Écran par le mesh : inactif (`mesh share screen on` pour l'activer)"),
+            }
+            return Ok(());
+        }
+        Some("on") => true,
+        Some("off") => false,
+        Some(s) => bail!("`on` ou `off` attendu après `screen`, pas « {s} »"),
+    };
+    if port == Some(0) {
+        bail!("port d'écran invalide : 0");
+    }
+    if let Some(p) = proto.as_deref() && mesh_proto::screen::sanitize_screen_proto(p).is_none() {
+        bail!("protocole d'écran inconnu : « {p} » (`vnc` ou `rdp`)");
+    }
+    let allow = allow.map(|a| a.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect::<Vec<_>>());
+    ipc(ep, Request::ShareScreen { on, proto, port, allow })?;
+    if on {
+        eprintln!(
+            "Écran par le mesh activé : le serveur VNC ou RDP du système reste à lancer, de préférence à l'écoute sur l'IP mesh seulement ; \
+             le port n'est joignable par le mesh que par les appareils du même propriétaire (ou `--allow`)."
+        );
+    } else {
+        eprintln!("Écran par le mesh désactivé.");
+    }
+    Ok(())
+}
+
+/// Nœud cible de `mesh screen` : IP mesh (IPv4 de préférence), protocole et port annoncés.
+#[derive(Debug, PartialEq, Eq)]
+struct ScreenTarget {
+    name: String,
+    ip: String,
+    proto: String,
+    port: u16,
+}
+
+/// Résout `node` dans le statut : doit être un pair qui annonce `screen` (protocole et port assainis).
+fn screen_target(st: &mesh_dataplane::Status, node: &str) -> Result<ScreenTarget> {
+    let node = node.strip_suffix(&format!(".{}", st.dns_suffix)).filter(|_| !st.dns_suffix.is_empty()).unwrap_or(node);
+    let Some(p) = st.peers.iter().find(|p| p.name.eq_ignore_ascii_case(node)) else {
+        if st.node_name.eq_ignore_ascii_case(node) {
+            bail!("« {node} » est ce nœud : ouvrez l'écran d'un AUTRE appareil");
+        }
+        bail!("nœud « {node} » inconnu (`mesh status` liste les pairs)");
+    };
+    let scr = p.capabilities.iter().any(|c| c == "screen").then(|| mesh_proto::screen::sanitize_screen(p.screen_proto.as_deref(), p.screen_port)).flatten();
+    let Some((proto, port)) = scr else {
+        bail!("« {} » n'offre pas son écran par le mesh (`mesh share screen on` sur ce nœud)", p.name);
+    };
+    let ip = p.mesh_ip.map(|i| i.to_string()).or_else(|| p.mesh_ip6.map(|i| i.to_string())).with_context(|| format!("« {} » n'a pas d'IP mesh", p.name))?;
+    Ok(ScreenTarget { name: p.name.clone(), ip, proto: proto.to_string(), port })
+}
+
+/// Clients de bureau à distance essayés, dans l'ordre, pour chaque protocole : (protocole, binaire, arguments avec `{ip}`, `{port}`,
+/// `{host}` = `ip:port` (IPv6 entre crochets), `{url}`).
+const SCREEN_CLIENTS: &[(&str, &str, &[&str])] = &[
+    ("vnc", "vncviewer", &["{ip}::{port}"]),
+    ("vnc", "remmina", &["-c", "{url}"]),
+    ("vnc", "xdg-open", &["{url}"]),
+    ("rdp", "xfreerdp3", &["/v:{host}"]),
+    ("rdp", "xfreerdp", &["/v:{host}"]),
+    ("rdp", "remmina", &["-c", "{url}"]),
+];
+
+fn screen_host(t: &ScreenTarget) -> String {
+    if t.ip.contains(':') { format!("[{}]:{}", t.ip, t.port) } else { format!("{}:{}", t.ip, t.port) }
+}
+
+fn screen_url(t: &ScreenTarget) -> String {
+    format!("{}://{}", t.proto, screen_host(t))
+}
+
+fn screen_fill(arg: &str, t: &ScreenTarget) -> String {
+    arg.replace("{url}", &screen_url(t)).replace("{host}", &screen_host(t)).replace("{ip}", &t.ip).replace("{port}", &t.port.to_string())
+}
+
+/// Choisit le premier client adapté au protocole parmi les binaires `available` : (programme, arguments). Fonction pure.
+fn screen_client(t: &ScreenTarget, available: &[&str]) -> Option<(String, Vec<String>)> {
+    SCREEN_CLIENTS
+        .iter()
+        .find(|(proto, bin, _)| *proto == t.proto && available.contains(bin))
+        .map(|(_, bin, args)| (bin.to_string(), args.iter().map(|a| screen_fill(a, t)).collect()))
+}
+
+/// Binaires de `SCREEN_CLIENTS` présents dans le PATH.
+fn screen_clients_in_path() -> Vec<&'static str> {
+    let dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    SCREEN_CLIENTS.iter().map(|(_, b, _)| *b).filter(|b| dirs.iter().any(|d| d.join(b).is_file())).collect()
+}
+
+fn screen_cmd(ep: &str, node: &str) -> Result<()> {
+    let st = ipc(ep, Request::Status)?.status.context("réponse sans statut")?.mesh.context("le mesh n'est pas démarré (`mesh up`)")?;
+    let t = screen_target(&st, node)?;
+    let avail = screen_clients_in_path();
+    match screen_client(&t, &avail) {
+        Some((prog, args)) => {
+            eprintln!("Écran de {} ({}) : {} {}", t.name, screen_url(&t), prog, args.join(" "));
+            let status = std::process::Command::new(&prog).args(&args).status().with_context(|| format!("lancement de `{prog}`"))?;
+            std::process::exit(status.code().unwrap_or(1));
+        }
+        None => {
+            let (hint, ex) = if t.proto == "rdp" {
+                ("un client RDP (FreeRDP, Remmina)", format!("xfreerdp /v:{}", screen_host(&t)))
+            } else {
+                ("un client VNC (TigerVNC, Remmina)", format!("vncviewer {}::{}", t.ip, t.port))
+            };
+            println!("Aucun client {} trouvé dans le PATH : installez {hint}, ou ouvrez {} avec celui de votre choix.", t.proto.to_uppercase(), screen_url(&t));
+            println!("Exemple : {ex}");
+            Ok(())
+        }
+    }
+}
+
 /// Nom et adresses d'un nœud qui annonce `ssh` avec sa clé d'hôte (soi-même ou un pair).
 struct SshHost {
     name: String,
@@ -1323,6 +1458,9 @@ fn status(endpoint: &str, json: bool) -> Result<()> {
         let fp = st.ssh_host_key.as_deref().and_then(|k| mesh_proto::ssh::SshHostKey::parse(k).ok()).map(|k| k.fingerprint());
         println!("SSH  : port {}, clé d'hôte {}", st.ssh_port.unwrap_or(22), fp.as_deref().unwrap_or("indisponible"));
     }
+    if st.capabilities.iter().any(|c| c == "screen") {
+        println!("Écran: {} sur le port {}", st.screen_proto.as_deref().unwrap_or("vnc"), st.screen_port.unwrap_or(5900));
+    }
     if st.dns_enabled {
         println!("DNS  : <nom>.{} via {}", st.dns_suffix, st.dns_ip.map(|i| i.to_string()).unwrap_or_default());
     }
@@ -1351,7 +1489,11 @@ fn status(endpoint: &str, json: bool) -> Result<()> {
             "-".to_string()
         } else {
             // `ssh:<port>` : le port SSH annoncé (Contrats v29).
-            p.capabilities.iter().map(|c| if c == "ssh" { format!("ssh:{}", p.ssh_port.unwrap_or(22)) } else { c.clone() }).collect::<Vec<_>>().join(",")
+            p.capabilities.iter().map(|c| match c.as_str() {
+                "ssh" => format!("ssh:{}", p.ssh_port.unwrap_or(22)),
+                "screen" => format!("screen:{}", p.screen_proto.as_deref().unwrap_or("vnc")),
+                _ => c.clone(),
+            }).collect::<Vec<_>>().join(",")
         };
         println!("{:<16} {:<15} {:<22} {:<12} {:<16} {:>10} {:>10}  {:<39} {}", p.name, ip, ep, state, hs, human_bytes(p.rx_bytes), human_bytes(p.tx_bytes), ip6, caps);
     }
@@ -1537,6 +1679,82 @@ mod tests {
         assert!(matches!(p(&["share", "ssh"]).unwrap(), Cmd::Share { sub: None, .. }));
         assert!(p(&["share", "on"]).is_ok());
         assert!(p(&["ssh"]).is_err());
+    }
+
+    fn statut_ecran() -> mesh_dataplane::Status {
+        let pair = |name: &str, ip: u8, caps: &[&str], proto: Option<&str>, port: Option<u16>| mesh_dataplane::PeerStatus {
+            name: name.into(),
+            mesh_ip: Some(Ipv4Addr::new(10, 73, 0, ip)),
+            mesh_ip6: Some(format!("fd00::{ip}").parse().unwrap()),
+            capabilities: caps.iter().map(|c| c.to_string()).collect(),
+            screen_proto: proto.map(Into::into),
+            screen_port: port,
+            ..Default::default()
+        };
+        mesh_dataplane::Status {
+            node_name: "moi".into(),
+            dns_suffix: "homelab.mesh".into(),
+            peers: vec![
+                pair("Bureau", 2, &["ssh", "screen"], Some("vnc"), Some(5900)),
+                pair("winpc", 3, &["screen"], Some("rdp"), None),
+                pair("nossh", 4, &["files"], None, None),
+                pair("louche", 5, &["screen"], Some("x11"), Some(6000)),
+            ],
+            ..Default::default()
+        }
+    }
+
+    /// Contrats v30 : `mesh screen` n'ouvre que les pairs qui annoncent `screen` avec un protocole reconnu.
+    #[test]
+    fn ecran_cible() {
+        let st = statut_ecran();
+        let t = screen_target(&st, "bureau.homelab.mesh").unwrap();
+        assert_eq!((t.name.as_str(), t.ip.as_str(), t.proto.as_str(), t.port), ("Bureau", "10.73.0.2", "vnc", 5900));
+        assert_eq!(screen_url(&t), "vnc://10.73.0.2:5900");
+        let w = screen_target(&st, "WINPC").unwrap();
+        assert_eq!((w.proto.as_str(), w.port), ("rdp", 3389), "port par défaut du protocole");
+        let err = |n: &str| format!("{:#}", screen_target(&st, n).unwrap_err());
+        assert!(err("nossh").contains("n'offre pas"));
+        assert!(err("louche").contains("n'offre pas"), "protocole inconnu : ignoré");
+        assert!(err("fantome").contains("inconnu"));
+        assert!(err("moi").contains("ce nœud"));
+        let v6 = ScreenTarget { name: "x".into(), ip: "fd00::2".into(), proto: "rdp".into(), port: 3390 };
+        assert_eq!(screen_url(&v6), "rdp://[fd00::2]:3390");
+    }
+
+    /// Contrats v30 : choix du client selon le protocole et les binaires disponibles (fonction pure).
+    #[test]
+    fn ecran_choix_du_client() {
+        let vnc = ScreenTarget { name: "b".into(), ip: "10.73.0.2".into(), proto: "vnc".into(), port: 5901 };
+        let rdp = ScreenTarget { name: "w".into(), ip: "10.73.0.3".into(), proto: "rdp".into(), port: 3389 };
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(screen_client(&vnc, &["xdg-open", "remmina", "vncviewer"]), Some(("vncviewer".into(), s(&["10.73.0.2::5901"]))), "ordre de préférence");
+        assert_eq!(screen_client(&vnc, &["xdg-open", "remmina"]), Some(("remmina".into(), s(&["-c", "vnc://10.73.0.2:5901"]))));
+        assert_eq!(screen_client(&vnc, &["xdg-open"]), Some(("xdg-open".into(), s(&["vnc://10.73.0.2:5901"]))));
+        assert_eq!(screen_client(&rdp, &["xfreerdp", "remmina"]), Some(("xfreerdp".into(), s(&["/v:10.73.0.3:3389"]))));
+        assert_eq!(screen_client(&rdp, &["xfreerdp3", "xfreerdp"]).unwrap().0, "xfreerdp3");
+        assert_eq!(screen_client(&rdp, &["remmina"]), Some(("remmina".into(), s(&["-c", "rdp://10.73.0.3:3389"]))));
+        assert_eq!(screen_client(&rdp, &["vncviewer", "xdg-open"]), None, "un client VNC ne sert pas au RDP, ni xdg-open");
+        assert_eq!(screen_client(&vnc, &[]), None);
+        let v6 = ScreenTarget { ip: "fd00::2".into(), ..rdp };
+        assert_eq!(screen_client(&v6, &["xfreerdp"]).unwrap().1, s(&["/v:[fd00::2]:3389"]));
+    }
+
+    /// Contrats v30 : analyse de `mesh screen <nœud>` et `mesh share screen …`.
+    #[test]
+    fn cli_ecran() {
+        let p = |a: &[&str]| Cli::try_parse_from(std::iter::once("mesh").chain(a.iter().copied())).map(|c| c.cmd);
+        assert!(matches!(p(&["screen", "bureau"]).unwrap(), Cmd::Screen { node } if node == "bureau"));
+        assert!(p(&["screen"]).is_err());
+        match p(&["share", "screen", "on", "--proto", "rdp", "--port", "3390", "--allow", "a,b"]).unwrap() {
+            Cmd::Share { state, sub, port, proto, allow, .. } => {
+                assert_eq!((state.as_deref(), sub.as_deref(), port, proto.as_deref(), allow.as_deref()), (Some("screen"), Some("on"), Some(3390), Some("rdp"), Some("a,b")))
+            }
+            _ => panic!("share screen attendu"),
+        }
+        assert!(matches!(p(&["share", "screen"]).unwrap(), Cmd::Share { sub: None, .. }));
+        // SSH et fichiers inchangés
+        assert!(p(&["share", "ssh", "off"]).is_ok() && p(&["share", "on"]).is_ok());
     }
 
     #[test]

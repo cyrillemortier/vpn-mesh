@@ -34,6 +34,7 @@
 | [v27](#contrats-v27-créer-un-mesh-depuis-android-090) | créer un mesh depuis Android (autorité locale à un votant, plage tirée au hasard, invitation sans URL publique, réglages du mesh) | 0.9.0 |
 | [v28](#contrats-v28-capacités-et-transfert-de-fichiers-090) | capacités par nœud (`capabilities` du Hello) et transfert de fichiers entre appareils, dans le mesh seulement | 0.9.0 |
 | [v29](#contrats-v29-capacité-ssh-090) | capacité SSH : port et clé d'hôte publique annoncés, accès filtré par le moteur, `mesh ssh` / `mesh ssh known-hosts` | 0.9.0 |
+| [v30](#contrats-v30-capacité-écran-090) | capacité écran : protocole (`vnc`/`rdp`) et port annoncés, accès filtré comme SSH (services protégés génériques), `mesh screen <nœud>`, bouton « Ouvrir l'écran » Android | 0.9.0 |
 
 
 Ce document fige les API publiques entre crates pour permettre un développement
@@ -1329,3 +1330,42 @@ Se connecter en SSH à un nœud du mesh par son nom, sans gérer de clés d'hôt
 - `mesh ssh [utilisateur@]<nœud>[.suffixe] [-- args ssh]` : écrit ces lignes dans un fichier éphémère `<tmp>/mesh-known-hosts-<pid>` (0600, supprimé à la fin) et exécute `ssh -o UserKnownHostsFile=<fichier> -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 [-p port] [utilisateur@]<IP mesh> <args>` ; code de sortie d'`ssh` repris. Refus : nœud inconnu, sans capacité `ssh`, sans clé d'hôte lisible, nom commençant par `-` (pas d'injection d'option).
 - **Android** : pas de client SSH. Les pairs qui offrent `ssh` affichent « SSH : ssh [-p port] utilisateur@<IP mesh> » et un bouton « Copier la commande ssh » (`PeerSample.sshPort`). Android n'offre pas SSH.
 - Tests : `mesh-proto` (`ssh::tests` : clé valide, clé privée refusée, formats invalides ; `hello_ssh_compatible`), `mesh-dataplane` (`ssh::tests` : filtre IPv4/IPv6, autre port, UDP, destination routée, fragments, en-têtes d'extension, politique ; `state::tests::ssh_filtre_les_pairs_non_autorises` de bout en bout, `ssh_annonce_dans_le_statut`), `mesh-node` (`node.toml`, lecture de la clé publique), `mesh-web` (`dto_expose_les_capacites`), `mesh-agent` (`known_hosts_des_pairs_ssh`, `ssh_arguments_et_refus`, `cli_ssh`).
+
+# Contrats v30 : capacité écran (0.9.0)
+
+Voir et piloter l'écran d'un autre appareil du mesh. rust-mesh ne réimplémente AUCUN protocole de bureau à distance : il annonce, protège et ouvre le serveur VNC ou RDP déjà présent sur le système. Au passage, le filtrage du plan de données de la v29 devient générique (services protégés) ; SSH en est un service parmi d'autres, sans changement de comportement.
+
+## A. Services protégés (refactorisation de la v29)
+
+- **Module** `mesh_dataplane::services` (ancien `ssh`) : `SshConfig`, `ScreenConfig {proto, port, allow}`, `peer_allowed` et `same_owner` (politique inchangée), et `ServiceGuard {ports: [u16; SVC_COUNT], ip4, ip6}` à la place de `SshGuard`. Numéros de service : `SVC_SSH = 0`, `SVC_SCREEN = 1` ; un port à 0 = service non annoncé.
+- **Filtre** : `ServiceGuard::targets(pkt) -> u8` renvoie le masque des services visés (TCP, destination une adresse mesh de CE nœud, port destination = port d'un service annoncé ; mêmes règles que la v29 : options IPv4, en-têtes d'extension IPv6, fragments). `denies(ok, pkt)` est vrai si au moins un service visé n'est pas dans le masque `ok` du pair.
+- **Politique par pair** : `Peer.svc_ok` / `DataPeer.svc_ok` (un bit par service, remplace `ssh_ok`), recalculé à chaque `refresh_routes` : même propriétaire, ou nom dans `<service>_allow` (insensible à la casse), ou `*`. Chaque service a sa propre liste. Deux services sur le MÊME port exigent les deux droits. `DataTable.services` (remplace `DataTable.ssh`) ; `DataTable::service_denied(pi, pkt)` sur le chemin rapide Linux, même test dans `state.rs` (`on_wireguard`, IPv4 et IPv6). Rien n'est filtré si aucun service n'est annoncé.
+- **Compatibilité v29** : le Hello garde `ssh_port` et `ssh_host_key` tels quels ; seuls des champs s'ajoutent. Un nœud 0.9.0 sans la v30 (SSH seul) et un nœud v30 s'entendent dans les deux sens (test `hello_ecran_compatible` : décodage par une structure Hello v29, et Hello v29 relu sans écran).
+
+## B. Annonce de l'écran
+
+- **Hello** : capacité `screen` (`mesh_proto::CAP_SCREEN`), plus `screen_proto: Option<String>` (`vnc` ou `rdp`) et `screen_port: Option<u16>` (`serde(default, skip_serializing_if = "Option::is_none")`). À la réception (`mesh_proto::screen::sanitize_screen`) : protocole inconnu ou absent = annonce ignorée ; port absent ou 0 = défaut du protocole (5900 vnc, 3389 rdp). Un nœud <= v29 ignore ces champs ; un Hello ancien se décode sans écran.
+- **`node.toml`** `[capabilities]` (champs `serde(default)`) : `screen` (défaut `false`), `screen_proto` (défaut `vnc`, non écrit si vnc), `screen_port` (défaut 5900 en vnc, 3389 en rdp, non écrit si égal au défaut), `screen_allow`. `EngineConfig.screen: Option<ScreenConfig>` ; tout changement redémarre le moteur (le démon le fait). Changer de protocole sans préciser de port remet le port par défaut du nouveau protocole.
+- **Statut** : `Status.screen_proto`, `Status.screen_port`, `PeerStatus.screen_proto`, `PeerStatus.screen_port` (`serde(default)`). DTO `/api/status` : `screen_proto`, `screen_port` et `peers[].screen_proto` / `peers[].screen_port` ; console : `nodes[].screen_proto`. `mesh status` : ligne « Écran: <proto> sur le port N » et `screen:<proto>` dans la colonne CAPACITÉS ; page de statut et console : `screen:<proto>`.
+- **CLI** : `mesh share screen on|off [--proto vnc|rdp] [--port N] [--allow a,b|*]` (IPC `Request::ShareScreen`, persistant, redémarre le moteur) ; `mesh share screen` seul affiche l'état. Refus : port 0, protocole inconnu.
+
+## C. Ouvrir un écran
+
+- `mesh screen <nœud>[.suffixe]` : refuse un nœud inconnu, ce nœud lui-même, ou un pair qui n'annonce pas `screen` avec un protocole reconnu. Cherche dans le PATH, dans cet ordre, le premier client du protocole (fonction pure `screen_client(cible, binaires_disponibles)`) :
+  - vnc : `vncviewer <ip>::<port>`, `remmina -c vnc://<ip>:<port>`, `xdg-open vnc://<ip>:<port>` ;
+  - rdp : `xfreerdp3 /v:<ip>:<port>`, `xfreerdp /v:<ip>:<port>`, `remmina -c rdp://<ip>:<port>`.
+  Les adresses IPv6 sont mises entre crochets dans les URL et `/v:`. Aucun client trouvé : le message donne l'URL à ouvrir et un exemple de commande, code de sortie 0. Sinon le code de sortie du client est repris.
+- **Android** : pas de client embarqué. Un pair qui offre `screen` affiche « Écran : vnc://<ip>:<port> » et un bouton « Ouvrir l'écran » : `Intent.ACTION_VIEW` sur `vnc://…` ou `rdp://…` (`PeerSample.screenUrl`, calculé par `TrafficMonitor.screenUrl`). Aucune application ne sait ouvrir le lien (`ActivityNotFoundException`) : message proposant d'en installer une (bVNC, RealVNC Viewer pour VNC ; Microsoft Remote Desktop pour RDP). Android n'offre pas son propre écran : la capture d'écran (`MediaProjection`) est hors périmètre.
+
+## D. Recommandations de sécurité
+
+- **Chiffrement** : le trafic VNC ou RDP circule dans le tunnel WireGuard du mesh, donc chiffré et authentifié de bout en bout entre les deux nœuds ; le chiffrement propre au protocole (souvent faible en VNC classique) n'apporte rien de plus. Le mot de passe du serveur reste à configurer sur le système.
+- **Faire écouter le serveur VNC/RDP sur l'IP mesh seulement** (par exemple `-interface <ip mesh>` pour x11vnc, `-localhost no` avec liaison à l'adresse mesh, ou la directive équivalente du serveur) **ou laisser le pare-feu système fermer les autres interfaces** : le filtre du moteur ne protège que l'interface mesh. Un serveur qui écoute sur `0.0.0.0` reste joignable depuis le réseau local ou Internet selon le pare-feu ; la capacité ne l'en empêche pas et ne configure aucun serveur.
+- **Politique d'accès** : même propriétaire par défaut, `screen_allow` pour élargir (nom de nœud, `*` = tout membre). Un pair non autorisé voit ses paquets abandonnés avant la TUN (le port paraît fermé).
+
+## E. Limites et hors périmètre
+
+- Pas de serveur d'écran dans rust-mesh, pas de relais ni de compression propres, pas d'audio, de presse-papiers ni de transfert de fichiers par ce canal (ceux du protocole choisi, selon le serveur).
+- Android n'offre pas son écran (`MediaProjection`, service au premier plan et consentement à chaque session : hors périmètre) ; il ne sait que l'ouvrir via une autre application.
+- Le client est choisi par `mesh screen` selon le PATH ; macOS (`open`) et Windows (`mstsc`) ne sont pas essayés.
+- Tests : `mesh-proto` (`screen::tests`, `hello_ecran_compatible`), `mesh-dataplane` (`services::tests` dont `plusieurs_services_ports_distincts` ; `state::tests::ssh_et_ecran_filtres_ensemble`, `ecran_annonce_dans_le_statut`, et les tests SSH de la v29 inchangés), `mesh-node` (`node.toml` : défauts, rdp, port, liste, coexistence avec ssh), `mesh-web` (`status::tests::dto_expose_les_capacites`), `mesh-agent` (`ecran_cible`, `ecran_choix_du_client`, `cli_ecran`).

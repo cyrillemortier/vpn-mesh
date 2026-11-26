@@ -68,7 +68,7 @@ for(const p of s.peers){const o=prev[p.node_id];let dr=null,du=null;if(o&&now>o.
 prev[p.node_id]={t:now,rx:p.rx_bytes,tx:p.tx_bytes};
 const tr=document.createElement('tr');if(p.offline){tr.style.opacity='.5'}td(tr,p.offline?p.name+' (hors ligne)':p.name);td(tr,p.mesh_ip||'—','mono');td(tr,p.endpoint||'—','mono');td(tr,p.path=='lan'?'LAN':p.path=='internet'?'Internet':p.path=='relay'?'Relais':'—');
 td(tr,p.rtt_ms!=null?p.rtt_ms+' ms':'—');td(tr,p.last_handshake_secs!=null?'il y a '+p.last_handshake_secs+' s':'—',p.last_handshake_secs!=null&&p.last_handshake_secs<180?'ok':'warn');
-td(tr,fb(p.rx_bytes));td(tr,fb(p.tx_bytes));td(tr,fr(dr));td(tr,fr(du));td(tr,(p.capabilities||[]).map(c=>c==='ssh'?'ssh:'+(p.ssh_port||22):c).join(', ')||'—');tb.appendChild(tr)}
+td(tr,fb(p.rx_bytes));td(tr,fb(p.tx_bytes));td(tr,fr(dr));td(tr,fr(du));td(tr,(p.capabilities||[]).map(c=>c==='ssh'?'ssh:'+(p.ssh_port||22):c==='screen'?'screen:'+(p.screen_proto||'vnc'):c).join(', ')||'—');tb.appendChild(tr)}
 const ex=$('exits');ex.replaceChildren();const xs=s.exit_nodes||[];$('exc').style.display=xs.length||s.exit_offering||s.exit_selected?'':'none';
 for(const x of xs){const tr=document.createElement('tr');if(!x.online)tr.style.opacity='.5';td(tr,x.elected?'●':x.selected?'○':'','ok');td(tr,x.name);td(tr,x.mesh_ip||'—','mono');td(tr,x.online?'en ligne':'hors ligne',x.online?'ok':'warn');
 td(tr,x.path=='relay'?'Relais':x.path=='lan'||x.path=='internet'?'Direct':'—');td(tr,x.rtt_ms!=null?x.rtt_ms+' ms':'—');td(tr,x.last_handshake_secs!=null?'il y a '+x.last_handshake_secs+' s':'—');td(tr,x.dns||'—','mono');ex.appendChild(tr)}
@@ -182,7 +182,7 @@ function render(o){last=o;const s=o.status,mh=o.mesh;$('t').textContent='Mesh '+
 const live=o.nodes.filter(n=>!n.revoked),on=live.filter(n=>n.online).length;
 $('sub').textContent='UUID '+mh.uuid+' · '+live.length+' nœud(s), '+on+' en ligne · public '+(mh.public_url||'—')+' · interne '+(mh.private_url||'—')+(s?' · réplique '+s.node_name:'');
 const tb=$('nodes');tb.replaceChildren();for(const n of o.nodes){if(n.revoked&&!$('showrev').checked)continue;const tr=document.createElement('tr');if(n.revoked||!n.online)tr.style.opacity=n.revoked?'.45':'.7';
-td(tr,n.name+(n.is_self?' (cette réplique)':''));td(tr,n.mesh_ip,'mono');td(tr,(n.roles||[]).join(', ')||'—');td(tr,(n.capabilities||[]).map(c=>c==='ssh'?'ssh:'+(n.ssh_port||22):c).join(', ')||'—');
+td(tr,n.name+(n.is_self?' (cette réplique)':''));td(tr,n.mesh_ip,'mono');td(tr,(n.roles||[]).join(', ')||'—');td(tr,(n.capabilities||[]).map(c=>c==='ssh'?'ssh:'+(n.ssh_port||22):c==='screen'?'screen:'+(n.screen_proto||'vnc'):c).join(', ')||'—');
 td(tr,n.revoked?'révoqué':n.online?'en ligne':'hors ligne',n.revoked?'bad':n.online?'ok':'warn');td(tr,pth(n.path));td(tr,n.rtt_ms!=null?n.rtt_ms+' ms':'—');td(tr,n.endpoint||'—','mono');td(tr,({aucun:'aucun',independant:'indépendant',dependant:'dépendant'}[n.nat_type])||'—');
 const a=td(tr,'');const auth=(n.roles||[]).includes('authority');if(!n.revoked){for(const r of ['invite','exit','dns']){const has=(n.roles||[]).includes(r);
 a.appendChild(btn((has?'− ':'+ ')+r,'sec',async()=>{try{await call('POST','/api/console/nodes/'+n.node_id+'/role',{role:r,grant:!has});$('nmsg').textContent='Rôle '+r+(has?' retiré à ':' accordé à ')+n.name+' : pris en compte à son prochain renouvellement (reconnexion du VPN sur Android).';tick()}catch(e){$('nmsg').textContent=e.message}}))}
