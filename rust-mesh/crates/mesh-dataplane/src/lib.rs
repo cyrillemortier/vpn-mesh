@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 pub use dns::DnsConfig;
 pub use engine::Engine;
-pub use exit::{ExitRouting, ExitSelection};
+pub use exit::{ExitMode, ExitRouting, ExitSelection};
 pub use mesh_proto::ExitOffer;
 pub use relay::RelayOut;
 pub use status::{Edge, ExitNodeStatus, PeerStatus, SharedDnsStatus, Status, path_kind};

@@ -874,10 +874,26 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
         }
     }
 
-    /// Résout un nœud de sortie parmi ceux du statut courant : node_id complet, préfixe (4 caractères au moins) ou nom.
-    async fn resolve_exit(&self, target: &str) -> Result<mesh_core::NodeId> {
+    /// Résout un choix de sorties (Contrats v26) : noms séparés par des virgules (nom, node_id ou préfixe : retenus par NOM),
+    /// `auto` (toutes, élection) ou `all` (toutes). Rend (noms, toutes, mode imposé).
+    async fn resolve_exit_choice(&self, target: &str) -> Result<(Vec<String>, bool, Option<mesh_dataplane::ExitMode>)> {
+        match target.trim().to_ascii_lowercase().as_str() {
+            "auto" => return Ok((Vec::new(), true, Some(mesh_dataplane::ExitMode::Auto))),
+            "all" | "toutes" => return Ok((Vec::new(), true, None)),
+            _ => {}
+        }
         let st = self.status().await.mesh.ok_or_else(|| anyhow::anyhow!("le nœud n'est pas actif (`mesh up`) : liste des sorties inconnue"))?;
-        pick_exit(&st.exit_nodes, target)
+        let mut names = Vec::new();
+        for t in target.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+            let n = pick_exit_name(&st.exit_nodes, t)?;
+            if !names.contains(&n) {
+                names.push(n);
+            }
+        }
+        if names.is_empty() {
+            bail!("aucune sortie indiquée");
+        }
+        Ok((names, false, None))
     }
 
     async fn handle(self: Arc<Self>, req: Request) -> Response {
@@ -952,13 +968,19 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
                     if !mesh_platform::exit_supported() {
                         bail!("choisir une sortie Internet n'est pas pris en charge sur cet OS (Linux et Android seulement)");
                     }
-                    let id = self.resolve_exit(&target).await?;
-                    let sel = mesh_node::set_exit_selection(&self.dir, Some(id), None, None)?;
+                    let (names, all, mode) = self.resolve_exit_choice(&target).await?;
+                    let sel = mesh_node::set_exit_choice(&self.dir, names, all, mode)?;
+                    self.send_cmd(mesh_dataplane::EngineCmd::SetExit(sel)).await;
+                    Ok(Response::ok())
+                }
+                Request::ExitMode { mode } => {
+                    let m = mesh_dataplane::ExitMode::parse(&mode).ok_or_else(|| anyhow::anyhow!("mode « {mode} » inconnu (fixe, auto, repartition)"))?;
+                    let sel = mesh_node::set_exit_mode(&self.dir, m)?;
                     self.send_cmd(mesh_dataplane::EngineCmd::SetExit(sel)).await;
                     Ok(Response::ok())
                 }
                 Request::ExitOff => {
-                    let sel = mesh_node::set_exit_selection(&self.dir, None, None, None)?;
+                    let sel = mesh_node::set_exit_choice(&self.dir, Vec::new(), false, None).and_then(|_| mesh_node::set_exit_selection(&self.dir, None, None, None))?;
                     self.send_cmd(mesh_dataplane::EngineCmd::SetExit(sel)).await;
                     Ok(Response::ok())
                 }
@@ -1087,6 +1109,24 @@ pub fn pick_exit(list: &[mesh_dataplane::ExitNodeStatus], target: &str) -> Resul
         [] => bail!("« {t} » n'est pas un nœud de sortie connu (`mesh exit list`)"),
         [n] => n.node_id.parse().map_err(|e| anyhow::anyhow!("node_id invalide : {e}")),
         _ => bail!("« {t} » est ambigu : utilisez le node_id"),
+    }
+}
+
+/// Nom du nœud de sortie désigné par `target` (nom, node_id exact ou préfixe) : le choix est retenu par nom.
+pub fn pick_exit_name(list: &[mesh_dataplane::ExitNodeStatus], target: &str) -> Result<String> {
+    let t = target.trim();
+    let lower = t.to_ascii_lowercase();
+    let mut names: Vec<&str> = list
+        .iter()
+        .filter(|n| n.name == t || n.node_id == lower || (lower.len() >= 4 && n.node_id.starts_with(&lower)))
+        .map(|n| n.name.as_str())
+        .collect();
+    names.sort();
+    names.dedup();
+    match names.as_slice() {
+        [] => bail!("« {t} » n'est pas un nœud de sortie connu (`mesh exit list`)"),
+        [n] => Ok((*n).to_string()),
+        _ => bail!("« {t} » est ambigu : utilisez le nom exact"),
     }
 }
 

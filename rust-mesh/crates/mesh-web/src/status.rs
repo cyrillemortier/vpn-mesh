@@ -74,6 +74,14 @@ pub struct StatusDto {
     /// Nœuds de sortie Internet connus et sortie choisie (Contrats v12).
     pub exit_nodes: Vec<mesh_dataplane::ExitNodeStatus>,
     pub exit_selected: Option<String>,
+    #[serde(default)]
+    pub exit_mode: String,
+    #[serde(default)]
+    pub exit_set: Vec<String>,
+    #[serde(default)]
+    pub exit_all: bool,
+    #[serde(default)]
+    pub exit_elected: Option<String>,
     pub exit_offering: bool,
     pub exit_route_on: bool,
     pub exit_kill_switch: bool,
@@ -106,6 +114,10 @@ pub fn to_dto(s: &Status) -> StatusDto {
         topology: s.topology.clone(),
         exit_nodes: s.exit_nodes.clone(),
         exit_selected: s.exit_selected.clone(),
+        exit_mode: s.exit_mode.clone(),
+        exit_set: s.exit_set.clone(),
+        exit_all: s.exit_all,
+        exit_elected: s.exit_elected.clone(),
         exit_offering: s.exit_offering,
         exit_route_on: s.exit_route_on,
         exit_kill_switch: s.exit_kill_switch,
@@ -241,11 +253,14 @@ mod tests {
         let s = Status {
             exit_nodes: vec![mesh_dataplane::ExitNodeStatus { node_id: "ab".into(), name: "paris".into(), online: true, selected: true, ..Default::default() }],
             exit_selected: Some("ab".into()),
+            exit_mode: "auto".into(),
+            exit_elected: Some("ab".into()),
             exit_route_on: true,
             ..Default::default()
         };
         let v = serde_json::to_value(to_dto(&s)).unwrap();
         assert_eq!(v["exit_selected"], "ab");
+        assert_eq!((v["exit_mode"].as_str(), v["exit_elected"].as_str()), (Some("auto"), Some("ab")));
         assert_eq!(v["exit_nodes"][0]["name"], "paris");
         assert_eq!(v["exit_nodes"][0]["online"], true);
         // DNS partagés (Contrats v25)

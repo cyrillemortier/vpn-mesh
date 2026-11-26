@@ -70,12 +70,12 @@ const tr=document.createElement('tr');if(p.offline){tr.style.opacity='.5'}td(tr,
 td(tr,p.rtt_ms!=null?p.rtt_ms+' ms':'—');td(tr,p.last_handshake_secs!=null?'il y a '+p.last_handshake_secs+' s':'—',p.last_handshake_secs!=null&&p.last_handshake_secs<180?'ok':'warn');
 td(tr,fb(p.rx_bytes));td(tr,fb(p.tx_bytes));td(tr,fr(dr));td(tr,fr(du));tb.appendChild(tr)}
 const ex=$('exits');ex.replaceChildren();const xs=s.exit_nodes||[];$('exc').style.display=xs.length||s.exit_offering||s.exit_selected?'':'none';
-for(const x of xs){const tr=document.createElement('tr');if(!x.online)tr.style.opacity='.5';td(tr,x.selected?'●':'','ok');td(tr,x.name);td(tr,x.mesh_ip||'—','mono');td(tr,x.online?'en ligne':'hors ligne',x.online?'ok':'warn');
+for(const x of xs){const tr=document.createElement('tr');if(!x.online)tr.style.opacity='.5';td(tr,x.elected?'●':x.selected?'○':'','ok');td(tr,x.name);td(tr,x.mesh_ip||'—','mono');td(tr,x.online?'en ligne':'hors ligne',x.online?'ok':'warn');
 td(tr,x.path=='relay'?'Relais':x.path=='lan'||x.path=='internet'?'Direct':'—');td(tr,x.rtt_ms!=null?x.rtt_ms+' ms':'—');td(tr,x.last_handshake_secs!=null?'il y a '+x.last_handshake_secs+' s':'—');td(tr,x.dns||'—','mono');ex.appendChild(tr)}
 const ds=$('dsh');ds.replaceChildren();const dl=[...(s.dns_share_own||[]).map(r=>({domain:r.domain,node:s.node_name+' (ce nœud)',servers:r.servers,own:true})),...(s.dns_shared||[])];$('dsc').style.display=dl.length?'':'none';
 for(const d of dl){const tr=document.createElement('tr');td(tr,d.domain,'mono');td(tr,d.node);td(tr,(d.servers||[]).join(', '),'mono');td(tr,d.own?'annoncé':(s.dns_use_shared?(d.used?'utilisé':'non utilisé'):'ignoré'),d.own||d.used?'ok':'mut');ds.appendChild(tr)}
 $('dss').textContent=s.dns_use_shared?'Utilisation des DNS partagés activée (mesh dns shared off pour la couper).':'Utilisation des DNS partagés coupée (mesh dns shared on).';
-$('exs').textContent=(s.exit_offering?'Ce nœud offre une sortie Internet. ':'')+(s.exit_selected?'Sortie choisie : '+((xs.find(x=>x.selected)||{}).name||'inconnue')+(s.exit_route_on?'':' (injoignable : trafic direct)')+(s.exit_kill_switch?' · kill switch':'')+'. ':'')+'Choix : mesh exit use <nom> (CLI) ou l\u2019application Android.';
+$('exs').textContent=(s.exit_offering?'Ce nœud offre une sortie Internet. ':'')+(s.exit_selected?'Sortie choisie : '+((xs.find(x=>x.elected)||xs.find(x=>x.selected)||{}).name||'inconnue')+(s.exit_mode&&s.exit_mode!='fixe'?' ('+s.exit_mode+')':'')+(s.exit_route_on?'':' (injoignable : trafic direct)')+(s.exit_kill_switch?' · kill switch':'')+'. ':'')+'Choix : mesh exit use <nom> (CLI) ou l\u2019application Android.';
 draw(s)}catch(e){$('sub').textContent='statut indisponible'}}
 tick();setInterval(tick,2000);
 </script>"##,

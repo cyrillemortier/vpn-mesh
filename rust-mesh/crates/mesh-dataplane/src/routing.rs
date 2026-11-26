@@ -53,8 +53,19 @@ impl RouteTable {
         self.entries.iter().copied()
     }
 
+    #[cfg(test)]
     pub fn lookup(&self, ip: Ipv4Addr) -> Option<NodeId> {
         self.entries.iter().find(|(n, _)| n.contains(&ip)).map(|(_, id)| *id)
+    }
+
+    /// Comme `lookup`, mais la route par défaut portée par PLUSIEURS pairs (répartition de charge sur les sorties,
+    /// Contrats v26) est départagée par le hachage du flux (`flow`, évalué seulement dans ce cas).
+    pub fn lookup_flow(&self, ip: Ipv4Addr, flow: impl FnOnce() -> u64) -> Option<NodeId> {
+        let (n, id) = self.entries.iter().find(|(n, _)| n.contains(&ip))?;
+        if n.prefix_len() == 0 && self.entries.iter().filter(|(m, _)| m.prefix_len() == 0).nth(1).is_some() {
+            return crate::exit::pick_flow(flow(), self.entries.iter().filter(|(m, _)| m.prefix_len() == 0).map(|(_, i)| *i));
+        }
+        Some(*id)
     }
 }
 

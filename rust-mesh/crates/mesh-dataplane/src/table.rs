@@ -43,8 +43,19 @@ impl DataTable {
         Self { peers, routes, by_index, v6 }
     }
 
+    #[cfg(test)]
     pub fn lookup(&self, dst: Ipv4Addr) -> Option<usize> {
         self.routes.iter().find(|(n, _)| n.contains(&dst)).map(|(_, i)| *i)
+    }
+
+    /// Voir `RouteTable::lookup_flow` : répartition par flux entre plusieurs pairs portant la route par défaut.
+    pub fn lookup_flow(&self, dst: Ipv4Addr, flow: impl FnOnce() -> u64) -> Option<usize> {
+        let (n, i) = self.routes.iter().find(|(n, _)| n.contains(&dst))?;
+        if n.prefix_len() == 0 && self.routes.iter().filter(|(m, _)| m.prefix_len() == 0).nth(1).is_some() {
+            let pick = crate::exit::pick_flow(flow(), self.routes.iter().filter(|(m, _)| m.prefix_len() == 0).map(|(_, j)| self.peers[*j].id))?;
+            return self.routes.iter().find(|(m, j)| m.prefix_len() == 0 && self.peers[*j].id == pick).map(|(_, j)| *j);
+        }
+        Some(*i)
     }
 
     pub fn lookup6(&self, dst: Ipv6Addr) -> Option<usize> {

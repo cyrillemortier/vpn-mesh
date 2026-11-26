@@ -132,7 +132,7 @@ fn tx_loop(
                             let _ = ev.try_send(Event::Dns(pkt.to_vec()));
                             continue;
                         }
-                        table.lookup(dst)
+                        table.lookup_flow(dst, || crate::exit::flow_hash(pkt))
                     }
                     Some(6) if pkt.len() >= 40 => {
                         let d: [u8; 16] = pkt[24..40].try_into().expect("16 octets");

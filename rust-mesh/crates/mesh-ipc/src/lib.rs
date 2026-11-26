@@ -52,7 +52,11 @@ pub enum Request {
     /// Autorité : liste des certificats émis.
     Nodes,
     /// Choisit la sortie Internet de ce client (nom, node_id complet ou préfixe d'un nœud de `exit_nodes`). À chaud.
+    /// Contrats v26 : plusieurs noms séparés par des virgules, `auto` (toutes, élection de la plus rapide) ou `all`
+    /// (toutes, mode inchangé) ; le choix est retenu par NOM.
     ExitUse { target: String },
+    /// Mode de choix entre plusieurs sorties (Contrats v26) : `fixe`, `auto` ou `repartition`.
+    ExitMode { mode: String },
     /// Retire la sortie : le trafic repasse en direct.
     ExitOff,
     /// Options de la sortie (kill switch, réseau local) ; `None` : inchangé.

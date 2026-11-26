@@ -97,6 +97,9 @@ xychart-beta
 | L7 | Enrôlement par Bluetooth LE (Android) : l'invitant annonce le lien, le nouvel appareil scanne et rejoint, code de vérification à 4 chiffres (contrats v19) | 🟡 code (0.7.0), essai entre deux appareils à faire |
 | L8 | DNS mesh (`<nom>.<suffixe>`, résolveur dans le moteur, activable par mesh et par appareil, contrats v20 ; DNS partagés annoncés par les nœuds, rôle `dns`, `*.priv.mortier.live` depuis un téléphone en 4G, contrats v25) | 🟡 code (0.7.0, DNS partagés 0.7.1), essai sur appareils à faire |
 | L9 | IPv6 dans le mesh (adresse ULA déduite du `mesh_id`, routage, AAAA, interface sur chaque OS, contrats v21) | 🟡 code (0.7.0), essai sur appareils à faire |
+| L10 | Relais entre répliques d'autorité (un appareil en 4G accroché à une réplique joint les autres, contrats v26) | 🟡 code (0.8.0), essai 4G à faire, retirer le contournement GitOps `/relay` -> `rust-mesh-0` ensuite |
+| L11 | Sorties Internet multiples : choix par nom, élection (`auto`), répartition par flux, `mesh exit mode/status`, Android (contrats v26) | 🟡 code (0.8.0), essai à deux sorties à faire |
+| L12 | Purge des identités révoquées (`MESH_PRUNE_REVOKED_DAYS`, contrats v26) | 🟡 code (0.8.0) |
 | L9 (suite) | IPv6 vers Internet par le nœud de sortie (NAT66), nœud de sortie Windows/macOS | — |
 | L9 | Data plane multi-cœurs (P1.3, ≥ 5 Gbit/s), lots Windows/macOS/Android | — |
 | L10 | Durcissement : fuzzing du protocole, tests de partition, SBOM, binaires signés, macOS testé sur un vrai Mac | — |

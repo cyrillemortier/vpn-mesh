@@ -75,6 +75,15 @@ pub struct NodeConfig {
     /// Sortie Internet choisie sur ce client (node_id en hexadécimal, Contrats v12). Absent : trafic direct.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_node: Option<String>,
+    /// Sorties choisies par NOM (Contrats v26) : l'identité d'un pod change à chaque redémarrage, pas son nom. Prioritaire sur `exit_node`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exit_names: Vec<String>,
+    /// Toutes les sorties connues (Contrats v26).
+    #[serde(default)]
+    pub exit_all: bool,
+    /// Mode de choix entre plusieurs sorties : `fixe` (défaut), `auto`, `repartition` (Contrats v26).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_mode: Option<String>,
     /// Sortie injoignable : bloquer l'Internet au lieu de repasser en direct (défaut : non).
     #[serde(default)]
     pub exit_kill_switch: bool,
@@ -280,6 +289,9 @@ fn ensure_node_config(dir: &Path, name: &str, port: u16) -> Result<NodeConfig> {
             relay_url: None,
             internal_cidrs: None,
             exit_node: None,
+            exit_names: Vec::new(),
+            exit_all: false,
+            exit_mode: None,
             exit_kill_switch: false,
             exit_allow_lan: true,
             exit_offer: false,
@@ -1298,11 +1310,25 @@ fn update_node_config(dir: &Path, f: impl FnOnce(&mut NodeConfig)) -> Result<Nod
     Ok(cfg)
 }
 
-/// Choisit (ou retire, `None`) la sortie Internet de ce client, avec ses options (`None` : inchangé). Persisté dans
-/// `node.toml` (`exit_node`, `exit_kill_switch`, `exit_allow_lan`) ; le moteur en marche est prévenu par le démon.
+/// Choix de sortie tel que le moteur le lit, d'après `node.toml`.
+fn selection_of(cfg: &NodeConfig) -> mesh_dataplane::ExitSelection {
+    mesh_dataplane::ExitSelection {
+        node: cfg.exit_node.as_deref().and_then(|s| s.parse().ok()),
+        kill_switch: cfg.exit_kill_switch,
+        allow_lan: cfg.exit_allow_lan,
+        names: cfg.exit_names.clone(),
+        all: cfg.exit_all,
+        mode: cfg.exit_mode.as_deref().and_then(mesh_dataplane::ExitMode::parse).unwrap_or_default(),
+    }
+}
+
+/// Choisit (ou retire, `None`) la sortie Internet de ce client PAR IDENTIFIANT (ancien format, sortie fixe), avec ses
+/// options (`None` : inchangé). Efface un choix par nom. Persisté dans `node.toml` ; le moteur en marche est prévenu par le démon.
 pub fn set_exit_selection(dir: &Path, node: Option<NodeId>, kill_switch: Option<bool>, allow_lan: Option<bool>) -> Result<mesh_dataplane::ExitSelection> {
     let cfg = update_node_config(dir, |c| {
         c.exit_node = node.map(|n| n.to_string());
+        c.exit_names.clear();
+        c.exit_all = false;
         if let Some(k) = kill_switch {
             c.exit_kill_switch = k;
         }
@@ -1310,17 +1336,44 @@ pub fn set_exit_selection(dir: &Path, node: Option<NodeId>, kill_switch: Option<
             c.exit_allow_lan = a;
         }
     })?;
-    Ok(mesh_dataplane::ExitSelection {
-        node: cfg.exit_node.as_deref().and_then(|s| s.parse().ok()),
-        kill_switch: cfg.exit_kill_switch,
-        allow_lan: cfg.exit_allow_lan,
-    })
+    Ok(selection_of(&cfg))
+}
+
+/// Choisit les sorties par NOM (Contrats v26) : `names` (l'ordre compte en mode `fixe` : la première), ou `all`. Retire
+/// l'ancien choix par identifiant. `mode` : `None` garde le mode courant, sauf qu'un ensemble de plusieurs sorties (ou
+/// « toutes ») passe de `fixe` à `auto`. Un ensemble vide sans `all` retire la sortie.
+pub fn set_exit_choice(dir: &Path, names: Vec<String>, all: bool, mode: Option<mesh_dataplane::ExitMode>) -> Result<mesh_dataplane::ExitSelection> {
+    use mesh_dataplane::ExitMode;
+    let cfg = update_node_config(dir, |c| {
+        let cur = c.exit_mode.as_deref().and_then(ExitMode::parse).unwrap_or_default();
+        let new = mode.unwrap_or(if (all || names.len() > 1) && cur == ExitMode::Fixed { ExitMode::Auto } else { cur });
+        c.exit_node = None;
+        c.exit_names = names.clone();
+        c.exit_all = all;
+        c.exit_mode = (new != ExitMode::Fixed).then(|| new.as_str().to_string());
+    })?;
+    Ok(selection_of(&cfg))
+}
+
+/// Change seulement le mode (`fixe`, `auto`, `repartition`), sans toucher à l'ensemble choisi.
+pub fn set_exit_mode(dir: &Path, mode: mesh_dataplane::ExitMode) -> Result<mesh_dataplane::ExitSelection> {
+    let cfg = update_node_config(dir, |c| {
+        c.exit_mode = (mode != mesh_dataplane::ExitMode::Fixed).then(|| mode.as_str().to_string());
+    })?;
+    Ok(selection_of(&cfg))
 }
 
 /// Options seules (kill switch, réseau local), sans toucher à la sortie choisie.
 pub fn set_exit_options(dir: &Path, kill_switch: Option<bool>, allow_lan: Option<bool>) -> Result<mesh_dataplane::ExitSelection> {
-    let cur = read_toml::<NodeConfig>(&dir.join(NODE_FILE))?.exit_node.and_then(|s| s.parse().ok());
-    set_exit_selection(dir, cur, kill_switch, allow_lan)
+    let cfg = update_node_config(dir, |c| {
+        if let Some(k) = kill_switch {
+            c.exit_kill_switch = k;
+        }
+        if let Some(a) = allow_lan {
+            c.exit_allow_lan = a;
+        }
+    })?;
+    Ok(selection_of(&cfg))
 }
 
 /// Active ou coupe l'offre de sortie de ce nœud ; `dns` : `Some(None)` efface le résolveur annoncé.
@@ -1768,11 +1821,7 @@ impl LoadedNode {
 
     /// Sortie choisie sur ce client (persistée dans `node.toml`).
     pub fn exit_selection(&self) -> mesh_dataplane::ExitSelection {
-        mesh_dataplane::ExitSelection {
-            node: self.config.exit_node.as_deref().and_then(|s| s.parse().ok()),
-            kill_switch: self.config.exit_kill_switch,
-            allow_lan: self.config.exit_allow_lan,
-        }
+        selection_of(&self.config)
     }
 
     /// Offre de sortie locale : `MESH_EXIT_NODE=on|off` l'emporte sur `node.toml` ; DNS : `MESH_EXIT_DNS`, sinon `exit_dns`.
@@ -2858,6 +2907,39 @@ mod tests {
         assert_eq!(relay_url_from_base("https://mesh.mortier.live/").as_deref(), Some("wss://mesh.mortier.live/relay"));
         assert_eq!(relay_url_from_base("http://1.2.3.4:8081").as_deref(), Some("ws://1.2.3.4:8081/relay"));
         assert_eq!(relay_url_from_base("ftp://x"), None);
+    }
+
+    #[test]
+    fn sorties_par_nom_et_mode_persistes() {
+        use mesh_dataplane::ExitMode;
+        let (a, b) = (tmp(), tmp());
+        init(&a, "m1");
+        let req = create_join_request(&b, "tel", 51820).unwrap();
+        let (_cert, tok) = admit(&a, &req, &AdmitOptions::default()).unwrap();
+        join(&b, &tok).unwrap();
+        // une seule sortie par nom : mode fixe
+        let sel = set_exit_choice(&b, vec!["rust-mesh-0".into()], false, None).unwrap();
+        assert_eq!((sel.names.clone(), sel.mode, sel.node), (vec!["rust-mesh-0".to_string()], ExitMode::Fixed, None));
+        let sel = load(&b).unwrap().exit_selection();
+        assert_eq!(sel.names, vec!["rust-mesh-0".to_string()]);
+        // plusieurs, ou toutes : passage en auto
+        let sel = set_exit_choice(&b, vec!["a".into(), "b".into()], false, None).unwrap();
+        assert_eq!(sel.mode, ExitMode::Auto);
+        let sel = set_exit_choice(&b, vec![], true, Some(ExitMode::Balance)).unwrap();
+        assert_eq!((sel.all, sel.mode), (true, ExitMode::Balance));
+        assert_eq!(load(&b).unwrap().exit_selection().mode, ExitMode::Balance);
+        let sel = set_exit_mode(&b, ExitMode::Fixed).unwrap();
+        assert_eq!(sel.mode, ExitMode::Fixed);
+        // choix par identifiant (ancien) : efface les noms ; les options ne touchent pas au choix
+        let id = NodeId([7; 16]);
+        let sel = set_exit_selection(&b, Some(id), None, None).unwrap();
+        assert_eq!((sel.node, sel.names.is_empty(), sel.all), (Some(id), true, false));
+        set_exit_choice(&b, vec!["x".into()], false, None).unwrap();
+        let sel = set_exit_options(&b, Some(true), None).unwrap();
+        assert_eq!((sel.names, sel.kill_switch, sel.node), (vec!["x".to_string()], true, None));
+        // retrait
+        let sel = set_exit_choice(&b, vec![], false, None).unwrap();
+        assert!(!sel.wanted());
     }
 
     #[test]

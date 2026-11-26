@@ -5,7 +5,7 @@
 //! - calcul des exclusions du réseau local (`allow_lan`) et du complémentaire pour Android < 13.
 
 use std::net::{IpAddr, Ipv4Addr};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ipnet::Ipv4Net;
 use mesh_core::{MemberCert, NodeId};
@@ -14,21 +14,192 @@ use mesh_proto::ExitOffer;
 /// Sans pair de sortie joignable depuis ce délai (et sans kill switch), le trafic repasse en direct.
 pub const EXIT_GRACE: Duration = Duration::from_secs(15);
 
+/// Mode de choix parmi plusieurs sorties (Contrats v26).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExitMode {
+    /// Une seule sortie fixe (la première du choix).
+    #[default]
+    Fixed,
+    /// Élection de la meilleure sortie en ligne (plus petit RTT), avec hystérésis.
+    Auto,
+    /// Répartition de charge par flux sur les sorties en ligne.
+    Balance,
+}
+
+impl ExitMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fixed => "fixe",
+            Self::Auto => "auto",
+            Self::Balance => "repartition",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fixe" | "fixed" => Some(Self::Fixed),
+            "auto" | "automatique" => Some(Self::Auto),
+            "repartition" | "répartition" | "balance" => Some(Self::Balance),
+            _ => None,
+        }
+    }
+}
+
 /// Choix de l'utilisateur sur un client.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExitSelection {
-    /// Nœud de sortie choisi (`None` : aucune sortie).
+    /// Ancien choix par `node_id` (repli compatible : utilisé seulement si `names` est vide et `all` faux).
     pub node: Option<NodeId>,
     /// Sortie injoignable : bloquer l'Internet au lieu de repasser en direct.
     pub kill_switch: bool,
     /// Les réseaux locaux restent hors du tunnel.
     pub allow_lan: bool,
+    /// Noms des sorties choisies (l'identité d'un pod change à chaque redémarrage, son nom non).
+    pub names: Vec<String>,
+    /// Toutes les sorties connues.
+    pub all: bool,
+    pub mode: ExitMode,
 }
 
 impl Default for ExitSelection {
     fn default() -> Self {
-        Self { node: None, kill_switch: false, allow_lan: true }
+        Self { node: None, kill_switch: false, allow_lan: true, names: Vec::new(), all: false, mode: ExitMode::Fixed }
     }
+}
+
+impl ExitSelection {
+    /// Choix par id seul (ancien format) : sortie fixe.
+    pub fn by_node(node: Option<NodeId>, kill_switch: bool, allow_lan: bool) -> Self {
+        Self { node, kill_switch, allow_lan, ..Default::default() }
+    }
+    /// Une sortie (ou un ensemble) est demandée : le kill switch et la route par défaut en dépendent.
+    pub fn wanted(&self) -> bool {
+        self.node.is_some() || self.all || !self.names.is_empty()
+    }
+}
+
+/// Une sortie candidate à l'élection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cand {
+    pub id: NodeId,
+    pub online: bool,
+    pub rtt_ms: Option<u32>,
+}
+
+/// Écart minimal (relatif, en pour cent) et absolu (ms) pour qu'une autre sortie remplace l'élue, et durée à tenir.
+pub const SWITCH_PCT: u64 = 20;
+pub const SWITCH_MS: u64 = 10;
+pub const SWITCH_HOLD: Duration = Duration::from_secs(30);
+
+fn rtt_key(c: &Cand) -> u64 {
+    c.rtt_ms.map_or(u64::MAX / 2, u64::from)
+}
+
+/// Élection de la meilleure sortie avec hystérésis.
+#[derive(Clone, Debug, Default)]
+pub struct Elector {
+    current: Option<NodeId>,
+    better: Option<(NodeId, Instant)>,
+}
+
+impl Elector {
+    pub fn current(&self) -> Option<NodeId> {
+        self.current
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Met l'élection à jour. L'élue tombe (hors ligne ou absente) : remplacement immédiat par la meilleure. Sinon une autre
+    /// sortie ne la remplace que si elle est meilleure de plus de 20 % ET de plus de 10 ms pendant 30 s d'affilée.
+    pub fn update(&mut self, cands: &[Cand], now: Instant) -> Option<NodeId> {
+        let best = cands.iter().filter(|c| c.online).min_by_key(|c| (rtt_key(c), c.id));
+        let cur = self.current.and_then(|id| cands.iter().find(|c| c.id == id && c.online));
+        match (cur, best) {
+            (_, None) => {
+                // Aucune sortie en ligne : on garde l'élue (si encore connue), sinon la première candidate.
+                if self.current.is_none_or(|id| !cands.iter().any(|c| c.id == id)) {
+                    self.current = cands.iter().map(|c| c.id).min();
+                }
+                self.better = None;
+            }
+            (None, Some(b)) => {
+                self.current = Some(b.id);
+                self.better = None;
+            }
+            (Some(c), Some(b)) => {
+                let (cr, br) = (rtt_key(c), rtt_key(b));
+                let gap = cr.saturating_sub(br);
+                if b.id != c.id && gap > SWITCH_MS && gap * 100 > cr * SWITCH_PCT {
+                    match self.better {
+                        Some((id, since)) if id == b.id => {
+                            if now.saturating_duration_since(since) >= SWITCH_HOLD {
+                                self.current = Some(b.id);
+                                self.better = None;
+                            }
+                        }
+                        _ => self.better = Some((b.id, now)),
+                    }
+                } else {
+                    self.better = None;
+                }
+            }
+        }
+        self.current
+    }
+}
+
+fn mix(mut x: u64) -> u64 {
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    x ^ (x >> 33)
+}
+
+/// Hachage stable du 5-uplet (src, dst, protocole, ports) d'un paquet IP ; 0 si le paquet est illisible. Les fragments
+/// non initiaux et les protocoles sans port sont hachés sans port.
+pub fn flow_hash(pkt: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |b: &[u8]| {
+        for x in b {
+            h = (h ^ u64::from(*x)).wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    match pkt.first().map(|b| b >> 4) {
+        Some(4) if pkt.len() >= 20 => {
+            let ihl = usize::from(pkt[0] & 0x0f) * 4;
+            let proto = pkt[9];
+            feed(&pkt[12..20]);
+            feed(&[proto]);
+            let first_frag = u16::from_be_bytes([pkt[6], pkt[7]]) & 0x1fff == 0;
+            if matches!(proto, 6 | 17) && first_frag && ihl >= 20 && pkt.len() >= ihl + 4 {
+                feed(&pkt[ihl..ihl + 4]);
+            }
+        }
+        Some(6) if pkt.len() >= 40 => {
+            let proto = pkt[6];
+            feed(&pkt[8..40]);
+            feed(&[proto]);
+            if matches!(proto, 6 | 17) && pkt.len() >= 44 {
+                feed(&pkt[40..44]);
+            }
+        }
+        _ => return 0,
+    }
+    mix(h)
+}
+
+/// Sortie d'un flux parmi `ids` : hachage de rendez-vous (le flux garde sa sortie tant qu'elle existe ; quand elle
+/// tombe, seuls ses flux migrent).
+pub fn pick_flow(hash: u64, ids: impl Iterator<Item = NodeId>) -> Option<NodeId> {
+    ids.max_by_key(|id| {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&id.0[..8]);
+        let mut c = [0u8; 8];
+        c.copy_from_slice(&id.0[8..]);
+        (mix(hash ^ u64::from_be_bytes(b) ^ mix(u64::from_be_bytes(c))), *id)
+    })
 }
 
 /// Demande faite à la plateforme (routes système) ; `default_route == false` : trafic en direct.
@@ -223,5 +394,109 @@ mod tests {
         }
         // sans exclusion : une seule route
         assert_eq!(complement(&[]), vec![default_net()]);
+    }
+
+    fn cand(n: u8, online: bool, rtt: Option<u32>) -> Cand {
+        Cand { id: NodeId([n; 16]), online, rtt_ms: rtt }
+    }
+
+    #[test]
+    fn election_avec_hysteresis() {
+        let t0 = Instant::now();
+        let mut e = Elector::default();
+        // première élection : plus petit RTT
+        assert_eq!(e.update(&[cand(1, true, Some(40)), cand(2, true, Some(30))], t0), Some(NodeId([2; 16])));
+        // l'autre devient meilleure de 5 ms seulement : on ne bascule pas, même après des minutes
+        let petit = [cand(1, true, Some(25)), cand(2, true, Some(30))];
+        assert_eq!(e.update(&petit, t0 + Duration::from_secs(300)), Some(NodeId([2; 16])));
+        // écart de 20 ms (> 10 ms et > 20 %) : attend 30 s
+        let grand = [cand(1, true, Some(10)), cand(2, true, Some(30))];
+        assert_eq!(e.update(&grand, t0 + Duration::from_secs(400)), Some(NodeId([2; 16])));
+        assert_eq!(e.update(&grand, t0 + Duration::from_secs(420)), Some(NodeId([2; 16])), "20 s : trop tôt");
+        // l'écart disparaît : le chronomètre repart de zéro
+        assert_eq!(e.update(&petit, t0 + Duration::from_secs(425)), Some(NodeId([2; 16])));
+        assert_eq!(e.update(&grand, t0 + Duration::from_secs(440)), Some(NodeId([2; 16])));
+        assert_eq!(e.update(&grand, t0 + Duration::from_secs(469)), Some(NodeId([2; 16])));
+        assert_eq!(e.update(&grand, t0 + Duration::from_secs(471)), Some(NodeId([1; 16])), "30 s tenus");
+    }
+
+    #[test]
+    fn bascule_immediate_sur_panne() {
+        let t0 = Instant::now();
+        let mut e = Elector::default();
+        assert_eq!(e.update(&[cand(1, true, Some(10)), cand(2, true, Some(80))], t0), Some(NodeId([1; 16])));
+        // l'élue tombe : remplacement immédiat, sans attendre les 30 s
+        assert_eq!(e.update(&[cand(1, false, Some(10)), cand(2, true, Some(80))], t0 + Duration::from_secs(1)), Some(NodeId([2; 16])));
+        // plus rien en ligne : on garde l'élue connue (le kill switch décide du reste)
+        assert_eq!(e.update(&[cand(1, false, None), cand(2, false, None)], t0 + Duration::from_secs(2)), Some(NodeId([2; 16])));
+        // rien du tout
+        assert_eq!(Elector::default().update(&[], t0), None);
+    }
+
+    #[test]
+    fn hachage_de_flux_stable_et_migration_sur_panne() {
+        let udp = |sp: u16| {
+            let mut p = ipv4_pkt(6);
+            p[20..22].copy_from_slice(&sp.to_be_bytes());
+            p[22..24].copy_from_slice(&443u16.to_be_bytes());
+            p
+        };
+        assert_eq!(flow_hash(&udp(5000)), flow_hash(&udp(5000)), "stable");
+        assert_ne!(flow_hash(&udp(5000)), flow_hash(&udp(5001)), "un autre flux");
+        let ids = [NodeId([1; 16]), NodeId([2; 16]), NodeId([3; 16])];
+        let mut parts = [0usize; 3];
+        let mut migres = 0;
+        for sp in 1000..1600u16 {
+            let h = flow_hash(&udp(sp));
+            let a = pick_flow(h, ids.iter().copied()).unwrap();
+            assert_eq!(a, pick_flow(h, ids.iter().copied()).unwrap(), "un flux reste sur sa sortie");
+            parts[ids.iter().position(|x| *x == a).unwrap()] += 1;
+            // la sortie 3 tombe : seuls SES flux migrent
+            let b = pick_flow(h, ids[..2].iter().copied()).unwrap();
+            if a != ids[2] {
+                assert_eq!(a, b, "les flux des sorties saines ne bougent pas");
+            } else {
+                migres += 1;
+            }
+        }
+        assert!(parts.iter().all(|n| *n > 120), "répartition équilibrée : {parts:?}");
+        assert_eq!(migres, parts[2]);
+    }
+
+    fn ipv4_pkt(proto: u8) -> Vec<u8> {
+        let mut p = vec![0u8; 40];
+        p[0] = 0x45;
+        p[9] = proto;
+        p[12..16].copy_from_slice(&[10, 73, 0, 1]);
+        p[16..20].copy_from_slice(&[8, 8, 8, 8]);
+        p
+    }
+
+    #[test]
+    fn route_par_defaut_repartie_par_flux() {
+        use crate::routing::RouteTable;
+        let (a, b) = (NodeId([1; 16]), NodeId([2; 16]));
+        let t = RouteTable::from_entries(vec![(net("0.0.0.0/0"), a), (net("0.0.0.0/0"), b), (net("10.73.0.0/16"), a)]);
+        let dst: Ipv4Addr = "8.8.8.8".parse().unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for h in 0..64u64 {
+            let x = t.lookup_flow(dst, || mix(h)).unwrap();
+            assert_eq!(x, t.lookup_flow(dst, || mix(h)).unwrap());
+            seen.insert(x);
+        }
+        assert_eq!(seen.len(), 2, "les deux sorties sont utilisées");
+        assert_eq!(t.lookup_flow("10.73.1.1".parse().unwrap(), || panic!("pas de hachage hors route par défaut")), Some(a));
+    }
+
+    #[test]
+    fn choix_sans_sortie_et_modes() {
+        assert!(!ExitSelection::default().wanted());
+        assert!(ExitSelection { all: true, ..Default::default() }.wanted());
+        assert!(ExitSelection { names: vec!["x".into()], ..Default::default() }.wanted());
+        assert!(ExitSelection::by_node(Some(NodeId([1; 16])), false, true).wanted());
+        assert_eq!(ExitMode::parse("repartition"), Some(ExitMode::Balance));
+        assert_eq!(ExitMode::parse("auto"), Some(ExitMode::Auto));
+        assert_eq!(ExitMode::parse("fixe"), Some(ExitMode::Fixed));
+        assert_eq!(ExitMode::parse("?"), None);
     }
 }

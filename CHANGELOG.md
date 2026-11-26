@@ -10,6 +10,8 @@ Versions [semver](https://semver.org/lang/fr/) : un tag `vX.Y.Z` publie la relea
 
 ## Non publié
 
+- **Sorties Internet multiples** (Contrats v26) : choix par NOM (survit au redémarrage d'un pod), ensemble de sorties, modes `fixe`, `auto` (la plus rapide, hystérésis 20 % / 10 ms / 30 s) et `repartition` (par flux) ; `mesh exit use a,b|auto|all`, `mesh exit mode`, `mesh exit status` ; Android : Automatique / Répartition / sortie précise ; statut `exit_mode`, `exit_set`, `exit_elected`.
+
 - **Purge des identités révoquées** (Contrats v26) : une identité révoquée depuis plus de `MESH_PRUNE_REVOKED_DAYS` jours (défaut 7) est retirée de l'IPAM par une commande Raft ; l'IP d'une identité active n'est jamais libérée.
 
 - **Relais entre répliques** (Contrats v26) : un appareil accroché au relais WSS d'une réplique d'autorité est de nouveau joignable depuis les autres répliques (handshake, sortie Internet, route du homelab depuis la 4G) : le porteur qui détient le client passe avant le relais WSS distant.

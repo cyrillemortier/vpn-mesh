@@ -140,6 +140,9 @@ pub struct State {
     /// Contrats v12 : offre locale (annoncée si le certificat porte `exit`), choix de sortie, état des routes système.
     exit_offer: Option<mesh_proto::ExitOffer>,
     exit_sel: ExitSelection,
+    /// Contrats v26 : élection (mode auto) et pairs qui portent la route par défaut (un seul, ou tous les en-ligne en répartition).
+    exit_elector: exit::Elector,
+    exit_active: Vec<NodeId>,
     exit_down_since: Option<Instant>,
     exit_route_on: bool,
     exit_applied: Option<ExitRouting>,
@@ -316,9 +319,11 @@ impl State {
             relay_tx_logged: std::collections::HashSet::new(),
             relay_rx_logged: std::collections::HashSet::new(),
             exit_offer: cfg.exit_offer,
-            exit_sel: cfg.exit,
+            exit_sel: cfg.exit.clone(),
+            exit_elector: exit::Elector::default(),
+            exit_active: Vec::new(),
             exit_down_since: Some(Instant::now()),
-            exit_route_on: cfg.exit_route_assumed && cfg.exit.node.is_some(),
+            exit_route_on: cfg.exit_route_assumed && cfg.exit.wanted(),
             exit_applied: None,
             renew_now: false,
             dns: cfg.dns,
@@ -668,7 +673,7 @@ impl State {
             return;
         }
         let found = match dst {
-            IpAddr::V4(d) => self.table.lookup(d),
+            IpAddr::V4(d) => self.table.lookup_flow(d, || exit::flow_hash(pkt)),
             IpAddr::V6(d) => self.table.lookup6(d),
         };
         let Some(id) = found else {
@@ -730,7 +735,7 @@ impl State {
         if !self.exit_route_on {
             return None;
         }
-        let peer = self.exit_sel.node.and_then(|id| self.peers.get(&id))?;
+        let peer = self.exit_active.first().and_then(|id| self.peers.get(id))?;
         match peer.exit.as_ref().and_then(|o| o.dns) {
             Some(std::net::IpAddr::V4(ip)) => Some(ip),
             Some(_) | None => Some(crate::dns::FALLBACK_UPSTREAM),
@@ -1615,10 +1620,10 @@ impl State {
     fn refresh_routes(&mut self) {
         // Contrats v12 : la sortie choisie (annonce valide) devient la route de 0.0.0.0/0 ; les routes plus
         // spécifiques (CIDR du mesh, sous-réseaux des pairs) gardent leur pair (plus long préfixe).
-        let sel = self.exit_sel.node;
+        let active = self.exit_active.clone();
         for p in self.peers.values_mut() {
             p.allowed = crate::routing::allowed_ips(&p.cert);
-            if sel == Some(p.node_id) && p.exit.is_some() {
+            if active.contains(&p.node_id) && p.exit.is_some() {
                 p.allowed.push(exit::default_net());
             }
         }
@@ -1972,7 +1977,11 @@ impl State {
             internal_network: self.inside,
             exit_offering: self.exit_offer.is_some() && self.own.can_exit(),
             exit_nodes: self.exit_nodes(now),
-            exit_selected: self.exit_sel.node.map(|n| n.to_string()),
+            exit_selected: self.exit_active.first().copied().or(self.exit_sel.node).map(|n| n.to_string()),
+            exit_mode: self.exit_sel.mode.as_str().to_string(),
+            exit_set: self.exit_sel.names.clone(),
+            exit_all: self.exit_sel.all,
+            exit_elected: if self.exit_sel.mode == exit::ExitMode::Balance { None } else { self.exit_active.first().map(|n| n.to_string()) },
             exit_route_on: self.exit_route_on,
             exit_kill_switch: self.exit_sel.kill_switch,
             exit_allow_lan: self.exit_sel.allow_lan,
@@ -2012,12 +2021,15 @@ impl State {
         if self.exit_sel == sel {
             return;
         }
-        info!(exit = ?sel.node.map(|n| n.short()), kill_switch = sel.kill_switch, allow_lan = sel.allow_lan, "sortie choisie");
-        if self.exit_sel.node != sel.node || self.exit_sel.kill_switch != sel.kill_switch {
+        info!(exit = ?sel.node.map(|n| n.short()), names = ?sel.names, all = sel.all, mode = sel.mode.as_str(), kill_switch = sel.kill_switch, allow_lan = sel.allow_lan, "sortie choisie");
+        let same = |a: &ExitSelection| (a.node, a.names.clone(), a.all, a.mode, a.kill_switch);
+        if same(&self.exit_sel) != same(&sel) {
             self.exit_route_on = false; // nouvelle sortie : la route ne repart que quand elle est joignable
+            self.exit_elector.reset();
         }
         self.exit_sel = sel;
         self.exit_down_since = Some(Instant::now());
+        self.recompute_exit(Instant::now());
         self.refresh_routes();
         self.update_exit(Instant::now());
     }
@@ -2029,13 +2041,74 @@ impl State {
         self.renew_backoff = RENEW_BACKOFF_MIN;
     }
 
-    /// La sortie choisie est connue (annonce valide) et son tunnel est établi.
+    /// Sorties candidates du choix courant, dans l'ordre du choix (par NOM : l'identité d'un pod change à chaque
+    /// redémarrage ; plusieurs identités du même nom : la plus récente). Repli : l'ancien choix par `node_id`.
+    fn exit_candidates(&self) -> Vec<exit::Cand> {
+        let sel = &self.exit_sel;
+        let mut by_name: HashMap<&str, &Peer> = HashMap::new();
+        for p in self.peers.values().filter(|p| p.exit.is_some()) {
+            let e = by_name.entry(p.cert.name.as_str()).or_insert(p);
+            if p.cert.serial > e.cert.serial {
+                *e = p;
+            }
+        }
+        let mut picked: Vec<&Peer> = Vec::new();
+        if sel.all {
+            let mut v: Vec<&Peer> = by_name.values().copied().collect();
+            v.sort_by(|a, b| a.cert.name.cmp(&b.cert.name));
+            picked = v;
+        } else if !sel.names.is_empty() {
+            for n in &sel.names {
+                if let Some(p) = by_name.get(n.as_str())
+                    && !picked.iter().any(|q| q.node_id == p.node_id)
+                {
+                    picked.push(p);
+                }
+            }
+        } else if let Some(p) = sel.node.and_then(|id| self.peers.get(&id)).filter(|p| p.exit.is_some()) {
+            picked.push(p);
+        }
+        picked
+            .into_iter()
+            .map(|p| exit::Cand { id: p.node_id, online: p.up, rtt_ms: p.shared.tunn().stats().4 })
+            .collect()
+    }
+
+    /// Recalcule les pairs qui portent la route par défaut ; vrai si l'ensemble a changé.
+    fn recompute_exit(&mut self, now: Instant) -> bool {
+        let cands = self.exit_candidates();
+        let active: Vec<NodeId> = match self.exit_sel.mode {
+            exit::ExitMode::Fixed => cands.first().map(|c| c.id).into_iter().collect(),
+            exit::ExitMode::Auto => self.exit_elector.update(&cands, now).into_iter().collect(),
+            exit::ExitMode::Balance => {
+                let mut up: Vec<NodeId> = cands.iter().filter(|c| c.online).map(|c| c.id).collect();
+                if up.is_empty() {
+                    up = cands.iter().map(|c| c.id).collect(); // rien en ligne : tout reste routé vers les sorties (kill switch)
+                }
+                up.sort();
+                up
+            }
+        };
+        if active == self.exit_active {
+            return false;
+        }
+        if self.exit_sel.mode != exit::ExitMode::Fixed || !self.exit_active.is_empty() {
+            info!(sorties = ?active.iter().map(|n| n.short()).collect::<Vec<_>>(), "sortie(s) active(s) changée(s)");
+        }
+        self.exit_active = active;
+        true
+    }
+
+    /// Une sortie portant la route par défaut est connue et son tunnel est établi.
     fn exit_ok(&self) -> bool {
-        self.exit_sel.node.and_then(|id| self.peers.get(&id)).is_some_and(|p| p.exit.is_some() && p.up)
+        self.exit_active.iter().any(|id| self.peers.get(id).is_some_and(|p| p.exit.is_some() && p.up))
     }
 
     /// Recalcule la route par défaut du système (kill switch, repli direct) et l'applique si elle change.
     fn update_exit(&mut self, now: Instant) {
+        if self.recompute_exit(now) {
+            self.refresh_routes();
+        }
         let ok = self.exit_ok();
         if ok {
             self.exit_down_since = None;
@@ -2043,9 +2116,9 @@ impl State {
             self.exit_down_since = Some(now);
         }
         let down_for = self.exit_down_since.map(|t| now.saturating_duration_since(t));
-        let on = exit::route_wanted(self.exit_sel.node.is_some(), self.exit_sel.kill_switch, ok, self.exit_route_on, down_for);
+        let on = exit::route_wanted(self.exit_sel.wanted(), self.exit_sel.kill_switch, ok, self.exit_route_on, down_for);
         self.exit_route_on = on;
-        let dns = on.then(|| self.exit_sel.node.and_then(|id| self.peers.get(&id)).and_then(|p| p.exit.as_ref()).and_then(|o| o.dns)).flatten();
+        let dns = on.then(|| self.exit_active.first().and_then(|id| self.peers.get(id)).and_then(|p| p.exit.as_ref()).and_then(|o| o.dns)).flatten();
         let want = ExitRouting { default_route: on, dns, allow_lan: self.exit_sel.allow_lan };
         let cur = self.exit_applied.clone().unwrap_or_default();
         if want != cur {
@@ -2055,6 +2128,7 @@ impl State {
     }
 
     fn exit_nodes(&self, now: Instant) -> Vec<ExitNodeStatus> {
+        let cand: Vec<NodeId> = self.exit_candidates().iter().map(|c| c.id).collect();
         let mut v: Vec<ExitNodeStatus> = self
             .peers
             .values()
@@ -2071,7 +2145,8 @@ impl State {
                     rtt_ms: rtt,
                     last_handshake_secs: handshake_age(hs, p.shared.last_handshake(), now).map(|d| d.as_secs()),
                     dns: o.dns,
-                    selected: self.exit_sel.node == Some(p.node_id),
+                    selected: cand.contains(&p.node_id),
+                    elected: self.exit_active.contains(&p.node_id),
                 })
             })
             .collect();
@@ -3348,7 +3423,7 @@ mod tests {
         pump(&mut b, &mut a);
         assert!(a.io.tun.is_empty());
 
-        a.st.set_exit(ExitSelection { node: Some(NodeId([2; 16])), kill_switch: false, allow_lan: true });
+        a.st.set_exit(ExitSelection::by_node(Some(NodeId([2; 16])), false, true));
         assert_eq!(a.st.status().exit_selected.as_deref(), Some(NodeId([2; 16]).to_string().as_str()));
         a.st.on_tun(&inet, &mut out, &mut a.io);
         pump(&mut a, &mut b);
@@ -3377,7 +3452,7 @@ mod tests {
         let id = NodeId([2; 16]);
         let mut out = vec![0u8; 65536];
         // sans kill switch : la route système s'active quand la sortie est joignable
-        a.st.set_exit(ExitSelection { node: Some(id), kill_switch: false, allow_lan: true });
+        a.st.set_exit(ExitSelection::by_node(Some(id), false, true));
         a.st.on_timer(&mut out, &mut a.io);
         let last = || rec.0.lock().unwrap().last().cloned().unwrap();
         assert!(last().default_route && a.st.status().exit_route_on);
@@ -3389,21 +3464,78 @@ mod tests {
         a.st.update_exit(Instant::now() + exit::EXIT_GRACE + Duration::from_secs(5));
         assert!(!a.st.exit_route_on && !last().default_route, "repli direct");
         // avec kill switch : la route reste, l'Internet est bloqué (aucune sortie : le moteur n'a pas de pair joignable)
-        a.st.set_exit(ExitSelection { node: Some(id), kill_switch: true, allow_lan: true });
+        a.st.set_exit(ExitSelection::by_node(Some(id), true, true));
         a.st.peers.get_mut(&id).unwrap().up = false;
         a.st.update_exit(Instant::now() + exit::EXIT_GRACE * 4);
         assert!(a.st.exit_route_on && last().default_route, "kill switch : pas de repli");
         // choisie mais jamais annoncée (pair inconnu) : kill switch bloque, sinon direct
-        a.st.set_exit(ExitSelection { node: Some(NodeId([77; 16])), kill_switch: true, allow_lan: true });
+        a.st.set_exit(ExitSelection::by_node(Some(NodeId([77; 16])), true, true));
         a.st.update_exit(Instant::now());
         assert!(a.st.exit_route_on);
-        a.st.set_exit(ExitSelection { node: Some(NodeId([77; 16])), kill_switch: false, allow_lan: true });
+        a.st.set_exit(ExitSelection::by_node(Some(NodeId([77; 16])), false, true));
         a.st.update_exit(Instant::now());
         assert!(!a.st.exit_route_on);
         // arrêt : routes système défaites
-        a.st.set_exit(ExitSelection { node: Some(id), kill_switch: true, allow_lan: true });
+        a.st.set_exit(ExitSelection::by_node(Some(id), true, true));
         a.st.shutdown();
         assert!(!last().default_route);
+    }
+
+    /// Contrats v26 : la sortie est retrouvée par NOM (l'ancien `node_id` n'existe plus après un redémarrage de pod).
+    #[test]
+    fn sortie_retrouvee_par_nom_apres_changement_d_identite() {
+        let (mut a, b, _rec) = mk_exit_pair();
+        let id = b.st.node_id;
+        let mut out = vec![0u8; 65536];
+        let inet = ipv4(Ipv4Addr::new(10, 73, 0, 1), Ipv4Addr::new(8, 8, 8, 8));
+        // choix par nom, avec un ancien identifiant périmé : la sortie « n2 » est retrouvée
+        a.st.set_exit(ExitSelection { names: vec!["n2".into()], node: Some(NodeId([99; 16])), ..Default::default() });
+        a.st.on_timer(&mut out, &mut a.io);
+        let s = a.st.status();
+        assert_eq!(s.exit_selected.as_deref(), Some(id.to_string().as_str()));
+        assert_eq!((s.exit_mode.as_str(), s.exit_set.clone()), ("fixe", vec!["n2".to_string()]));
+        assert!(s.exit_route_on && s.exit_nodes[0].selected && s.exit_nodes[0].elected);
+        a.st.on_tun(&inet, &mut out, &mut a.io);
+        assert!(!a.io.udp.is_empty(), "0.0.0.0/0 vers la sortie retrouvée par nom");
+        // ancien choix par identifiant seul : continue de marcher
+        a.st.set_exit(ExitSelection::by_node(Some(id), false, true));
+        assert_eq!(a.st.status().exit_selected.as_deref(), Some(id.to_string().as_str()));
+        // nom inconnu : rien d'actif (et pas de repli sur une autre sortie)
+        a.st.set_exit(ExitSelection { names: vec!["autre".into()], ..Default::default() });
+        assert_eq!(a.st.status().exit_elected, None);
+        // « toutes » + auto : la seule sortie connue est élue
+        a.st.set_exit(ExitSelection { all: true, mode: exit::ExitMode::Auto, ..Default::default() });
+        let s = a.st.status();
+        assert_eq!((s.exit_mode.as_str(), s.exit_elected.as_deref()), ("auto", Some(id.to_string().as_str())));
+        // répartition : la sortie en ligne porte la route, pas d'« élue »
+        a.st.set_exit(ExitSelection { all: true, mode: exit::ExitMode::Balance, ..Default::default() });
+        let s = a.st.status();
+        assert_eq!((s.exit_mode.as_str(), s.exit_elected), ("repartition", None));
+        assert!(s.exit_nodes[0].elected, "la sortie en ligne porte la route");
+    }
+
+    /// Kill switch : aucune sortie joignable (aucune connue, ou toutes hors ligne) -> l'Internet reste bloqué.
+    #[test]
+    fn kill_switch_sans_aucune_sortie_joignable() {
+        let (mut a, _b, rec) = mk_exit_pair();
+        let id = NodeId([2; 16]);
+        let last = || rec.0.lock().unwrap().last().cloned().unwrap();
+        let mut out = vec![0u8; 65536];
+        a.st.set_exit(ExitSelection { all: true, mode: exit::ExitMode::Auto, kill_switch: true, ..Default::default() });
+        a.st.on_timer(&mut out, &mut a.io);
+        assert!(last().default_route);
+        a.st.peers.get_mut(&id).unwrap().up = false;
+        a.st.update_exit(Instant::now() + exit::EXIT_GRACE * 4);
+        assert!(a.st.exit_route_on && last().default_route, "kill switch : la route reste, rien ne sort");
+        // sans kill switch : repli direct après le délai de grâce
+        a.st.set_exit(ExitSelection { all: true, mode: exit::ExitMode::Auto, kill_switch: false, ..Default::default() });
+        a.st.peers.get_mut(&id).unwrap().up = false;
+        a.st.update_exit(Instant::now() + exit::EXIT_GRACE * 4);
+        assert!(!a.st.exit_route_on);
+        // aucune sortie connue du tout, kill switch : bloqué
+        a.st.set_exit(ExitSelection { names: vec!["rien".into()], kill_switch: true, ..Default::default() });
+        a.st.update_exit(Instant::now());
+        assert!(a.st.exit_route_on);
     }
 
     #[test]

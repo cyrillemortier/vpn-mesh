@@ -69,7 +69,14 @@ object MeshBridge {
      */
     @JvmStatic external fun nativeExitSet(stateDir: String, node: String, killSwitch: Int, allowLan: Int): String
 
-    /** Choix courant lu dans node.toml (VPN arrêté) : JSON `{ok, selected, killSwitch, allowLan}`. */
+    /**
+     * Choix de sorties par NOM (Contrats v26) : `choice` vide = aucune, `*` = toutes, sinon des noms séparés par des virgules ;
+     * `mode` vide = inchangé, sinon `fixe`, `auto` ou `repartition` ; `killSwitch` / `allowLan` : -1 inchangé, 0 non, 1 oui.
+     * JSON `{ok, names, all, mode, killSwitch, allowLan}`. Le VPN doit ensuite être reconstruit.
+     */
+    @JvmStatic external fun nativeExitChoice(stateDir: String, choice: String, mode: String, killSwitch: Int, allowLan: Int): String
+
+    /** Choix courant lu dans node.toml (VPN arrêté) : JSON `{ok, selected, names[], all, mode, killSwitch, allowLan}`. */
     @JvmStatic external fun nativeExitState(stateDir: String): String
 
     @JvmStatic external fun nativeStop()

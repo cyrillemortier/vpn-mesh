@@ -61,6 +61,17 @@ pub struct Status {
     /// `node_id` de la sortie choisie sur ce client.
     #[serde(default)]
     pub exit_selected: Option<String>,
+    /// Mode de choix (Contrats v26) : `fixe`, `auto` ou `repartition`.
+    #[serde(default)]
+    pub exit_mode: String,
+    /// Noms des sorties choisies (vide avec `exit_all` : toutes).
+    #[serde(default)]
+    pub exit_set: Vec<String>,
+    #[serde(default)]
+    pub exit_all: bool,
+    /// `node_id` de la sortie élue (fixe ou auto) ; absent en répartition.
+    #[serde(default)]
+    pub exit_elected: Option<String>,
     /// La route par défaut du système passe par le tunnel (sortie joignable, ou kill switch).
     #[serde(default)]
     pub exit_route_on: bool,
@@ -117,7 +128,11 @@ pub struct ExitNodeStatus {
     pub rtt_ms: Option<u32>,
     pub last_handshake_secs: Option<u64>,
     pub dns: Option<std::net::IpAddr>,
+    /// Dans le choix de ce client (nom retenu, ou toutes les sorties).
     pub selected: bool,
+    /// Porte actuellement la route par défaut (élue, ou en ligne en répartition).
+    #[serde(default)]
+    pub elected: bool,
 }
 
 /// Arête de la topologie : `a` < `b` (node_id hexadécimaux).

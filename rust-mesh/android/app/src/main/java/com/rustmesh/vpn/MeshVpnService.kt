@@ -185,13 +185,14 @@ class MeshVpnService : VpnService() {
     private fun checkExit() {
         val st = MeshBridge.parse(MeshBridge.nativeStatus())
         val sel = st.strOrEmpty("exit_selected")
-        if (sel.isEmpty()) return
+        val wanted = sel.isNotEmpty() || st.optBoolean("exit_all") || (st.optJSONArray("exit_set")?.length() ?: 0) > 0
+        if (!wanted) return
         val desired = st.optBoolean("exit_kill_switch") || st.optBoolean("exit_route_on")
         var dns: String? = null
         val nodes = st.optJSONArray("exit_nodes")
         for (i in 0 until (nodes?.length() ?: 0)) {
             val n = nodes!!.getJSONObject(i)
-            if (n.optBoolean("selected")) dns = n.optString("dns").takeIf { it.isNotEmpty() && it != "null" }
+            if (n.optBoolean("elected")) dns = n.optString("dns").takeIf { it.isNotEmpty() && it != "null" }
         }
         val dnsChanged = desired && dns != null && dns != exitDns
         if (desired != exitRouteApplied || dnsChanged) {

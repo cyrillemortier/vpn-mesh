@@ -228,7 +228,8 @@ enum ExitCmd {
     },
     /// Fait passer tout le trafic de cet appareil par un nœud de sortie (à chaud, persisté)
     Use {
-        /// nom, node_id complet ou préfixe (4 caractères au moins) d'un nœud de `mesh exit list`
+        /// nom(s) séparés par des virgules (ou node_id / préfixe de 4 caractères au moins) de `mesh exit list` ;
+        /// `auto` : toutes les sorties, la plus rapide est élue ; `all` : toutes les sorties (mode inchangé). Retenu par NOM.
         target: String,
         /// Bloque l'Internet si la sortie est injoignable (au lieu de repasser en direct)
         #[arg(long, conflicts_with = "no_kill_switch")]
@@ -241,6 +242,16 @@ enum ExitCmd {
         /// Le réseau local passe aussi par la sortie (Android seulement ; sans effet sous Linux)
         #[arg(long)]
         no_lan: bool,
+    },
+    /// Mode de choix entre plusieurs sorties : `fixe` (la première), `auto` (la plus rapide, avec hystérésis), `repartition` (par flux)
+    Mode {
+        /// `fixe`, `auto` ou `repartition`
+        mode: String,
+    },
+    /// Sortie(s) choisie(s), mode, sortie élue et RTT de chacune
+    Status {
+        #[arg(long)]
+        json: bool,
     },
     /// Retire la sortie : le trafic repasse en direct
     Off,
@@ -643,8 +654,28 @@ fn exit_cmd(ep: &str, cmd: ExitCmd) -> Result<()> {
             if opts.0 || opts.1 {
                 ipc(ep, Request::ExitOptions { kill_switch: opts.0.then_some(kill_switch), allow_lan: opts.1.then_some(lan) })?;
             }
-            eprintln!("Tout le trafic de cet appareil passe désormais par « {target} » (`mesh exit off` pour revenir en direct).");
+            eprintln!("Tout le trafic de cet appareil passe désormais par « {target} » (`mesh exit status` pour le détail, `mesh exit off` pour revenir en direct).");
             eprintln!("Attention : ce nœud voit votre trafic Internet en clair.");
+            Ok(())
+        }
+        ExitCmd::Mode { mode } => {
+            ipc(ep, Request::ExitMode { mode: mode.clone() })?;
+            eprintln!("Mode de sortie : {mode}.");
+            Ok(())
+        }
+        ExitCmd::Status { json } => {
+            let st = ipc(ep, Request::Status)?.status.context("réponse sans statut")?.mesh.context("le mesh n'est pas démarré (`mesh up`)")?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "exit_mode": st.exit_mode, "exit_set": st.exit_set, "exit_all": st.exit_all, "exit_elected": st.exit_elected,
+                        "exit_selected": st.exit_selected, "exit_route_on": st.exit_route_on, "exit_nodes": st.exit_nodes,
+                    }))?
+                );
+                return Ok(());
+            }
+            print!("{}", format_exit_status(&st));
             Ok(())
         }
         ExitCmd::Off => {
@@ -667,6 +698,45 @@ fn exit_cmd(ep: &str, cmd: ExitCmd) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// Texte de `mesh exit status` (Contrats v26) : choix, mode, sortie élue, RTT de chacune.
+fn format_exit_status(st: &mesh_dataplane::Status) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let mode = if st.exit_mode.is_empty() { "fixe" } else { st.exit_mode.as_str() };
+    let choix = if st.exit_all {
+        "toutes les sorties".to_string()
+    } else if !st.exit_set.is_empty() {
+        st.exit_set.join(", ")
+    } else if st.exit_selected.is_some() {
+        "une sortie choisie par identifiant (ancien choix)".to_string()
+    } else {
+        "aucune".to_string()
+    };
+    let _ = writeln!(out, "Choix : {choix}\nMode : {mode}");
+    let elue = st.exit_nodes.iter().find(|n| n.elected).map(|n| n.name.as_str());
+    match (mode, elue) {
+        ("repartition", _) => {
+            let v: Vec<&str> = st.exit_nodes.iter().filter(|n| n.elected).map(|n| n.name.as_str()).collect();
+            let _ = writeln!(out, "Répartition sur : {}", if v.is_empty() { "-".to_string() } else { v.join(", ") });
+        }
+        (_, Some(n)) => {
+            let _ = writeln!(out, "Sortie élue : {n}");
+        }
+        _ => {
+            let _ = writeln!(out, "Sortie élue : aucune");
+        }
+    }
+    let _ = writeln!(out, "Route par défaut : {}", if st.exit_route_on { "par le tunnel" } else { "directe" });
+    if !st.exit_nodes.is_empty() {
+        let _ = writeln!(out, "\n  {:<16} {:<11} {:>8}", "NOM", "ÉTAT", "RTT");
+        for n in &st.exit_nodes {
+            let rtt = n.rtt_ms.map(|r| format!("{r} ms")).unwrap_or_else(|| "-".into());
+            let _ = writeln!(out, "{} {:<16} {:<11} {:>8}", if n.elected { "*" } else { " " }, n.name, if n.online { "en ligne" } else { "hors ligne" }, rtt);
+        }
+    }
+    out
 }
 
 /// Tableau de `mesh exit list` : `*` devant la sortie choisie.
@@ -866,8 +936,13 @@ fn status(endpoint: &str, json: bool) -> Result<()> {
     print!("{}", format_ip_lines(&st));
     println!("Port : {}", st.listen_port);
     println!("Contexte du mesh : v{} (liste de révocation v{})", st.ctx_version, st.crl_version);
-    if let Some(sel) = st.exit_nodes.iter().find(|n| n.selected) {
-        println!("Sortie : {}{}", sel.name, if st.exit_route_on { "" } else { " (injoignable : trafic direct)" });
+    if let Some(sel) = st.exit_nodes.iter().find(|n| n.elected).or_else(|| st.exit_nodes.iter().find(|n| n.selected)) {
+        let m = match st.exit_mode.as_str() {
+            "auto" => " (auto)",
+            "repartition" => " (répartition)",
+            _ => "",
+        };
+        println!("Sortie : {}{m}{}", sel.name, if st.exit_route_on { "" } else { " (injoignable : trafic direct)" });
     } else if st.exit_selected.is_some() {
         println!("Sortie : choisie mais inconnue (hors ligne ?)");
     }
@@ -984,6 +1059,7 @@ mod tests {
                 last_handshake_secs: Some(3),
                 dns: Some("1.1.1.1".parse().unwrap()),
                 selected: true,
+                ..Default::default()
             },
             mesh_dataplane::ExitNodeStatus { node_id: "cd".repeat(16), name: "tokyo".into(), ..Default::default() },
         ];
@@ -992,6 +1068,20 @@ mod tests {
         let l: Vec<&str> = t.lines().collect();
         assert!(l[1].starts_with("* paris") && l[1].contains("en ligne") && l[1].contains("relais") && l[1].contains("42 ms") && l[1].contains("1.1.1.1"), "{t}");
         assert!(l[2].starts_with("  tokyo") && l[2].contains("hors ligne"), "{t}");
+    }
+
+    #[test]
+    fn statut_des_sorties_multiples() {
+        let mut st = mesh_dataplane::Status { exit_mode: "auto".into(), exit_all: true, exit_route_on: true, ..Default::default() };
+        st.exit_nodes = vec![
+            mesh_dataplane::ExitNodeStatus { name: "rust-mesh-0".into(), online: true, rtt_ms: Some(12), selected: true, elected: true, ..Default::default() },
+            mesh_dataplane::ExitNodeStatus { name: "tokyo".into(), online: true, rtt_ms: Some(180), selected: true, ..Default::default() },
+        ];
+        let t = format_exit_status(&st);
+        assert!(t.contains("Choix : toutes les sorties") && t.contains("Mode : auto") && t.contains("Sortie élue : rust-mesh-0"), "{t}");
+        assert!(t.contains("* rust-mesh-0") && t.contains("12 ms") && t.contains("180 ms"), "{t}");
+        st.exit_mode = "repartition".into();
+        assert!(format_exit_status(&st).contains("Répartition sur : rust-mesh-0"));
     }
 
     #[test]

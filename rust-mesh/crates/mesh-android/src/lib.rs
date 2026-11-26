@@ -56,12 +56,15 @@ pub const DEFAULT_EXIT_DNS: [&str; 2] = ["1.1.1.1", "9.9.9.9"];
 /// `::/0` dans le tunnel pour qu'il ne sorte pas en clair.
 pub fn exit_json(sel: &mesh_dataplane::ExitSelection, keep: &[ipnet::Ipv4Net]) -> Option<serde_json::Value> {
     use mesh_dataplane::exit;
-    let id = sel.node?;
+    if !sel.wanted() {
+        return None;
+    }
     let exclude = exit::lan_exclusions(sel.allow_lan, keep);
     let complement = if exclude.is_empty() { Vec::new() } else { exit::complement(&exclude) };
     let strs = |v: &[ipnet::Ipv4Net]| v.iter().map(|n| n.to_string()).collect::<Vec<_>>();
     Some(serde_json::json!({
-        "selected": id.to_string(),
+        "selected": sel.node.map(|n| n.to_string()).unwrap_or_else(|| if sel.all { "*".to_string() } else { sel.names.join(",") }),
+        "mode": sel.mode.as_str(),
         "allowLan": sel.allow_lan,
         "killSwitch": sel.kill_switch,
         "include": [exit::default_net().to_string()],
@@ -150,12 +153,42 @@ fn op_exit_set(dir: &Path, node: &str, kill_switch: i32, allow_lan: i32) -> Stri
     .to_string()
 }
 
+/// Choix de sorties par NOM (Contrats v26) : `choice` vide = aucune, `*` = toutes, sinon des noms séparés par des virgules ;
+/// `mode` vide = inchangé, sinon `fixe`, `auto` ou `repartition`. `kill_switch` / `allow_lan` : -1 inchangé, 0 non, 1 oui.
+fn op_exit_choice(dir: &Path, choice: &str, mode: &str, kill_switch: i32, allow_lan: i32) -> String {
+    let flag = |v: i32| (v >= 0).then_some(v != 0);
+    let mode = match mode.trim() {
+        "" => None,
+        m => match mesh_dataplane::ExitMode::parse(m) {
+            Some(m) => Some(m),
+            None => return serde_json::json!({ "ok": false, "error": format!("mode « {m} » inconnu") }).to_string(),
+        },
+    };
+    let choice = choice.trim();
+    let all = choice == "*";
+    let names: Vec<String> = if all { Vec::new() } else { choice.split(',').map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).collect() };
+    let r = mesh_node::set_exit_choice(dir, names, all, mode).and_then(|_| mesh_node::set_exit_options(dir, flag(kill_switch), flag(allow_lan)));
+    match r {
+        Ok(s) => serde_json::json!({ "ok": true, "names": s.names, "all": s.all, "mode": s.mode.as_str(), "killSwitch": s.kill_switch, "allowLan": s.allow_lan }),
+        Err(e) => serde_json::json!({ "ok": false, "error": format!("{e:#}") }),
+    }
+    .to_string()
+}
+
 /// Sortie choisie, options et rôle (VPN arrêté : lu dans `node.toml`).
 fn op_exit_state(dir: &Path) -> String {
     match mesh_node::load(dir) {
         Ok(n) => {
             let s = n.exit_selection();
-            serde_json::json!({ "ok": true, "selected": s.node.map(|x| x.to_string()), "killSwitch": s.kill_switch, "allowLan": s.allow_lan })
+            serde_json::json!({
+                "ok": true,
+                "selected": s.node.map(|x| x.to_string()),
+                "killSwitch": s.kill_switch,
+                "allowLan": s.allow_lan,
+                "names": s.names,
+                "all": s.all,
+                "mode": s.mode.as_str(),
+            })
         }
         Err(e) => serde_json::json!({ "ok": false, "error": format!("{e:#}") }),
     }
@@ -633,6 +666,25 @@ mod jni_glue {
     }
 
     #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_rustmesh_vpn_MeshBridge_nativeExitChoice<'l>(
+        mut env: EnvUnowned<'l>,
+        _c: JClass<'l>,
+        state_dir: JString<'l>,
+        choice: JString<'l>,
+        mode: JString<'l>,
+        kill_switch: i32,
+        allow_lan: i32,
+    ) -> JString<'l> {
+        env.with_env(|env| -> JResult<_> {
+            let dir = dir_of(env, &state_dir)?;
+            let choice = arg(env, &choice)?;
+            let mode = arg(env, &mode)?;
+            JString::from_str(env, op_exit_choice(&dir, &choice, &mode, kill_switch, allow_lan))
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+    }
+
+    #[unsafe(no_mangle)]
     pub extern "system" fn Java_com_rustmesh_vpn_MeshBridge_nativeExitState<'l>(
         mut env: EnvUnowned<'l>,
         _c: JClass<'l>,
@@ -975,7 +1027,7 @@ mod tests {
     #[test]
     fn config_de_la_sortie_pour_vpnservice() {
         let space: ipnet::Ipv4Net = "10.73.0.0/16".parse().unwrap();
-        let sel = mesh_dataplane::ExitSelection { node: Some(mesh_core::NodeId([5; 16])), kill_switch: true, allow_lan: true };
+        let sel = mesh_dataplane::ExitSelection::by_node(Some(mesh_core::NodeId([5; 16])), true, true);
         let v = exit_json(&sel, &[space]).unwrap();
         assert_eq!(v["include"][0], "0.0.0.0/0");
         assert_eq!(v["killSwitch"], true);
@@ -984,9 +1036,33 @@ mod tests {
         assert!(ex.contains(&"192.168.0.0/16".to_string()) && !ex.contains(&"10.0.0.0/8".to_string()), "10/8 scindé autour du mesh");
         assert!(!v["complement"].as_array().unwrap().is_empty());
         // sans allow_lan : tout dans le tunnel, rien à exclure ni à compléter
-        let v = exit_json(&mesh_dataplane::ExitSelection { allow_lan: false, ..sel }, &[space]).unwrap();
+        let v = exit_json(&mesh_dataplane::ExitSelection { allow_lan: false, ..sel.clone() }, &[space]).unwrap();
         assert!(v["exclude"].as_array().unwrap().is_empty() && v["complement"].as_array().unwrap().is_empty());
         assert_eq!(v["dns"][0], "1.1.1.1");
+    }
+
+    #[test]
+    fn choix_par_nom_pour_android() {
+        let (a, b) = (std::env::temp_dir().join(format!("mesh-and-a-{}", mesh_core::NodeId::random().unwrap().short())), std::env::temp_dir().join(format!("mesh-and-b-{}", mesh_core::NodeId::random().unwrap().short())));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        mesh_node::init_mesh(&a, &mesh_node::InitOptions { mesh_name: "m".into(), cidr: "10.73.0.0/16".parse().unwrap(), node_name: "auth".into(), listen_port: 51820, routes: vec![] }).unwrap();
+        let req = mesh_node::create_join_request(&b, "tel", 51820).unwrap();
+        let (_c, tok) = mesh_node::admit(&a, &req, &mesh_node::AdmitOptions::default()).unwrap();
+        mesh_node::join(&b, &tok).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&op_exit_choice(&b, "*", "auto", 1, -1)).unwrap();
+        assert_eq!((v["ok"].as_bool(), v["all"].as_bool(), v["mode"].as_str(), v["killSwitch"].as_bool()), (Some(true), Some(true), Some("auto"), Some(true)));
+        let v: serde_json::Value = serde_json::from_str(&op_exit_choice(&b, "rust-mesh-0, paris", "", -1, -1)).unwrap();
+        assert_eq!(v["names"], serde_json::json!(["rust-mesh-0", "paris"]));
+        let st: serde_json::Value = serde_json::from_str(&op_exit_state(&b)).unwrap();
+        assert_eq!((st["mode"].as_str(), st["names"][1].as_str()), (Some("auto"), Some("paris")));
+        let cfg: serde_json::Value = serde_json::from_str(&op_config(&b).unwrap()).unwrap();
+        assert_eq!(cfg["exit"]["selected"], "rust-mesh-0,paris");
+        let v: serde_json::Value = serde_json::from_str(&op_exit_choice(&b, "", "repartition", -1, -1)).unwrap();
+        assert_eq!(v["ok"], true);
+        let cfg: serde_json::Value = serde_json::from_str(&op_config(&b).unwrap()).unwrap();
+        assert!(cfg.get("exit").is_none(), "aucune sortie : pas de bloc exit");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&op_exit_choice(&b, "x", "bof", -1, -1)).unwrap()["ok"], false);
     }
 
     #[test]

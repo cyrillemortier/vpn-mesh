@@ -605,17 +605,24 @@ class MainActivity : Activity() {
             .show()
     }
 
-    /** « paris » ou « paris (injoignable : trafic direct) » ; null sans sortie choisie. */
+    /** « paris (auto) » ou « paris (injoignable : trafic direct) » ; null sans sortie choisie. */
     private fun exitLabel(st: org.json.JSONObject): String? {
-        if (st.strOrEmpty("exit_selected").isEmpty()) return null
+        val wanted = st.strOrEmpty("exit_selected").isNotEmpty() || st.optBoolean("exit_all") ||
+            (st.optJSONArray("exit_set")?.length() ?: 0) > 0
+        if (!wanted) return null
         val nodes = st.optJSONArray("exit_nodes")
         var name = "inconnue"
+        val mode = st.optString("exit_mode")
+        val active = ArrayList<String>()
         for (i in 0 until (nodes?.length() ?: 0)) {
             val n = nodes!!.getJSONObject(i)
-            if (n.optBoolean("selected")) name = n.optString("name")
+            if (n.optBoolean("elected")) active.add(n.optString("name"))
+            else if (name == "inconnue" && n.optBoolean("selected") && active.isEmpty()) name = n.optString("name")
         }
+        if (active.isNotEmpty()) name = if (mode == "repartition") active.joinToString(", ") else active[0]
+        val suffix = when (mode) { "auto" -> " (auto)"; "repartition" -> " (répartition)"; else -> "" }
         val down = !st.optBoolean("exit_route_on") && !st.optBoolean("exit_kill_switch")
-        return name + when {
+        return name + suffix + when {
             down -> " (injoignable : trafic direct)"
             st.optBoolean("exit_kill_switch") && !st.optBoolean("exit_route_on") -> " (injoignable : trafic bloqué)"
             else -> ""
@@ -664,10 +671,29 @@ class MainActivity : Activity() {
         // Nœud de sortie : tout le trafic de l'appareil passe par le nœud choisi (il voit ce trafic en clair).
         val dir = MeshVpnService.stateDir(this)
         val cur = MeshBridge.parse(MeshBridge.nativeExitState(dir))
-        val curId = cur.strOrEmpty("selected")
+        val curMode = cur.optString("mode", "fixe")
+        val curAll = cur.optBoolean("all", false)
+        val curNames = ArrayList<String>()
+        for (i in 0 until (cur.optJSONArray("names")?.length() ?: 0)) curNames.add(cur.optJSONArray("names")!!.getString(i))
+        val legacyId = cur.strOrEmpty("selected")
         box.addView(heading("Nœud de sortie"))
         val st = MeshBridge.parse(MeshBridge.nativeStatus())
         val nodes = st.optJSONArray("exit_nodes")
+        // Ancien choix par identifiant : retrouvé par son nom dans la liste.
+        if (curNames.isEmpty() && !curAll && legacyId.isNotEmpty()) {
+            for (i in 0 until (nodes?.length() ?: 0)) {
+                val n = nodes!!.getJSONObject(i)
+                if (n.optString("node_id") == legacyId) curNames.add(n.optString("name"))
+            }
+        }
+        // Clés des choix : "" aucun, "@auto", "@balance", "n:<nom>" une sortie précise.
+        val curKey = when {
+            curMode == "auto" && (curAll || curNames.isNotEmpty()) -> "@auto"
+            curMode == "repartition" && (curAll || curNames.isNotEmpty()) -> "@balance"
+            curNames.isNotEmpty() -> "n:" + curNames[0]
+            legacyId.isNotEmpty() -> "n:?"
+            else -> ""
+        }
         val ids = ArrayList<String>()
         val radios = android.widget.RadioGroup(this)
         fun radio(label: String, id: String, enabled: Boolean = true) {
@@ -679,20 +705,38 @@ class MainActivity : Activity() {
             }
             radios.addView(rb)
             ids.add(id)
-            if (id == curId) rb.isChecked = true
+            if (id == curKey) rb.isChecked = true
         }
         radio("Aucun (trafic direct)", "")
+        radio("Automatique (la plus rapide)", "@auto")
+        radio("Répartition de charge (par connexion)", "@balance")
+        val nodeNames = ArrayList<String>()
         for (i in 0 until (nodes?.length() ?: 0)) {
             val n = nodes!!.getJSONObject(i)
             val online = n.optBoolean("online")
             val path = when (n.optString("path")) { "relay" -> "relais"; "lan", "internet" -> "direct"; else -> "-" }
             val rtt = if (n.has("rtt_ms") && !n.isNull("rtt_ms")) " · ${n.optInt("rtt_ms")} ms" else ""
+            nodeNames.add(n.optString("name"))
             radio("${n.optString("name")}  ${n.optString("mesh_ip")}\n" +
-                (if (online) "en ligne" else "hors ligne") + " · $path$rtt", n.optString("node_id"))
+                (if (online) "en ligne" else "hors ligne") + " · $path$rtt", "n:" + n.optString("name"))
         }
         // Une sortie choisie mais absente de la liste (VPN arrêté, nœud disparu) reste affichée pour pouvoir la retirer.
-        if (curId.isNotEmpty() && !ids.contains(curId)) radio("Sortie choisie (${curId.take(8)}…)", curId, true)
+        if (curKey.startsWith("n:") && !ids.contains(curKey)) radio("Sortie choisie (${curKey.removePrefix("n:")})", curKey, true)
         box.addView(radios)
+        // Ensemble des sorties pour « Automatique » et « Répartition » : toutes cochées = toutes les sorties.
+        box.addView(TextView(this).apply {
+            text = "Sorties utilisées en mode automatique ou répartition :"
+            textSize = 12f
+        })
+        val setBoxes = ArrayList<CheckBox>()
+        for (nm in nodeNames) {
+            val cb = CheckBox(this).apply {
+                text = nm
+                isChecked = curAll || curNames.isEmpty() || curNames.contains(nm)
+            }
+            setBoxes.add(cb)
+            box.addView(cb)
+        }
         if (!MeshVpnService.running) {
             box.addView(TextView(this).apply {
                 text = "Connectez le VPN pour voir les nœuds de sortie disponibles."
@@ -728,12 +772,21 @@ class MainActivity : Activity() {
                 Settings.setDnsEnabled(this, dnsBox.isChecked)
                 Settings.setDnsSharedEnabled(this, dnsSharedBox.isChecked)
                 val checked = radios.indexOfChild(radios.findViewById(radios.checkedRadioButtonId))
-                val newId = ids.getOrElse(checked) { curId }
-                val changed = newId != curId || killBox.isChecked != cur.optBoolean("killSwitch", false) ||
-                    lanBox.isChecked != cur.optBoolean("allowLan", true)
-                if (changed) {
+                val newKey = ids.getOrElse(checked) { curKey }
+                val picked = nodeNames.filterIndexed { i, _ -> setBoxes[i].isChecked }
+                val allPicked = picked.size == nodeNames.size || picked.isEmpty()
+                val (choice, mode) = when {
+                    newKey == "" -> Pair("", "")
+                    newKey == "@auto" -> Pair(if (allPicked) "*" else picked.joinToString(","), "auto")
+                    newKey == "@balance" -> Pair(if (allPicked) "*" else picked.joinToString(","), "repartition")
+                    else -> Pair(newKey.removePrefix("n:"), "fixe")
+                }
+                val changed = newKey != curKey || killBox.isChecked != cur.optBoolean("killSwitch", false) ||
+                    lanBox.isChecked != cur.optBoolean("allowLan", true) ||
+                    ((newKey == "@auto" || newKey == "@balance") && choice != (if (curAll) "*" else curNames.joinToString(",")))
+                if (changed && newKey != "n:?") {
                     val r = MeshBridge.parse(
-                        MeshBridge.nativeExitSet(dir, newId, if (killBox.isChecked) 1 else 0, if (lanBox.isChecked) 1 else 0)
+                        MeshBridge.nativeExitChoice(dir, choice, mode, if (killBox.isChecked) 1 else 0, if (lanBox.isChecked) 1 else 0)
                     )
                     if (!r.optBoolean("ok")) {
                         toast("Sortie : ${r.optString("error", "échec")}")
