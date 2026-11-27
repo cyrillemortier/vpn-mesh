@@ -6,7 +6,7 @@
 | --- | --- |
 | Ce qui a changé, version par version | [CHANGELOG.md](CHANGELOG.md) |
 | Les décisions d'architecture | ADR [infra-0037](https://archi.priv.mortier.live/) (rust-mesh), infra-0038 (portail et relais par le tunnel), infra-0039 (réplicas, FROST, nom public par mesh), infra-0040 (fédération, Keycloak optionnel) |
-| Les protocoles et formats (v1 à v35) | [rust-mesh/docs/CONTRACTS.md](rust-mesh/docs/CONTRACTS.md) |
+| Les protocoles et formats (v1 à v36) | [rust-mesh/docs/CONTRACTS.md](rust-mesh/docs/CONTRACTS.md) |
 | Le journal technique (choix, tests, mesures) | [rust-mesh/PROGRESS.md](rust-mesh/PROGRESS.md) |
 | Toute la documentation | [rust-mesh/docs/README.md](rust-mesh/docs/README.md) |
 
@@ -41,7 +41,7 @@ Légende : ✅ fait et testé en vrai · 🟢 fait, testé seulement en automati
 | Enrôlement | `█████████░` 90 % | ✅ | codes 130 bits, QR, liens par mail, entrées `lan=` / `pub=`, inviter depuis Android, console locale (QR, rôles, révocation), rôles par défaut, fail fast | Bluetooth, royaume Keycloak dédié |
 | Joignabilité (NAT, relais) | `████████░░` 80 % | ✅ | relais WSS par le tunnel, amorçage d'un appareil neuf, perçage coordonné, underlay IPv6 double pile, diagnostic NAT, reprise du direct à recul exponentiel | retour en direct jamais observé en 4G (CGNAT) : à essayer sur deux Android (IPv6 d'abord) |
 | Résilience (Raft, FROST) | `██████░░░░` 60 % | 🟢 | Raft 3 réplicas **en mémoire** (option disque chiffré), promotion des votants par le quorum, contexte du mesh signé porté par chaque appareil, FROST 2 sur 3 et parts de secours en bibliothèque (tests automatisés seulement ; à 1 votant, Raft tourne en k3s) | déploiement à 3 votants, FROST branché à la signature de l'autorité (la clé complète est encore dans l'instantané), DKG par le mesh, `mesh frost backup-share`, `mesh recover`, rafraîchissement des parts |
-| Routage | `███████░░░` 70 % | ✅ | sous-réseau `192.168.60.0/24` ✅ ; nœud de sortie ✅ Linux et ✅ Android (testés le 25/11 par `homelab-k3s`) | DNS mesh, IPv6, Windows/macOS |
+| Routage | `█████████░` 90 % | ✅ | sous-réseau `192.168.60.0/24` ✅ ; nœud de sortie ✅ Linux et ✅ Android (testés le 25/11 par `homelab-k3s`), IPv6 par la sortie (NAT66, répartition, fédération) et client de sortie Windows/macOS 🟢 (contrats v36) | essais réels DNS mesh, IPv6 et Windows/macOS |
 | Clients | `███████░░░` 70 % | ✅ | Linux, Android (testé en 4G), k3s/Docker ; Windows en VM | macOS réel, optimisation Android en veille |
 | Livraison | `██████████` 100 % | ✅ | CI parallèle (z640 + gmktec), releases 4 OS, image Harbor, ArgoCD, APK signé par le keystore de Vaultwarden | — |
 | Capacités (fichiers, écran, SSH) | `████░░░░░░` 40 % | 🟡 | F0 (annonce des capacités, `node.toml`, `mesh share`) et F1 (fichiers : serveur sur l'IP mesh, CLI `mesh files`, écran Android) et F3 (SSH : annonce du port et de la clé d'hôte, filtre du plan de données, `mesh ssh`) et F4 (écran : annonce VNC/RDP, filtre générique des services protégés, `mesh screen`, bouton Android) en code (0.9.0), essais réels à faire | essais réels, écran d'Android (MediaProjection) |
@@ -53,7 +53,7 @@ xychart-beta
     title "Avancement par domaine (%)"
     x-axis ["Data plane", "Identité", "Enrôlement", "NAT/relais", "Résilience", "Routage", "Clients", "Livraison", "Capacités", "Fédération"]
     y-axis "%" 0 --> 100
-    bar [90, 100, 90, 80, 60, 70, 70, 90, 30, 0]
+    bar [90, 100, 90, 80, 60, 90, 70, 90, 30, 0]
 ```
 
 ---
@@ -98,11 +98,11 @@ xychart-beta
 | L6 | Mesh créé depuis l'application mobile (un votant, réglages du mesh dans l'app, invitation Wi-Fi / QR / Bluetooth depuis le téléphone autorité, sans URL publique ; contrats v27) | 🟡 code (0.9.0), essai tablette + OnePlus à faire ; reste : parts de secours FROST, invitation par un membre vers un téléphone autorité |
 | L7 | Enrôlement par Bluetooth LE (Android) : l'invitant annonce le lien, le nouvel appareil scanne et rejoint, code de vérification à 4 chiffres (contrats v19) | 🟡 code (0.7.0), essai entre deux appareils à faire |
 | L8 | DNS mesh (`<nom>.<suffixe>`, résolveur dans le moteur, activable par mesh et par appareil, contrats v20 ; DNS partagés annoncés par les nœuds, rôle `dns`, `*.priv.mortier.live` depuis un téléphone en 4G, contrats v25) | 🟡 code (0.7.0, DNS partagés 0.7.1), essai sur appareils à faire |
-| L9 | IPv6 dans le mesh (adresse ULA déduite du `mesh_id`, routage, AAAA, interface sur chaque OS, contrats v21) | 🟡 code (0.7.0), essai sur appareils à faire |
+| L9 | IPv6 dans le mesh (adresse ULA déduite du `mesh_id`, routage, AAAA, interface sur chaque OS, `mesh ipv6 on|off|status`, contrats v21/v36) | 🟡 code (0.7.0, CLI 0.9.3), essai sur appareils à faire |
 | L10 | Relais entre répliques d'autorité (un appareil en 4G accroché à une réplique joint les autres, contrats v26) | 🟡 code (0.8.0), essai 4G à faire, retirer le contournement GitOps `/relay` -> `rust-mesh-0` ensuite |
 | L11 | Sorties Internet multiples : choix par nom, élection (`auto`), répartition par flux, `mesh exit mode/status`, Android (contrats v26) | 🟡 code (0.8.0), essai à deux sorties à faire |
 | L12 | Purge des identités révoquées (`MESH_PRUNE_REVOKED_DAYS`, contrats v26) | 🟡 code (0.8.0) |
-| L9 (suite) | IPv6 vers Internet par le nœud de sortie (NAT66), nœud de sortie Windows/macOS | — |
+| L9 (suite) | IPv6 vers Internet par le nœud de sortie (NAT66, `::/0`, répartition de flux IPv6, sorties partagées et routes ULA des voisins en fédération) et client de sortie Windows/macOS (contrats v36) | 🟢 code et tests (0.9.3), essai réel à faire |
 | L9 | Data plane multi-cœurs (P1.3, ≥ 5 Gbit/s), lots Windows/macOS/Android | — |
 | L10 | Durcissement : fuzzing du protocole, tests de partition, SBOM, binaires signés, macOS testé sur un vrai Mac | — |
 

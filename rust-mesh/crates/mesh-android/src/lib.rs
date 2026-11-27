@@ -49,19 +49,24 @@ pub fn config_json(
 /// DNS par défaut d'une sortie qui n'en annonce pas : joints à travers le tunnel (jamais le résolveur du réseau local).
 pub const DEFAULT_EXIT_DNS: [&str; 2] = ["1.1.1.1", "9.9.9.9"];
 
-/// Bloc `exit` du JSON de configuration (Contrats v12) : ce que `VpnService.Builder` doit faire quand une sortie est
-/// choisie. `include` : routes à ajouter ; `exclude` : réseaux locaux à sortir du tunnel (`excludeRoute`, Android 13+) ;
-/// `complement` : routes équivalentes pour Android < 13 (tout 0.0.0.0/0 SAUF `exclude`). `keep` : réseaux qui doivent
-/// rester dans le tunnel même s'ils sont locaux (espace du mesh). IPv6 n'est pas porté : `blockV6` demande une route
-/// `::/0` dans le tunnel pour qu'il ne sorte pas en clair.
+/// Bloc `exit` du JSON de configuration (Contrats v12/v36) : ce que `VpnService.Builder` doit faire quand une sortie est
+/// choisie. `include` / `includeV6` : routes à ajouter ; `exclude` / `excludeV6` : réseaux locaux à sortir du tunnel
+/// (`excludeRoute`, Android 13+) ; `complement` : routes IPv4 équivalentes pour Android < 13 (tout 0.0.0.0/0 SAUF `exclude`).
+/// `keep` / `keep6` : réseaux qui doivent rester dans le tunnel même s'ils sont locaux (espace du mesh).
 pub fn exit_json(sel: &mesh_dataplane::ExitSelection, keep: &[ipnet::Ipv4Net]) -> Option<serde_json::Value> {
+    exit_json_with_v6(sel, keep, &[])
+}
+
+pub fn exit_json_with_v6(sel: &mesh_dataplane::ExitSelection, keep: &[ipnet::Ipv4Net], keep6: &[ipnet::Ipv6Net]) -> Option<serde_json::Value> {
     use mesh_dataplane::exit;
     if !sel.wanted() {
         return None;
     }
     let exclude = exit::lan_exclusions(sel.allow_lan, keep);
+    let exclude6 = exit::lan_exclusions6(sel.allow_lan, keep6);
     let complement = if exclude.is_empty() { Vec::new() } else { exit::complement(&exclude) };
     let strs = |v: &[ipnet::Ipv4Net]| v.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    let strs6 = |v: &[ipnet::Ipv6Net]| v.iter().map(|n| n.to_string()).collect::<Vec<_>>();
     Some(serde_json::json!({
         "selected": sel.node.map(|n| n.to_string()).unwrap_or_else(|| if sel.all { "*".to_string() } else { sel.names.join(",") }),
         "mode": sel.mode.as_str(),
@@ -69,6 +74,8 @@ pub fn exit_json(sel: &mesh_dataplane::ExitSelection, keep: &[ipnet::Ipv4Net]) -
         "killSwitch": sel.kill_switch,
         "include": [exit::default_net().to_string()],
         "exclude": strs(&exclude),
+        "includeV6": [exit::default_net6().to_string()],
+        "excludeV6": strs6(&exclude6),
         "complement": strs(&complement),
         "dns": DEFAULT_EXIT_DNS,
         "blockV6": true,
@@ -120,7 +127,7 @@ fn op_config(dir: &Path) -> anyhow::Result<String> {
         &[space.to_string()],
         node.config.listen_port,
     ))?;
-    if let Some(x) = exit_json(&node.exit_selection(), &[space]) {
+    if let Some(x) = exit_json_with_v6(&node.exit_selection(), &[space], &[mesh_core::ipv6::mesh_prefix(&node.mesh.mesh_id)]) {
         v["exit"] = x;
     }
     v["meshDns"] = mesh_dns_json(&node.dns_config());
@@ -1403,7 +1410,15 @@ mod tests {
         // sans allow_lan : tout dans le tunnel, rien à exclure ni à compléter
         let v = exit_json(&mesh_dataplane::ExitSelection { allow_lan: false, ..sel.clone() }, &[space]).unwrap();
         assert!(v["exclude"].as_array().unwrap().is_empty() && v["complement"].as_array().unwrap().is_empty());
+        assert!(v["excludeV6"].as_array().unwrap().is_empty());
         assert_eq!(v["dns"][0], "1.1.1.1");
+        // Contrats v36 : includeV6: ["::/0"] et excludeV6 exclut fe80::/10 et scinde fc00::/7 autour du /48 ULA du mesh
+        let ula = mesh_core::ipv6::mesh_prefix(&mesh_core::MeshId([4; 16]));
+        let v = exit_json_with_v6(&sel, &[space], &[ula]).unwrap();
+        assert_eq!(v["includeV6"][0], "::/0");
+        let ex6: Vec<ipnet::Ipv6Net> = v["excludeV6"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().parse().unwrap()).collect();
+        assert!(ex6.contains(&"fe80::/10".parse().unwrap()));
+        assert!(!ex6.contains(&"fc00::/7".parse().unwrap()) && !ex6.iter().any(|n| n.contains(&ula.addr())), "fc00::/7 scindé autour du /48 ULA");
     }
 
     #[test]

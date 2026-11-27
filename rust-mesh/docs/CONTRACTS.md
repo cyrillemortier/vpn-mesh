@@ -1566,3 +1566,42 @@ Septième étape de la fédération ([infra-0040](https://archi.priv.mortier.liv
 - Android reste mono-mesh (v31) : pas d'exécution de l'ordre ni de notification « Votre réseau migre vers X » ; limite assumée. macOS et Windows : même code, non essayés.
 - Un nœud antérieur à la v35 ignore l'ordre ; un contexte sans ordre se décode comme avant. Pas d'affichage de l'état de migration dans `mesh meshes` (journal du démon et `migration.toml` seulement).
 - Tests : `mesh-crypto` (`verify_migration_order` : échéance, accord absent, révoqué, pas encore valide, empreinte différente, lien sans empreinte, autre clé d'autorité, accord falsifié, mesh lui-même, échéance trop lointaine ; rapports : falsifié, autre clé, autre nœud, mauvaise autorité) ; `mesh-node::migration` (ordre diffusé dans le contexte et vérifié par un nœud, lancement refusé sans accord ou avec une autre empreinte, numéros non réutilisables, refus après révocation ou échéance, `allow_migration`, serveur et autorité, état remonté, rejeu, falsification, nœud révoqué) ; `mesh-daemon::fleet` (rejoint puis quitte, rejoint sans quitter, refus par configuration, adhésion échouée : l'ancien mesh est gardé ; adhésion simulée, sans moteur) ; `mesh-web` (campagne : bornes, usage par appareil, console de A et de B, rapports signés au portail public, refus 403).
+
+# Contrats v36 : IPv6 vers Internet par le nœud de sortie (NAT66), fédération IPv6 et client de sortie Windows/macOS
+
+Lève les limites de la v12 et de la v21 (`L9 suite`) : un nœud de sortie Internet relaie aussi le trafic IPv6 de ses clients (NAT66), y compris en répartition de charge et à travers un accord de fédération ; les préfixes ULA `/64` des meshes voisins fédérés sont routés dans le système ; les clients Windows et macOS peuvent choisir une sortie Internet ; la CLI offre `mesh ipv6 on|off|status`. Aucun changement de format incompatible : `ExitOffer.v6` existait dès la v12 (`serde(default)`), et les nouveaux champs de statut et d'IPC sont `serde(default)`.
+
+## A. Offre et annonce de sortie IPv6 (NAT66)
+
+- **Offre locale** (`mesh_node::LoadedNode::exit_offer`) : quand l'offre de sortie est activée (`exit_offer` / `MESH_EXIT_NODE=on`), `ExitOffer.v6` vaut désormais `true` par défaut dès que l'IPv6 du nœud est actif (`ipv6 = true` dans `node.toml`). Désactivable par `exit_v6 = false` dans `node.toml`, `MESH_EXIT_IPV6=on|off` (prioritaire), ou `mesh exit offer on --no-v6` (`--v6` pour réactiver ; IPC `Request::ExitOffer { on, dns, v6 }`). Si l'IPv6 de l'interface échoue au démarrage du démon (`!ipv6_ok`), le démon force `exit_offer.v6 = false`.
+- **Réception** (`mesh_dataplane::exit::accept_offer`) : retient `v6: o.v6` lorsque le certificat vérifié du pair porte le rôle `exit` et `o.v4` est vrai.
+- **NAT66 côté sortie (Linux)** (`mesh_platform::linux::enable_subnet_router`) : en mode `exit = true`, active en sus `/proc/sys/net/ipv6/conf/all/forwarding = 1` (tolérant si IPv6 absent ou `/proc/sys` en lecture seule : avertissement sans faire échouer l'IPv4 ; restauré au `Drop` de `ForwardingGuard`). La table nftables `table inet rust_mesh` (`iifname "<if>" oifname != "<if>" masquerade`) étant de famille `inet`, la règle unique assure à la fois le NAT44 et le NAT66 (masquerade de l'adresse ULA du client par l'IPv6 sortante du nœud de sortie).
+
+## B. Table de routage IPv6, répartition de flux et anti-usurpation
+
+- **Moteur (`RouteTable` et `DataTable`)** :
+  - Priorité 1 : adresse `/128` exacte d'un pair du mesh ou d'un pair fédéré (`v6: HashMap<Ipv6Addr, _>`).
+  - Garde ULA et adresses locales : toute destination appartenant au préfixe ULA `/48` du mesh local ou d'un mesh voisin fédéré (`v6_local`), ou non publique (`!fedlink::is_public_v6`), qui ne correspond pas à un pair `/128` connu est **abandonnée** (`None`), jamais envoyée vers la sortie Internet.
+  - Route par défaut `::/0` (`v6_default`) : portée par les sorties actives (`exit_active`) qui annoncent `v6: true` lorsque l'IPv6 local est actif. Avec plusieurs sorties IPv6 actives (`ExitMode::Balance`), `lookup6_flow` / `DataTable::lookup6_flow` (chemin rapide Linux compris) départage par le hachage 5-uplet IPv6 (`exit::flow_hash` + `exit::pick_flow`).
+- **Anti-usurpation IPv6 au retour (`WriteToTunnelV6`)** :
+  - Pair ordinaire (ou sortie IPv4 seule) : seule source admise `sip == peer_ip6`.
+  - Sortie IPv6 active (`v6_exit = true`) : accepte en outre les sources publiques (`fedlink::is_public_v6(sip)`) hors des préfixes ULA `v6_local` (une sortie ne peut jamais usurper l'adresse ULA d'un autre nœud du mesh).
+
+## C. Fédération IPv6 : sorties partagées et routes ULA des voisins
+
+- **Filtre de sortie partagée (`fedlink::Policy::denies`, `is_public_v6`)** : `is_public_v6` n'accepte que `2000::/3` hors documentation `2001:db8::/32`. Sur un nœud exportant ses sorties (`exit_ok` et `own_ip6.is_some()`), un paquet IPv6 d'un pair étranger vers une destination `is_public_v6` est autorisé ; toute destination dans `own_ula` autre que `own_ip6` (ou non publique) reste refusée. Un DNS IPv6 public annoncé par une sortie partagée est conservé.
+- **Routes système des meshes voisins (`RouteSink::set_routes6`)** : dès qu'au moins un pair étranger d'un mesh voisin est accepté et que l'IPv6 est actif, le moteur publie le sous-réseau `/64` ULA du voisin (`mesh_core::ipv6::mesh_subnet(&l.peer.ula_prefix)`) via `RouteSink::set_routes6` (`ip -6 route` dans la table 5274 sous Linux, `netsh interface ipv6` sous Windows, `route -n add -inet6` sous macOS), retiré à la coupure de l'accord ou à l'arrêt.
+
+## D. Routes système de sortie IPv6 et client de sortie Windows/macOS
+
+- **`ExitRouting.v6`** : vrai quand `default_route` est actif, l'IPv6 local est actif et au moins une sortie de `exit_active` annonce `v6: true`.
+- **Linux (`exit_route_cmds`, `exit_apply`)** : dans la table `5274`, pose `ip -6 route replace default dev <if> table 5274` si `v6` est vrai, ou `ip -6 route replace unreachable default table 5274` si `v6` est faux (bloque l'IPv6 Internet pour éviter toute fuite en clair quand la sortie est IPv4 seule ou en kill switch sans sortie IPv6). Bascule proprement lors d'un changement `prev.v6 != new.v6`.
+- **Android (`exit_json_with_v6`, `MeshVpnService.kt`)** : `exit` inclut `includeV6: ["::/0"]` et `excludeV6` (`exit::lan_exclusions6` : `fe80::/10`, `ff00::/8`, et `fc00::/7` scindé autour du `/48` ULA du mesh quand `allow_lan` est vrai, appliqué par `excludeRoute` sur Android 13+).
+- **Client de sortie Windows et macOS (`mesh_platform::exit_client_supported`, `ipv6::client_exit_cmds`)** : `mesh exit use` est désormais autorisé sous Windows et macOS (offrir une sortie reste réservé à Linux). Les routes par défaut recouvrent la passerelle sans la supprimer : `0.0.0.0/1` et `128.0.0.0/1` en IPv4, et `::/1` + `8000::/1` en IPv6 quand `v6` est vrai (`netsh interface ipv4/ipv6` avec `metric=0` sous Windows, `route -n add/delete -net/-inet6` sous macOS).
+
+## E. CLI `mesh ipv6` et affichage
+
+- **CLI** : `mesh ipv6 on|off|status [--json]` (IPC `Request::Ipv6 { on }`, persiste `ipv6` dans `node.toml` et redémarre le moteur) ; `mesh exit offer on|off [--dns IP] [--v6|--no-v6]`.
+- **Statut** : `Status.exit_offering_v6`, `Status.exit_route_v6`, `ExitNodeStatus.v6` (et `StatusDto` de `/api/status`) ; affichés dans `mesh status`, `mesh exit list`, `mesh exit status`, la page de statut, la console et Android.
+- **Tests** : `mesh-dataplane` (`exit::tests::exclusions_ipv6_du_reseau_local`, `routing::tests::sortie_ipv6_par_defaut_et_repartition_par_flux`, `fedlink::tests`, `state::tests::exit_ipv6_route_et_retour_internet`), `mesh-platform` (`linux::tests`, `ipv6::tests::commandes_route6_par_os`, `commandes_sortie_cliente_par_os`), `mesh-node` (`set_ipv6`, `set_exit_offer_v6`), `mesh-agent` (`cli_ipv6_et_exit_offer_v6`), `mesh-android` (`exit_json_with_v6`).
+

@@ -931,9 +931,10 @@ class MainActivity : Activity() {
             else if (name == "inconnue" && n.optBoolean("selected") && active.isEmpty()) name = n.optString("name")
         }
         if (active.isNotEmpty()) name = if (mode == "repartition") active.joinToString(", ") else active[0]
+        val v6 = if (st.optBoolean("exit_route_v6")) " (IPv4+IPv6)" else ""
         val suffix = when (mode) { "auto" -> " (auto)"; "repartition" -> " (répartition)"; else -> "" }
         val down = !st.optBoolean("exit_route_on") && !st.optBoolean("exit_kill_switch")
-        return name + suffix + when {
+        return name + v6 + suffix + when {
             down -> " (injoignable : trafic direct)"
             st.optBoolean("exit_kill_switch") && !st.optBoolean("exit_route_on") -> " (injoignable : trafic bloqué)"
             else -> ""
@@ -1042,9 +1043,10 @@ class MainActivity : Activity() {
             val online = n.optBoolean("online")
             val path = when (n.optString("path")) { "relay" -> "relais"; "lan", "internet" -> "direct"; else -> "-" }
             val rtt = if (n.has("rtt_ms") && !n.isNull("rtt_ms")) " · ${n.optInt("rtt_ms")} ms" else ""
+            val v6 = if (n.optBoolean("v6")) " · IPv4+IPv6" else ""
             nodeNames.add(n.optString("name"))
             radio("${n.optString("name")}  ${n.optString("mesh_ip")}\n" +
-                (if (online) "en ligne" else "hors ligne") + " · $path$rtt", "n:" + n.optString("name"))
+                (if (online) "en ligne" else "hors ligne") + " · $path$rtt$v6", "n:" + n.optString("name"))
         }
         // Une sortie choisie mais absente de la liste (VPN arrêté, nœud disparu) reste affichée pour pouvoir la retirer.
         if (curKey.startsWith("n:") && !ids.contains(curKey)) radio("Sortie choisie (${curKey.removePrefix("n:")})", curKey, true)

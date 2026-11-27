@@ -141,7 +141,7 @@ fn tx_loop(
                             let _ = ev.try_send(Event::Dns(pkt.to_vec()));
                             continue;
                         }
-                        table.lookup6(dst)
+                        table.lookup6_flow(dst, || crate::exit::flow_hash(pkt))
                     }
                     _ => continue,
                 };
@@ -266,8 +266,8 @@ impl Rx<'_> {
                 }
                 TunnResult::WriteToTunnelV6(p, sip) => {
                     authed = Some(pi);
-                    // Anti-usurpation IPv6 (Contrats v21) : seule source admise, l'IPv6 déduite du certificat du pair.
-                    if table.peers[pi].ip6 == Some(sip) && !table.service_denied(pi, p) {
+                    // Anti-usurpation IPv6 (Contrats v21/v36) : l'IPv6 déduite du certificat du pair, ou une source publique d'une sortie IPv6 active.
+                    if table.ip6_allowed(pi, sip) && !table.service_denied(pi, p) {
                         let m = p.len();
                         table.peers[pi].shared.count_rx_pkt();
                         self.outs[kk].truncate(OFF + m);

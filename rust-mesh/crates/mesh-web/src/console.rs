@@ -107,12 +107,14 @@ async fn overview(State(st): State<ConsoleState>, ConnectInfo(peer): ConnectInfo
             let id = n.node_id.to_string();
             let peer = status.as_ref().and_then(|s| s.peers.iter().find(|q| q.node_id == id));
             let is_self = status.as_ref().is_some_and(|s| s.node_id == id);
+            let exit_v6 = status.as_ref().and_then(|s| s.exit_nodes.iter().find(|x| x.node_id == id).map(|x| x.v6));
             json!({ "node_id": id, "name": n.name, "mesh_ip": n.mesh_ip, "serial": n.serial, "expires_at": n.expires_at,
                     "revoked": n.revoked, "owner": n.owner, "roles": n.roles, "is_self": is_self,
                     "online": is_self || peer.is_some_and(|q| !q.offline && q.last_handshake_secs.is_some_and(|s| s < 180)),
                     "path": peer.map(|q| q.path.clone()), "rtt_ms": peer.and_then(|q| q.rtt_ms),
                     "last_handshake_secs": peer.and_then(|q| q.last_handshake_secs), "endpoint": peer.and_then(|q| q.endpoint.clone()), "nat_type": if is_self { status.as_ref().map(|s| s.nat_type) } else { peer.map(|q| q.nat_type) },
                     "rx_bytes": peer.map(|q| q.rx_bytes), "tx_bytes": peer.map(|q| q.tx_bytes),
+                    "exit_v6": exit_v6,
                     "ssh_port": if is_self { status.as_ref().and_then(|s| s.ssh_port) } else { peer.and_then(|q| q.ssh_port) },
                     "screen_proto": if is_self { status.as_ref().and_then(|s| s.screen_proto.clone()) } else { peer.and_then(|q| q.screen_proto.clone()) },
                     "capabilities": if is_self { status.as_ref().map(|s| s.capabilities.clone()) } else { peer.map(|q| q.capabilities.clone()) }.unwrap_or_default() })

@@ -92,7 +92,11 @@ pub struct StatusDto {
     #[serde(default)]
     pub exit_elected: Option<String>,
     pub exit_offering: bool,
+    #[serde(default)]
+    pub exit_offering_v6: bool,
     pub exit_route_on: bool,
+    #[serde(default)]
+    pub exit_route_v6: bool,
     pub exit_kill_switch: bool,
     pub exit_allow_lan: bool,
     /// DNS partagés (Contrats v25) : reçus des pairs (`used` : celui qui est interrogé), annoncés par ce nœud, utilisation activée.
@@ -138,7 +142,9 @@ pub fn to_dto(s: &Status) -> StatusDto {
         exit_all: s.exit_all,
         exit_elected: s.exit_elected.clone(),
         exit_offering: s.exit_offering,
+        exit_offering_v6: s.exit_offering_v6,
         exit_route_on: s.exit_route_on,
+        exit_route_v6: s.exit_route_v6,
         exit_kill_switch: s.exit_kill_switch,
         exit_allow_lan: s.exit_allow_lan,
         dns_shared: s.dns_shared.clone(),

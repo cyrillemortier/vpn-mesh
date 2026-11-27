@@ -109,6 +109,9 @@ pub struct NodeConfig {
     /// Ce nœud offre une sortie Internet (opt-in local ; `MESH_EXIT_NODE=on|off` l'emporte). Exige le rôle `exit`.
     #[serde(default)]
     pub exit_offer: bool,
+    /// L'offre de sortie de ce nœud inclut l'IPv6 (NAT66, Contrats v36 ; `MESH_EXIT_IPV6=on|off` l'emporte, défaut oui si `ipv6` est actif).
+    #[serde(default = "default_true")]
+    pub exit_v6: bool,
     /// Résolveur DNS annoncé aux clients de la sortie (`MESH_EXIT_DNS` l'emporte).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_dns: Option<String>,
@@ -396,6 +399,7 @@ fn ensure_node_config(dir: &Path, name: &str, port: u16) -> Result<NodeConfig> {
             exit_kill_switch: false,
             exit_allow_lan: true,
             exit_offer: false,
+            exit_v6: true,
             exit_dns: None,
             dns: true,
             dns_suffix: None,
@@ -1550,6 +1554,18 @@ pub fn set_exit_offer(dir: &Path, on: bool, dns: Option<Option<std::net::IpAddr>
     Ok(())
 }
 
+/// Active ou coupe l'IPv6 (NAT66) dans l'offre de sortie de ce nœud (`node.toml` `exit_v6`, Contrats v36).
+pub fn set_exit_offer_v6(dir: &Path, v6: bool) -> Result<()> {
+    update_node_config(dir, |c| c.exit_v6 = v6)?;
+    Ok(())
+}
+
+/// Active ou coupe l'IPv6 dans le mesh sur cet appareil (`node.toml` `ipv6`, Contrats v21/v36).
+pub fn set_ipv6(dir: &Path, on: bool) -> Result<()> {
+    update_node_config(dir, |c| c.ipv6 = on)?;
+    Ok(())
+}
+
 /// Active ou coupe le partage de fichiers (`node.toml` `[capabilities]`, Contrats v28). `share_dir` : dossier choisi (chemin absolu),
 /// `allow` : remplace la liste d'accès élargi, `write` : suppression distante. Pris en compte au prochain démarrage du moteur.
 pub fn set_files_share(dir: &Path, on: bool, share_dir: Option<String>, allow: Option<Vec<String>>, write: Option<bool>) -> Result<CapabilitiesConfig> {
@@ -2114,7 +2130,8 @@ impl LoadedNode {
         }
     }
 
-    /// Offre de sortie locale : `MESH_EXIT_NODE=on|off` l'emporte sur `node.toml` ; DNS : `MESH_EXIT_DNS`, sinon `exit_dns`.
+    /// Offre de sortie locale : `MESH_EXIT_NODE=on|off` l'emporte sur `node.toml` ; IPv6 : `MESH_EXIT_IPV6=on|off`, sinon `exit_v6`
+    /// (exige `ipv6 = true`) ; DNS : `MESH_EXIT_DNS`, sinon `exit_dns`.
     /// Ne tient PAS compte du rôle (le démon et le moteur le vérifient dans le certificat).
     pub fn exit_offer(&self) -> Option<mesh_dataplane::ExitOffer> {
         let on = match std::env::var("MESH_EXIT_NODE").ok().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
@@ -2122,9 +2139,15 @@ impl LoadedNode {
             Some("off" | "0" | "false" | "no") => false,
             _ => self.config.exit_offer,
         };
+        let v6_env = match std::env::var("MESH_EXIT_IPV6").ok().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("on" | "1" | "true" | "yes") => Some(true),
+            Some("off" | "0" | "false" | "no") => Some(false),
+            _ => None,
+        };
+        let v6 = self.config.ipv6 && v6_env.unwrap_or(self.config.exit_v6);
         on.then(|| mesh_dataplane::ExitOffer {
             v4: true,
-            v6: false,
+            v6,
             dns: std::env::var("MESH_EXIT_DNS")
                 .ok()
                 .filter(|s| !s.trim().is_empty())
@@ -3268,7 +3291,7 @@ mod tests {
         assert!(load(&b).unwrap().exit_offer().is_none());
         set_exit_offer(&b, true, Some(Some("9.9.9.9".parse().unwrap()))).unwrap();
         let o = load(&b).unwrap().exit_offer().unwrap();
-        assert!(o.v4 && !o.v6);
+        assert!(o.v4 && o.v6);
         assert_eq!(o.dns, Some("9.9.9.9".parse().unwrap()));
         set_exit_offer(&b, false, None).unwrap();
         assert!(load(&b).unwrap().exit_offer().is_none());
@@ -3478,5 +3501,18 @@ mod tests {
         let legacy: String = text.lines().filter(|l| !l.starts_with("ipv6")).map(|l| format!("{l}\n")).collect();
         std::fs::write(b.join(NODE_FILE), legacy).unwrap();
         assert!(load(&b).unwrap().config.ipv6);
+
+        // Contrats v36 : set_ipv6, set_exit_offer_v6, et exit_offer().unwrap().v6 suit ipv6 && exit_v6
+        set_exit_offer(&b, true, None).unwrap();
+        assert!(load(&b).unwrap().exit_offer().unwrap().v6);
+        set_exit_offer_v6(&b, false).unwrap();
+        assert!(!load(&b).unwrap().exit_offer().unwrap().v6);
+        set_exit_offer_v6(&b, true).unwrap();
+        assert!(load(&b).unwrap().exit_offer().unwrap().v6);
+        set_ipv6(&b, false).unwrap();
+        assert!(!load(&b).unwrap().config.ipv6);
+        assert!(!load(&b).unwrap().exit_offer().unwrap().v6, "IPv6 coupé : la sortie n'annonce pas v6");
+        set_ipv6(&b, true).unwrap();
+        assert!(load(&b).unwrap().exit_offer().unwrap().v6);
     }
 }

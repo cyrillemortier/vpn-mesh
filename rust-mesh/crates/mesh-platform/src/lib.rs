@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Mutex;
 
-use ipnet::Ipv4Net;
+use ipnet::{Ipv4Net, Ipv6Net};
 use mesh_dataplane::{ExitRouting, RouteSink};
 
 pub mod dns;
@@ -48,6 +48,12 @@ mod os {
         true
     }
     pub fn del_route(_: &str, _: u32, _: Ipv4Net) -> bool {
+        true
+    }
+    pub fn add_route6(_: &str, _: u32, _: Ipv6Net) -> bool {
+        true
+    }
+    pub fn del_route6(_: &str, _: u32, _: Ipv6Net) -> bool {
         true
     }
     pub fn enable_subnet_router(_: &str, _: Ipv4Net, _: &[Ipv4Net], _: bool) -> anyhow::Result<ForwardingGuard> {
@@ -156,10 +162,15 @@ pub fn bind_udp(port: u16) -> anyhow::Result<std::net::UdpSocket> {
     Ok(s.into())
 }
 
-/// Un nœud peut-il offrir une sortie Internet (ip_forward + NAT) et un client en choisir une sur cet OS ?
-/// Linux seulement pour l'instant (Android : le client est géré par `VpnService`, voir l'application).
+/// Un nœud peut-il offrir une sortie Internet (ip_forward + NAT44/NAT66) sur cet OS ?
+/// Linux seulement.
 pub fn exit_supported() -> bool {
     cfg!(target_os = "linux")
+}
+
+/// Un client peut-il choisir une sortie Internet sur cet OS ? Linux, Windows et macOS (Android : géré par `VpnService`).
+pub fn exit_client_supported() -> bool {
+    cfg!(any(target_os = "linux", target_os = "macos", windows))
 }
 
 /// Fait contourner le tunnel à un socket sortant du démon (relais WSS) : `SO_MARK` sous Linux, sinon sans effet.
@@ -198,10 +209,10 @@ pub(crate) fn run_cmd(prog: &str, args: &[&str]) -> bool {
 }
 
 /// Diff pur : (à ajouter, à supprimer) pour passer de `current` à `wanted`.
-pub(crate) fn diff_routes(
-    current: &BTreeSet<Ipv4Net>,
-    wanted: &BTreeSet<Ipv4Net>,
-) -> (Vec<Ipv4Net>, Vec<Ipv4Net>) {
+pub(crate) fn diff_routes<T: Ord + Copy>(
+    current: &BTreeSet<T>,
+    wanted: &BTreeSet<T>,
+) -> (Vec<T>, Vec<T>) {
     (
         wanted.difference(current).copied().collect(),
         current.difference(wanted).copied().collect(),
@@ -213,13 +224,21 @@ pub struct SystemRoutes {
     ifname: String,
     if_index: u32,
     routes: Mutex<BTreeSet<Ipv4Net>>,
+    routes6: Mutex<BTreeSet<Ipv6Net>>,
     exit: Mutex<ExitRouting>,
     mesh_dns: Mutex<Option<MeshDns>>,
 }
 
 impl SystemRoutes {
     pub fn new(ifname: String, if_index: u32) -> Self {
-        Self { ifname, if_index, routes: Mutex::new(BTreeSet::new()), exit: Mutex::new(ExitRouting::default()), mesh_dns: Mutex::new(None) }
+        Self {
+            ifname,
+            if_index,
+            routes: Mutex::new(BTreeSet::new()),
+            routes6: Mutex::new(BTreeSet::new()),
+            exit: Mutex::new(ExitRouting::default()),
+            mesh_dns: Mutex::new(None),
+        }
     }
 
     /// Installe le DNS du mesh (Contrats v20) sur le système ; retiré au Drop. Sous Linux il se compose avec la DNS
@@ -266,6 +285,21 @@ impl RouteSink for SystemRoutes {
             }
         }
     }
+
+    fn set_routes6(&self, routes: &[Ipv6Net]) {
+        let wanted: BTreeSet<Ipv6Net> = routes.iter().copied().collect();
+        let mut cur = self.routes6.lock().unwrap_or_else(|e| e.into_inner());
+        let (add, del) = diff_routes(&cur, &wanted);
+        for n in del {
+            os::del_route6(&self.ifname, self.if_index, n);
+            cur.remove(&n);
+        }
+        for n in add {
+            if os::add_route6(&self.ifname, self.if_index, n) {
+                cur.insert(n);
+            }
+        }
+    }
 }
 
 impl SystemRoutes {
@@ -276,7 +310,9 @@ impl SystemRoutes {
         }
         #[cfg(target_os = "linux")]
         os::exit_apply(&self.ifname, &cur, routing, self.mesh_dns.lock().unwrap_or_else(|e| e.into_inner()).as_ref());
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(any(target_os = "macos", windows))]
+        os::exit_apply(&self.ifname, self.if_index, &cur, routing);
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         if routing.default_route {
             tracing::warn!("sortie Internet : non pris en charge sur cet OS");
         }
@@ -294,6 +330,10 @@ impl Drop for SystemRoutes {
         for n in std::mem::take(cur) {
             os::del_route(&self.ifname, self.if_index, n);
         }
+        let cur6 = self.routes6.get_mut().unwrap_or_else(|e| e.into_inner());
+        for n in std::mem::take(cur6) {
+            os::del_route6(&self.ifname, self.if_index, n);
+        }
     }
 }
 
@@ -301,6 +341,8 @@ impl Drop for SystemRoutes {
 pub struct ForwardingGuard {
     #[cfg(target_os = "linux")]
     pub(crate) prev_ip_forward: Option<String>,
+    #[cfg(target_os = "linux")]
+    pub(crate) prev_ip6_forward: Option<String>,
     #[cfg(not(target_os = "linux"))]
     pub(crate) _private: (),
 }

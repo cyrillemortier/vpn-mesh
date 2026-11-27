@@ -150,6 +150,8 @@ pub trait Admission: Send + Sync + 'static {
 pub trait RouteSink: Send + Sync + 'static {
     /// Ensemble complet des sous-réseaux joignables via le mesh.
     fn set_routes(&self, routes: &[ipnet::Ipv4Net]);
+    /// Sous-réseaux IPv6 joignables via le mesh (préfixes ULA /64 des meshes voisins fédérés, Contrats v36).
+    fn set_routes6(&self, _routes: &[ipnet::Ipv6Net]) {}
     /// Route par défaut et DNS de la sortie choisie (Contrats v12). Par défaut : sans effet (Android : Kotlin).
     fn set_exit(&self, _routing: &ExitRouting) {}
     /// Domaines des DNS partagés des pairs utilisés par ce moteur (Contrats v25), ensemble complet, trié ; appelé quand il change.

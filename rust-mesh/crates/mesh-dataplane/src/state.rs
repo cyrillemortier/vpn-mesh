@@ -108,6 +108,7 @@ pub struct State {
     last_ts: u64,
     sink: Arc<dyn RouteSink>,
     sink_routes: Option<Vec<Ipv4Net>>,
+    sink_routes6: Option<Vec<Ipv6Net>>,
     admission: Option<Arc<dyn crate::Admission>>,
     /// Signataire des réponses d'autorité (clé d'autorité d'une réplique, sinon l'identité du nœud).
     signer: Arc<mesh_crypto::DeviceIdentity>,
@@ -345,6 +346,7 @@ impl State {
             last_ts: 0,
             sink,
             sink_routes: None,
+            sink_routes6: None,
             signer,
             admission: cfg.admission,
             join_limits: HashMap::new(),
@@ -786,7 +788,7 @@ impl State {
         }
         let found = match dst {
             IpAddr::V4(d) => self.table.lookup_flow(d, || exit::flow_hash(pkt)),
-            IpAddr::V6(d) => self.table.lookup6(d),
+            IpAddr::V6(d) => self.table.lookup6_flow(d, || exit::flow_hash(pkt)),
         };
         let Some(id) = found else {
             debug!(%dst, "pas de route");
@@ -1038,6 +1040,9 @@ impl State {
             Some(f) => f.ip6,
             None => self.ip6_of(p.cert.mesh_ip),
         });
+        let v6_exit_ok = self.ip6.is_some()
+            && self.exit_active.contains(&id)
+            && self.peers.get(&id).and_then(|p| p.exit.as_ref()).is_some_and(|o| o.v6);
         let guard = self.guard;
         let Some(peer) = self.peers.get_mut(&id) else { return };
         let ip = src.ip();
@@ -1081,9 +1086,10 @@ impl State {
                 }
                 TunnResult::WriteToTunnelV6(pkt, sip) => {
                     authed = true;
-                    // Anti-usurpation IPv6 (Contrats v21) : la seule source admise est l'IPv6 déduite du certificat du pair
-                    // (les routes annoncées restent IPv4) ; IPv6 coupé : paquet ignoré.
-                    if peer_ip6 != Some(sip) {
+                    // Anti-usurpation IPv6 (Contrats v21/v36) : l'IPv6 déduite du certificat du pair, ou une source publique
+                    // renvoyée par une sortie IPv6 active ; IPv6 coupé : paquet ignoré.
+                    let src_ok = peer_ip6 == Some(sip) || (v6_exit_ok && crate::fedlink::is_public_v6(sip));
+                    if !src_ok {
                         debug!(peer = %id.short(), %sip, "source IPv6 usurpée, paquet rejeté");
                     } else if peer.foreign.as_ref().is_some_and(|f| f.policy.denies(pkt)) {
                         debug!(peer = %id.short(), %sip, "pair étranger : destination non exportée par l'accord, paquet abandonné");
@@ -1637,6 +1643,7 @@ impl State {
                 }
                 p.exit = offer;
                 self.refresh_routes();
+                self.update_exit(now);
             }
         }
 
@@ -2145,7 +2152,10 @@ impl State {
         if let Some(p) = self.peers.get_mut(&sender) {
             let mut offer = if link.exports_in.exits { exit::accept_offer(&p.cert, hello.exit.as_ref()) } else { None };
             if let Some(o) = offer.as_mut()
-                && o.dns.is_some_and(|d| !matches!(d, IpAddr::V4(a) if crate::fedlink::is_public_v4(a)))
+                && o.dns.is_some_and(|d| {
+                    !matches!(d, IpAddr::V4(a) if crate::fedlink::is_public_v4(a))
+                        && !matches!(d, IpAddr::V6(a) if crate::fedlink::is_public_v6(a))
+                })
             {
                 o.dns = None; // un résolveur privé du voisin n'est pas joignable (et n'a pas à l'être) : DNS par défaut
             }
@@ -2340,7 +2350,22 @@ impl State {
         ports[crate::services::SVC_SCREEN] = screen.as_ref().map_or(0, |s| s.port);
         self.guard = (ports != [0; crate::services::SVC_COUNT]).then(|| crate::services::ServiceGuard { ports, ip4: own.mesh_ip, ip6: self.ip6_of(own.mesh_ip) });
         let v6: Vec<(Ipv6Addr, NodeId)> = self.peers.values().filter_map(|p| self.peer_ip6(p).map(|a| (a, p.node_id))).collect();
-        self.table = RouteTable::from_entries(entries).with_v6(v6);
+        let v6_exits: Vec<NodeId> = if self.ip6.is_some() {
+            active
+                .iter()
+                .copied()
+                .filter(|id| self.peers.get(id).and_then(|p| p.exit.as_ref()).is_some_and(|o| o.v6))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut v6_locals: Vec<ipnet::Ipv6Net> = self.ip6.into_iter().collect();
+        for l in &self.fed_links {
+            v6_locals.push(l.peer.ula_prefix);
+        }
+        self.table = RouteTable::from_entries(entries)
+            .with_v6(v6)
+            .with_v6_exit(v6_exits.clone(), v6_locals.clone());
         let mut dp = Vec::new();
         let mut idx = Vec::new();
         for p in self.peers.values() {
@@ -2349,12 +2374,13 @@ impl State {
                 shared: p.shared.clone(),
                 allowed: p.allowed.clone(),
                 ip6: self.peer_ip6(p),
+                v6_exit: v6_exits.contains(&p.node_id),
                 svc_ok: p.svc_ok,
                 fed: p.foreign.as_ref().map(|f| f.policy.clone()),
             });
             idx.push(p.index);
         }
-        let mut table = DataTable::new(dp, idx, self.table.iter());
+        let mut table = DataTable::new(dp, idx, self.table.iter()).with_v6_exit(&v6_exits, v6_locals);
         table.services = self.guard;
         self.publish.set(table);
         // Routes système : sous-réseaux des pairs du mesh, plus (Contrats v33) la plage de chaque mesh voisin dont au moins un
@@ -2377,6 +2403,23 @@ impl State {
         if self.sink_routes.as_ref() != Some(&routes) {
             self.sink.set_routes(&routes);
             self.sink_routes = Some(routes);
+        }
+        let mut routes6: Vec<ipnet::Ipv6Net> = if self.ip6.is_some() {
+            self.fed_links
+                .iter()
+                .filter(|l| self.peers.values().any(|p| p.foreign.as_ref().is_some_and(|f| f.mesh_id == l.peer.mesh_id)))
+                .map(|l| mesh_core::ipv6::mesh_subnet(&l.peer.ula_prefix))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        routes6.sort();
+        routes6.dedup();
+        if self.sink_routes6.as_ref() != Some(&routes6) {
+            if !(self.sink_routes6.is_none() && routes6.is_empty()) {
+                self.sink.set_routes6(&routes6);
+            }
+            self.sink_routes6 = Some(routes6);
         }
     }
 
@@ -2759,6 +2802,7 @@ impl State {
             can_invite: self.own.can_invite(),
             internal_network: self.inside,
             exit_offering: self.exit_offer.is_some() && self.own.can_exit(),
+            exit_offering_v6: self.exit_offer.as_ref().is_some_and(|o| o.v6) && self.own.can_exit() && self.ip6.is_some(),
             capabilities: self.capabilities.clone(),
             ssh_port: self.ssh.as_ref().map(|s| s.port),
             ssh_host_key: self.ssh.as_ref().and_then(|s| s.host_key.clone()),
@@ -2773,6 +2817,9 @@ impl State {
             exit_all: self.exit_sel.all,
             exit_elected: if self.exit_sel.mode == exit::ExitMode::Balance { None } else { self.exit_active.first().map(|n| n.to_string()) },
             exit_route_on: self.exit_route_on,
+            exit_route_v6: self.exit_route_on
+                && self.ip6.is_some()
+                && self.exit_active.iter().any(|id| self.peers.get(id).and_then(|p| p.exit.as_ref()).is_some_and(|o| o.v6)),
             exit_kill_switch: self.exit_sel.kill_switch,
             exit_allow_lan: self.exit_sel.allow_lan,
             dns_enabled: self.dns.active_ip().is_some(),
@@ -2912,8 +2959,11 @@ impl State {
         let down_for = self.exit_down_since.map(|t| now.saturating_duration_since(t));
         let on = exit::route_wanted(self.exit_sel.wanted(), self.exit_sel.kill_switch, ok, self.exit_route_on, down_for);
         self.exit_route_on = on;
+        let v6 = on
+            && self.ip6.is_some()
+            && self.exit_active.iter().any(|id| self.peers.get(id).and_then(|p| p.exit.as_ref()).is_some_and(|o| o.v6));
         let dns = on.then(|| self.exit_active.first().and_then(|id| self.peers.get(id)).and_then(|p| p.exit.as_ref()).and_then(|o| o.dns)).flatten();
-        let want = ExitRouting { default_route: on, dns, allow_lan: self.exit_sel.allow_lan };
+        let want = ExitRouting { default_route: on, v6, dns, allow_lan: self.exit_sel.allow_lan };
         let cur = self.exit_applied.clone().unwrap_or_default();
         if want != cur {
             self.sink.set_exit(&want);
@@ -2973,6 +3023,7 @@ impl State {
                     rtt_ms: rtt,
                     last_handshake_secs: handshake_age(hs, p.shared.last_handshake(), now).map(|d| d.as_secs()),
                     dns: o.dns,
+                    v6: o.v6,
                     selected: cand.contains(&p.node_id),
                     elected: self.exit_active.contains(&p.node_id),
                 })
@@ -2989,6 +3040,9 @@ impl State {
         }
         if self.sink_routes.as_ref().is_some_and(|r| !r.is_empty()) {
             self.sink.set_routes(&[]);
+        }
+        if self.sink_routes6.as_ref().is_some_and(|r| !r.is_empty()) {
+            self.sink.set_routes6(&[]);
         }
     }
 }
@@ -4540,6 +4594,59 @@ mod tests {
         a.st.on_tun(&inet, &mut out, &mut a.io);
         pump(&mut a, &mut b);
         assert_eq!(b.io.tun.len(), n);
+    }
+
+    #[test]
+    fn exit_ipv6_route_et_retour_internet() {
+        let (mut a, mut b, rec) = mk_exit_pair();
+        let mut out = vec![0u8; 65536];
+        let ia = a.st.ip6_of(Ipv4Addr::new(10, 73, 0, 1)).unwrap();
+        let pub6: Ipv6Addr = "2606:4700:4700::1111".parse().unwrap();
+        // B offre la sortie IPv6 (v6: true)
+        b.st.exit_offer = Some(mesh_proto::ExitOffer { v4: true, v6: true, dns: Some("1.1.1.1".parse().unwrap()) });
+        assert!(b.st.status().exit_offering && b.st.status().exit_offering_v6);
+        let h = b.st.build_hello(false, None).unwrap();
+        b.io.udp.push((a.addr, h));
+        pump(&mut b, &mut a);
+
+        a.st.set_exit(ExitSelection::by_node(Some(NodeId([2; 16])), false, true));
+        let last = || rec.0.lock().unwrap().last().cloned().unwrap();
+        assert!(last().default_route && last().v6, "ExitRouting.v6 doit être vrai");
+        let st = a.st.status();
+        assert!(st.exit_route_on && st.exit_route_v6);
+        assert!(st.exit_nodes[0].v6);
+
+        // Paquet IPv6 de A vers Internet : part vers B et sort sur la TUN de B
+        let inet6 = ipv6(ia, pub6);
+        a.st.on_tun(&inet6, &mut out, &mut a.io);
+        pump(&mut a, &mut b);
+        assert_eq!(b.io.tun.last(), Some(&inet6), "::/0 vers la sortie IPv6 choisie");
+
+        // Réponse IPv6 d'Internet vers l'ULA de A : revient de B et est acceptée sur la TUN de A
+        let reply6 = ipv6(pub6, ia);
+        b.st.on_tun(&reply6, &mut out, &mut b.io);
+        pump(&mut b, &mut a);
+        assert_eq!(a.io.tun.last(), Some(&reply6));
+
+        // Paquet de B dont la source usurpe l'ULA d'un autre nœud du mesh : rejeté par A
+        let n_before = a.io.tun.len();
+        let spoof_ula = a.st.ip6_of(Ipv4Addr::new(10, 73, 0, 99)).unwrap();
+        b.st.on_tun(&ipv6(spoof_ula, ia), &mut out, &mut b.io);
+        pump(&mut b, &mut a);
+        assert_eq!(a.io.tun.len(), n_before, "source ULA d'un autre nœud rejetée");
+
+        // B n'offre plus que v6: false : ExitRouting.v6 repasse à false et le trafic IPv6 Internet est abandonné
+        b.st.exit_offer = Some(mesh_proto::ExitOffer { v4: true, v6: false, dns: Some("1.1.1.1".parse().unwrap()) });
+        assert!(!b.st.status().exit_offering_v6);
+        let h = b.st.build_hello(false, None).unwrap();
+        b.io.udp.push((a.addr, h));
+        pump(&mut b, &mut a);
+        assert!(last().default_route && !last().v6, "ExitRouting.v6 repassé à false");
+        assert!(!a.st.status().exit_route_v6 && !a.st.status().exit_nodes[0].v6);
+        let n_b = b.io.tun.len();
+        a.st.on_tun(&inet6, &mut out, &mut a.io);
+        pump(&mut a, &mut b);
+        assert_eq!(b.io.tun.len(), n_b, "paquet IPv6 vers Internet abandonné quand v6=false");
     }
 
     #[test]

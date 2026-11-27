@@ -26,6 +26,11 @@ pub struct RouteTable {
     entries: Vec<(Ipv4Net, NodeId)>,
     /// IPv6 du mesh (Contrats v21) : une adresse (/128) par pair, déduite de son IPv4 ; pas de route IPv6 annoncée.
     v6: HashMap<Ipv6Addr, NodeId>,
+    /// Pairs actifs portant la route par défaut IPv6 `::/0` (Contrats v36).
+    v6_default: Vec<NodeId>,
+    /// Préfixes ULA `/48` du mesh local et des meshes voisins fédérés : une destination dans ces préfixes qui n'est pas
+    /// un pair `/128` connu ne part jamais vers la sortie Internet `::/0`.
+    v6_local: Vec<ipnet::Ipv6Net>,
 }
 
 impl RouteTable {
@@ -36,7 +41,7 @@ impl RouteTable {
                 .then(a.1.cmp(&b.1))
                 .then(a.0.cmp(&b.0))
         });
-        Self { entries, v6: HashMap::new() }
+        Self { entries, v6: HashMap::new(), v6_default: Vec::new(), v6_local: Vec::new() }
     }
 
     /// Ajoute les adresses IPv6 des pairs.
@@ -45,8 +50,44 @@ impl RouteTable {
         self
     }
 
+    /// Ajoute les sorties IPv6 par défaut (`::/0`) et les préfixes ULA locaux/fédérés.
+    pub fn with_v6_exit(mut self, exits: Vec<NodeId>, local_ulas: Vec<ipnet::Ipv6Net>) -> Self {
+        self.v6_default = exits;
+        self.v6_local = local_ulas;
+        self
+    }
+
+    #[allow(dead_code)]
+    pub fn v6_defaults(&self) -> &[NodeId] {
+        &self.v6_default
+    }
+
+    #[allow(dead_code)]
+    pub fn v6_locals(&self) -> &[ipnet::Ipv6Net] {
+        &self.v6_local
+    }
+
+    #[allow(dead_code)]
     pub fn lookup6(&self, ip: Ipv6Addr) -> Option<NodeId> {
-        self.v6.get(&ip).copied()
+        self.lookup6_flow(ip, || 0)
+    }
+
+    /// Recherche IPv6 : d'abord le `/128` d'un pair du mesh ou fédéré ; sinon, pour une destination publique hors ULA
+    /// locaux, la sortie IPv6 (ou répartition par flux entre plusieurs sorties IPv6, Contrats v36).
+    pub fn lookup6_flow(&self, ip: Ipv6Addr, flow: impl FnOnce() -> u64) -> Option<NodeId> {
+        if let Some(&id) = self.v6.get(&ip) {
+            return Some(id);
+        }
+        if self.v6_local.iter().any(|n| n.contains(&ip)) || !crate::fedlink::is_public_v6(ip) {
+            return None;
+        }
+        if self.v6_default.is_empty() {
+            return None;
+        }
+        if self.v6_default.len() == 1 {
+            return Some(self.v6_default[0]);
+        }
+        crate::exit::pick_flow(flow(), self.v6_default.iter().copied())
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (Ipv4Net, NodeId)> + '_ {
@@ -116,6 +157,36 @@ mod tests {
         assert_eq!(t.lookup6(ib), Some(b));
         assert_eq!(t.lookup6("fd00::a49:4".parse().unwrap()), None);
         assert_eq!(t.lookup6("2001:db8::1".parse().unwrap()), None, "pas de route par défaut IPv6");
+    }
+
+    #[test]
+    fn sortie_ipv6_par_defaut_et_repartition_par_flux() {
+        let (peer, e1, e2) = (NodeId([1; 16]), NodeId([2; 16]), NodeId([3; 16]));
+        let ip_peer: Ipv6Addr = "fd00::a49:2".parse().unwrap();
+        let ula: ipnet::Ipv6Net = "fd00::/48".parse().unwrap();
+        let pub_dst: Ipv6Addr = "2606:4700:4700::1111".parse().unwrap();
+        let t = RouteTable::default()
+            .with_v6([(ip_peer, peer)])
+            .with_v6_exit(vec![e1], vec![ula]);
+        assert_eq!(t.v6_defaults(), &[e1]);
+        assert_eq!(t.v6_locals(), &[ula]);
+        assert_eq!(t.lookup6(ip_peer), Some(peer), "le pair /128 gagne toujours");
+        assert_eq!(t.lookup6("fd00::9999".parse().unwrap()), None, "ULA inconnu : jamais vers la sortie");
+        assert_eq!(t.lookup6("fd99::1".parse().unwrap()), None, "autre ULA : non public");
+        assert_eq!(t.lookup6("fe80::1".parse().unwrap()), None, "lien-local : jamais vers la sortie");
+        assert_eq!(t.lookup6("2001:db8::1".parse().unwrap()), None, "documentation : non public");
+        assert_eq!(t.lookup6(pub_dst), Some(e1), "destination publique -> sortie IPv6");
+
+        // Répartition par flux entre 2 sorties IPv6
+        let t2 = RouteTable::default()
+            .with_v6([(ip_peer, peer)])
+            .with_v6_exit(vec![e1, e2], vec![ula]);
+        let mut seen = std::collections::HashSet::new();
+        for h in 0..64u64 {
+            let x = t2.lookup6_flow(pub_dst, || h.wrapping_mul(0x9e37_79b9_7f4a_7c15)).unwrap();
+            seen.insert(x);
+        }
+        assert_eq!(seen.len(), 2, "les deux sorties IPv6 sont utilisées");
     }
 
     #[test]

@@ -3,11 +3,12 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, bail};
-use ipnet::Ipv4Net;
+use ipnet::{Ipv4Net, Ipv6Net};
 
 use crate::{ForwardingGuard, run_cmd};
 
 const IP_FORWARD: &str = "/proc/sys/net/ipv4/ip_forward";
+const IP6_FORWARD: &str = "/proc/sys/net/ipv6/conf/all/forwarding";
 
 pub fn state_dir() -> PathBuf {
     PathBuf::from("/var/lib/rust-mesh")
@@ -63,24 +64,30 @@ fn drop_rules_family_if_unused(fam: &str) {
 }
 
 // ---------------------------------------------------------------------------
-// Sortie Internet côté client (Contrats v12)
+// Sortie Internet côté client (Contrats v12, v36)
 // ---------------------------------------------------------------------------
 
 /// Commandes de la route par défaut dans la table 5274, sans les règles de politique (déjà posées par
-/// `ensure_rules*`). IPv4 : défaut via l'interface du mesh. IPv6 : route `unreachable` (le plan de données ne porte pas
-/// IPv6 : sans elle, l'IPv6 sortirait en clair hors du tunnel). Les sockets marqués (`SO_MARK`) ne passent jamais par là.
-pub(crate) fn exit_route_cmds(ifname: &str, on: bool) -> Vec<Vec<String>> {
+/// `ensure_rules*`). IPv4 : défaut via l'interface du mesh. IPv6 : défaut via l'interface du mesh si la sortie offre IPv6
+/// (`v6 = true`, Contrats v36), sinon route `unreachable` pour éviter toute fuite IPv6 en clair hors du tunnel. Les sockets
+/// marqués (`SO_MARK`) ne passent jamais par là.
+pub(crate) fn exit_route_cmds(ifname: &str, on: bool, v6: bool) -> Vec<Vec<String>> {
     let table = ROUTE_TABLE.to_string();
     let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     if on {
+        let v6_cmd = if v6 {
+            v(&["ip", "-6", "route", "replace", "default", "dev", ifname, "table", &table])
+        } else {
+            v(&["ip", "-6", "route", "replace", "unreachable", "default", "table", &table])
+        };
         vec![
             v(&["ip", "-4", "route", "replace", "default", "dev", ifname, "table", &table]),
-            v(&["ip", "-6", "route", "replace", "unreachable", "default", "table", &table]),
+            v6_cmd,
         ]
     } else {
         vec![
             v(&["ip", "-4", "route", "del", "default", "dev", ifname, "table", &table]),
-            v(&["ip", "-6", "route", "del", "unreachable", "default", "table", &table]),
+            v(&["ip", "-6", "route", "del", "default", "table", &table]),
         ]
     }
 }
@@ -115,16 +122,19 @@ fn have_resolvectl() -> bool {
     Command::new("resolvectl").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
 }
 
-/// Applique le passage à `new` depuis `prev` : route par défaut (IPv4 via mesh0, IPv6 bloqué) et DNS.
+/// Applique le passage à `new` depuis `prev` : route par défaut (IPv4 via mesh0, IPv6 via mesh0 ou bloqué selon `new.v6`) et DNS.
 /// L'option `allow_lan` n'a pas de coût ici : les routes plus spécifiques de la table principale (réseaux locaux
 /// connectés) l'emportent déjà sur le défaut grâce à la règle `suppress_prefixlength 0`.
 pub fn exit_apply(ifname: &str, prev: &crate::ExitRouting, new: &crate::ExitRouting, mesh: Option<&crate::MeshDns>) {
-    if new.default_route && !prev.default_route {
+    if new.default_route && (!prev.default_route || new.v6 != prev.v6) {
         ensure_rules_family("-4");
         ensure_rules_family("-6");
-        run_all(&exit_route_cmds(ifname, true));
+        if prev.default_route && new.v6 != prev.v6 {
+            run_cmd("ip", &["-6", "route", "del", "default", "table", &ROUTE_TABLE.to_string()]);
+        }
+        run_all(&exit_route_cmds(ifname, true, new.v6));
     } else if !new.default_route && prev.default_route {
-        for c in exit_route_cmds(ifname, false) {
+        for c in exit_route_cmds(ifname, false, prev.v6) {
             let args: Vec<&str> = c[1..].iter().map(String::as_str).collect();
             run_cmd(&c[0], &args);
         }
@@ -156,6 +166,16 @@ pub fn add_route(ifname: &str, _idx: u32, net: Ipv4Net) -> bool {
 pub fn del_route(ifname: &str, _idx: u32, net: Ipv4Net) -> bool {
     let ok = run_cmd("ip", &["route", "del", &net.to_string(), "dev", ifname, "table", &ROUTE_TABLE.to_string()]);
     drop_rules_if_unused();
+    ok
+}
+
+pub fn add_route6(ifname: &str, _idx: u32, net: Ipv6Net) -> bool {
+    ensure_rules_family("-6");
+    run_cmd("ip", &["-6", "route", "replace", &net.to_string(), "dev", ifname, "table", &ROUTE_TABLE.to_string()])
+}
+pub fn del_route6(ifname: &str, _idx: u32, net: Ipv6Net) -> bool {
+    let ok = run_cmd("ip", &["-6", "route", "del", &net.to_string(), "dev", ifname, "table", &ROUTE_TABLE.to_string()]);
+    drop_rules_family_if_unused("-6");
     ok
 }
 
@@ -214,8 +234,8 @@ fn nft_apply(script: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Active ip_forward + table nft `inet rust_mesh` (forward accept sur IF, masquerade
-/// du trafic mesh vers les routes annoncées). Retiré au Drop du guard.
+/// Active ip_forward (+ forwarding IPv6 si `exit`) + table nft `inet rust_mesh` (forward accept sur IF, masquerade
+/// du trafic mesh vers les routes annoncées ou vers Internet en IPv4/IPv6). Retiré au Drop du guard.
 ///
 /// Attention : Docker positionne la policy iptables FORWARD à DROP ; cette table nft
 /// (accept) ne l'emporte pas sur un drop d'une autre table : les paquets forwardés
@@ -240,7 +260,22 @@ pub fn enable_subnet_router(
         std::fs::write(IP_FORWARD, "1").context("écriture de ip_forward")?;
         prev
     };
-    let guard = ForwardingGuard { prev_ip_forward: prev };
+    let prev_ip6_forward = if exit {
+        let prev6 = std::fs::read_to_string(IP6_FORWARD).ok().map(|s| s.trim().to_string());
+        match prev6.as_deref() {
+            Some("1") | None => None,
+            Some(_) => match std::fs::write(IP6_FORWARD, "1") {
+                Ok(()) => prev6,
+                Err(e) => {
+                    tracing::warn!("activation du routage IPv6 ({IP6_FORWARD}) impossible ({e}) : sortie IPv4 seule");
+                    None
+                }
+            },
+        }
+    } else {
+        None
+    };
+    let guard = ForwardingGuard { prev_ip_forward: prev, prev_ip6_forward };
     // en cas d'erreur nft, le guard est droppé et restaure ip_forward
     nft_apply(&nft_script(ifname, mesh_cidr, routes, exit))?;
     Ok(guard)
@@ -252,6 +287,11 @@ pub fn drop_guard(g: &mut ForwardingGuard) {
         && let Err(e) = std::fs::write(IP_FORWARD, prev)
     {
         tracing::warn!("restauration ip_forward: {e}");
+    }
+    if let Some(prev) = g.prev_ip6_forward.take()
+        && let Err(e) = std::fs::write(IP6_FORWARD, prev)
+    {
+        tracing::warn!("restauration forwarding IPv6: {e}");
     }
 }
 
@@ -287,12 +327,15 @@ mod tests {
 
     #[test]
     fn commandes_route_et_dns_de_la_sortie() {
-        let on = exit_route_cmds("mesh0", true);
+        let on = exit_route_cmds("mesh0", true, false);
         assert_eq!(on[0].join(" "), "ip -4 route replace default dev mesh0 table 5274");
         assert_eq!(on[1].join(" "), "ip -6 route replace unreachable default table 5274");
-        let off = exit_route_cmds("mesh0", false);
+        let on_v6 = exit_route_cmds("mesh0", true, true);
+        assert_eq!(on_v6[0].join(" "), "ip -4 route replace default dev mesh0 table 5274");
+        assert_eq!(on_v6[1].join(" "), "ip -6 route replace default dev mesh0 table 5274");
+        let off = exit_route_cmds("mesh0", false, true);
         assert_eq!(off[0].join(" "), "ip -4 route del default dev mesh0 table 5274");
-        assert_eq!(off[1].join(" "), "ip -6 route del unreachable default table 5274");
+        assert_eq!(off[1].join(" "), "ip -6 route del default table 5274");
         let d = dns_cmds("mesh0", Some("1.1.1.1".parse().unwrap()), None);
         assert_eq!(d[0].join(" "), "resolvectl dns mesh0 1.1.1.1");
         assert_eq!(d[1].join(" "), "resolvectl domain mesh0 ~.");

@@ -72,12 +72,16 @@ pub enum Request {
         allow_lan: Option<bool>,
     },
     /// Offre (ou retire l'offre) d'une sortie Internet sur ce nœud (rôle `exit` requis). `dns` : résolveur annoncé,
-    /// chaîne vide pour l'effacer, absent pour ne pas y toucher.
+    /// chaîne vide pour l'effacer, absent pour ne pas y toucher. `v6` : offre aussi l'IPv6 (NAT66, Contrats v36).
     ExitOffer {
         on: bool,
         #[serde(default)]
         dns: Option<String>,
+        #[serde(default)]
+        v6: Option<bool>,
     },
+    /// Active ou coupe l'IPv6 dans le mesh sur cet appareil (Contrats v21/v36). Persistant ; redémarre le moteur s'il tourne.
+    Ipv6 { on: bool },
     /// Active ou coupe le DNS du mesh sur cet appareil (Contrats v20). `suffix` : suffixe imposé, chaîne vide pour l'effacer,
     /// absent pour ne pas y toucher. Le démon redémarre le moteur s'il tourne.
     Dns {

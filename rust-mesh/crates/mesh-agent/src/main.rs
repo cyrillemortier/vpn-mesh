@@ -205,6 +205,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: DnsCmd,
     },
+    /// IPv6 dans le mesh (adresse ULA /64, résolveur DNS, sortie NAT66, Contrats v21/v36)
+    Ipv6 {
+        #[command(subcommand)]
+        cmd: Ipv6Cmd,
+    },
     /// Liste les certificats émis par l'autorité (via le démon)
     Nodes {
         #[arg(long)]
@@ -363,6 +368,25 @@ enum ExitCmd {
         /// Résolveur DNS annoncé aux clients (vide : aucun)
         #[arg(long)]
         dns: Option<String>,
+        /// Active l'offre de sortie IPv6 (NAT66, défaut si IPv6 est actif)
+        #[arg(long, conflicts_with = "no_v6")]
+        v6: bool,
+        /// Désactive l'offre de sortie IPv6 (IPv4 seul)
+        #[arg(long)]
+        no_v6: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum Ipv6Cmd {
+    /// Active l'IPv6 dans le mesh sur cet appareil (persisté, redémarre le moteur)
+    On,
+    /// Coupe l'IPv6 dans le mesh sur cet appareil (persisté, redémarre le moteur)
+    Off,
+    /// Affiche l'état IPv6 du nœud (adresse ULA, DNS IPv6, sortie IPv6, pairs avec IPv6)
+    Status {
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -564,6 +588,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Files { cmd } => files_cmd(&ep, cmd),
         Cmd::Exit { cmd } => exit_cmd(&ep, cmd),
         Cmd::Dns { cmd } => dns_cmd(&ep, cmd),
+        Cmd::Ipv6 { cmd } => ipv6_cmd(&ep, cmd),
         Cmd::Nodes { json } => nodes(&ep, json),
         Cmd::Show { node: None } => show(&mesh_state_dir(&dir)?),
         Cmd::Show { node: Some(t) } => show_node(&mesh_state_dir(&dir)?, &t),
@@ -906,6 +931,67 @@ fn format_share_list(st: &mesh_dataplane::Status) -> String {
     out
 }
 
+fn ipv6_cmd(ep: &str, cmd: Ipv6Cmd) -> Result<()> {
+    match cmd {
+        Ipv6Cmd::On => {
+            ipc(ep, Request::Ipv6 { on: true })?;
+            eprintln!("IPv6 du mesh activé sur cet appareil.");
+            Ok(())
+        }
+        Ipv6Cmd::Off => {
+            ipc(ep, Request::Ipv6 { on: false })?;
+            eprintln!("IPv6 du mesh désactivé sur cet appareil.");
+            Ok(())
+        }
+        Ipv6Cmd::Status { json } => {
+            let st = ipc(ep, Request::Status)?.status.context("réponse sans statut")?.mesh.context("le mesh n'est pas démarré (`mesh up`)")?;
+            let peers_v6 = st.peers.iter().filter(|p| p.mesh_ip6.is_some()).count();
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "enabled": st.mesh_ip6.is_some(),
+                        "mesh_ip6": st.mesh_ip6,
+                        "dns_ip6": st.dns_ip6,
+                        "exit_route_v6": st.exit_route_v6,
+                        "exit_offering_v6": st.exit_offering_v6,
+                        "peers_v6": peers_v6,
+                    }))?
+                );
+            } else {
+                print!("{}", format_ipv6_status(&st));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Texte de `mesh ipv6 status` (Contrats v36).
+fn format_ipv6_status(st: &mesh_dataplane::Status) -> String {
+    let mut out = match st.mesh_ip6 {
+        Some(ip6) => format!("IPv6 du mesh : activé\nAdresse ULA  : {ip6}\n"),
+        None => "IPv6 du mesh : désactivé (`mesh ipv6 on`)\n".to_string(),
+    };
+    if let Some(dns6) = st.dns_ip6 {
+        out.push_str(&format!("Résolveur    : {dns6}\n"));
+    }
+    if st.exit_route_on {
+        out.push_str(&format!(
+            "Sortie IPv6  : {}\n",
+            if st.exit_route_v6 { "par le tunnel (NAT66)" } else { "bloquée (sortie IPv4 seule)" }
+        ));
+    }
+    if st.exit_offering {
+        out.push_str(&format!(
+            "Offre IPv6   : {}\n",
+            if st.exit_offering_v6 { "active (NAT66)" } else { "désactivée (`mesh exit offer on --v6`)" }
+        ));
+    }
+    let peers_v6 = st.peers.iter().filter(|p| p.mesh_ip6.is_some()).count();
+    out.push_str(&format!("Pairs IPv6   : {peers_v6} / {}\n", st.peers.len()));
+    out
+}
+
 fn exit_cmd(ep: &str, cmd: ExitCmd) -> Result<()> {
     match cmd {
         ExitCmd::List { json } => {
@@ -939,7 +1025,7 @@ fn exit_cmd(ep: &str, cmd: ExitCmd) -> Result<()> {
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "exit_mode": st.exit_mode, "exit_set": st.exit_set, "exit_all": st.exit_all, "exit_elected": st.exit_elected,
-                        "exit_selected": st.exit_selected, "exit_route_on": st.exit_route_on, "exit_nodes": st.exit_nodes,
+                        "exit_selected": st.exit_selected, "exit_route_on": st.exit_route_on, "exit_route_v6": st.exit_route_v6, "exit_nodes": st.exit_nodes,
                     }))?
                 );
                 return Ok(());
@@ -956,13 +1042,13 @@ fn exit_cmd(ep: &str, cmd: ExitCmd) -> Result<()> {
             ipc(ep, Request::ExitOptions { kill_switch, allow_lan })?;
             Ok(())
         }
-        ExitCmd::Offer { state, dns } => {
+        ExitCmd::Offer { state, dns, v6, no_v6 } => {
             let on = match state.as_str() {
                 "on" => true,
                 "off" => false,
                 s => bail!("`on` ou `off` attendu, pas « {s} »"),
             };
-            ipc(ep, Request::ExitOffer { on, dns })?;
+            ipc(ep, Request::ExitOffer { on, dns, v6: (v6 || no_v6).then_some(v6) })?;
             eprintln!("{}", if on { "Ce nœud offre une sortie Internet (NAT + ip_forward, annonce dans le Hello)." } else { "Ce nœud n'offre plus de sortie Internet." });
             Ok(())
         }
@@ -997,7 +1083,12 @@ fn format_exit_status(st: &mesh_dataplane::Status) -> String {
             let _ = writeln!(out, "Sortie élue : aucune");
         }
     }
-    let _ = writeln!(out, "Route par défaut : {}", if st.exit_route_on { "par le tunnel" } else { "directe" });
+    let route = match (st.exit_route_on, st.exit_route_v6) {
+        (true, true) => "par le tunnel (IPv4 + IPv6)",
+        (true, false) => "par le tunnel",
+        (false, _) => "directe",
+    };
+    let _ = writeln!(out, "Route par défaut : {route}");
     if !st.exit_nodes.is_empty() {
         let _ = writeln!(out, "\n  {:<16} {:<11} {:>8}", "NOM", "ÉTAT", "RTT");
         for n in &st.exit_nodes {
@@ -1028,7 +1119,8 @@ fn format_exit_list(st: &mesh_dataplane::Status) -> String {
         let rtt = n.rtt_ms.map(|r| format!("{r} ms")).unwrap_or_else(|| "-".into());
         let hs = n.last_handshake_secs.map(human_age).unwrap_or_else(|| "jamais".into());
         let dns = n.dns.map(|d| d.to_string()).unwrap_or_else(|| "-".into());
-        let _ = writeln!(out, "{} {:<16} {:<15} {:<11} {:<9} {:>8} {:<16} {dns}", if n.selected { "*" } else { " " }, n.name, ip, if n.online { "en ligne" } else { "hors ligne" }, path, rtt, hs);
+        let v6 = if n.v6 { "  IPv4+IPv6" } else { "" };
+        let _ = writeln!(out, "{} {:<16} {:<15} {:<11} {:<9} {:>8} {:<16} {dns}{v6}", if n.selected { "*" } else { " " }, n.name, ip, if n.online { "en ligne" } else { "hors ligne" }, path, rtt, hs);
     }
     if st.exit_selected.is_some() {
         let _ = writeln!(out, "\nSortie active : {} ; kill switch : {} ; réseau local : {}", if st.exit_route_on { "oui" } else { "non (repli direct)" }, if st.exit_kill_switch { "oui" } else { "non" }, if st.exit_allow_lan { "hors tunnel" } else { "dans le tunnel" });
@@ -1661,7 +1753,7 @@ fn print_status(ds: mesh_ipc::DaemonStatus) -> Result<()> {
         println!("Sortie : choisie mais inconnue (hors ligne ?)");
     }
     if st.exit_offering {
-        println!("Offre une sortie Internet");
+        println!("{}", if st.exit_offering_v6 { "Offre une sortie Internet (IPv4 + IPv6)" } else { "Offre une sortie Internet" });
     }
     if !st.capabilities.is_empty() {
         println!("Capacités offertes : {}", st.capabilities.join(", "));
@@ -2020,6 +2112,22 @@ mod tests {
         st.nat_type = mesh_dataplane::nat::NatKind::Dependant;
         st.public_endpoints = vec!["51.15.0.1:40000".parse().unwrap(), "[2a01:e0a::7]:51820".parse().unwrap()];
         assert_eq!(format_nat_lines(&st), "NAT  : dépendant (symétrique)\nPublic : 51.15.0.1:40000, [2a01:e0a::7]:51820\n");
+    }
+
+    #[test]
+    fn cli_ipv6_et_exit_offer_v6() {
+        assert!(matches!(Cli::try_parse_from(["mesh", "ipv6", "on"]).unwrap().cmd, Cmd::Ipv6 { cmd: Ipv6Cmd::On }));
+        assert!(matches!(Cli::try_parse_from(["mesh", "ipv6", "off"]).unwrap().cmd, Cmd::Ipv6 { cmd: Ipv6Cmd::Off }));
+        assert!(matches!(Cli::try_parse_from(["mesh", "ipv6", "status"]).unwrap().cmd, Cmd::Ipv6 { cmd: Ipv6Cmd::Status { json: false } }));
+        match Cli::try_parse_from(["mesh", "exit", "offer", "on", "--no-v6"]).unwrap().cmd {
+            Cmd::Exit { cmd: ExitCmd::Offer { state, v6, no_v6, .. } } => assert_eq!((state.as_str(), v6, no_v6), ("on", false, true)),
+            _ => panic!("exit offer attendu"),
+        }
+        match Cli::try_parse_from(["mesh", "exit", "offer", "on", "--v6"]).unwrap().cmd {
+            Cmd::Exit { cmd: ExitCmd::Offer { state, v6, no_v6, .. } } => assert_eq!((state.as_str(), v6, no_v6), ("on", true, false)),
+            _ => panic!("exit offer attendu"),
+        }
+        assert!(Cli::try_parse_from(["mesh", "exit", "offer", "on", "--v6", "--no-v6"]).is_err());
     }
 
     #[test]

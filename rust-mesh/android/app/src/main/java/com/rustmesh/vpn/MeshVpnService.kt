@@ -132,10 +132,10 @@ class MeshVpnService : VpnService() {
     }
 
     /**
-     * Sortie Internet : 0.0.0.0/0 dans le tunnel. Réseau local hors tunnel (`allowLan`) : `excludeRoute` dès Android 13,
-     * sinon routes complémentaires calculées côté Rust. `::/0` est capturé aussi : le plan de données ne porte pas
-     * IPv6, il est donc bloqué au lieu de sortir en clair. DNS : celui annoncé par la sortie, sinon un défaut joint
-     * à travers le tunnel.
+     * Sortie Internet : 0.0.0.0/0 et ::/0 dans le tunnel. Réseau local hors tunnel (`allowLan`) : `excludeRoute` dès Android 13,
+     * sinon routes complémentaires calculées côté Rust. `::/0` est capturé : le moteur Rust achemine les paquets IPv6 vers la sortie
+     * si elle supporte `v6` (NAT66, Contrats v36), ou les jette si elle est IPv4 seule. DNS : celui annoncé par la sortie, sinon un
+     * défaut joint à travers le tunnel.
      */
     private fun addExitRoutes(builder: Builder, exit: JSONObject, addDns: Boolean = true) {
         val exclude = strings(exit.optJSONArray("exclude"))
@@ -153,7 +153,18 @@ class MeshVpnService : VpnService() {
                 builder.addRoute(net, len)
             }
         }
-        if (exit.optBoolean("blockV6", true)) builder.addRoute("::", 0)
+        if (exit.optBoolean("blockV6", true)) {
+            builder.addRoute("::", 0)
+            val excludeV6 = strings(exit.optJSONArray("excludeV6"))
+            if (Build.VERSION.SDK_INT >= 33 && excludeV6.isNotEmpty()) {
+                for (e in excludeV6) {
+                    runCatching {
+                        val (net, len) = e.split("/").let { it[0] to it[1].toInt() }
+                        builder.excludeRoute(IpPrefix(InetAddress.getByName(net), len))
+                    }
+                }
+            }
+        }
         // Avec le DNS du mesh, le moteur relaie lui-même vers la DNS de la sortie (par le tunnel) : un seul serveur déclaré.
         if (addDns) {
             val dns = exitDns?.let { listOf(it) } ?: strings(exit.optJSONArray("dns"))

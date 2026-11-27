@@ -587,7 +587,7 @@ mod tests {
         // une sortie est déjà choisie sur « maison » : « bureau » est refusé, avec le nom du mesh
         let r = f.clone().handle(Request::OnMesh { mesh: "bureau".into(), req: Box::new(Request::ExitUse { target: "tokyo".into() }) }).await;
         let e = r.error.unwrap_or_default();
-        if mesh_platform::exit_supported() {
+        if mesh_platform::exit_client_supported() {
             assert!(!r.ok && e.contains("déjà active") && e.contains("maison"), "{e}");
         }
         // retirer la sortie reste permis, et le garde ne bloque pas le mesh qui la porte
