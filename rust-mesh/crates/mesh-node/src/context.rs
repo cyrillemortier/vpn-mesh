@@ -6,11 +6,11 @@
 
 use std::path::Path;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use mesh_core::{ContextMember, EntryPoints, MemberCert, MeshContext, MeshParams, SignedContext};
 use serde::{Deserialize, Serialize};
 
-use super::{load_authority_key, load_ipam, load_revocations, read_toml, write_toml, MESH_FILE};
+use super::{load_ipam, load_revocations, read_toml, write_toml, MESH_FILE};
 
 /// Contexte signé, chez tous les appareils.
 pub const CONTEXT_FILE: &str = "context.toml";
@@ -62,7 +62,9 @@ pub fn save_context(dir: &Path, signed: &SignedContext) -> Result<bool> {
 /// `now` vient de la commande. Sans clé d'autorité (appareil ordinaire), ne fait rien.
 pub(crate) fn rebuild_context(dir: &Path, now: u64) -> Result<Option<SignedContext>> {
     let mesh: MeshParams = read_toml(&dir.join(MESH_FILE))?;
-    let identity = load_authority_key(dir, &mesh)?;
+    if !super::frost::has_authority_capability(dir, &mesh) {
+        bail!("ce nœud n'est pas l'autorité du mesh « {} »", mesh.name);
+    }
     let ipam = load_ipam(dir)?;
     let (crl, crl_signed) = load_revocations(dir, &mesh);
     let mut members: Vec<ContextMember> = ipam
@@ -101,12 +103,12 @@ pub(crate) fn rebuild_context(dir: &Path, now: u64) -> Result<Option<SignedConte
         return Ok(Some(signed.clone()));
     }
     // Un contexte embarquant une liste trop grosse pour tenir : sans liste (les appareils la reçoivent à part).
-    let mut signed = mesh_crypto::sign_context(&identity, &ctx);
+    let mut signed = super::frost::sign_context_with(dir, &mesh, &ctx);
     if signed.is_err() {
         ctx.crl = None;
-        signed = mesh_crypto::sign_context(&identity, &ctx);
+        signed = super::frost::sign_context_with(dir, &mesh, &ctx);
     }
-    let signed = signed.map_err(|e| anyhow!("{e}"))?;
+    let signed = signed?;
     write_toml(&dir.join(CONTEXT_FILE), &signed)?;
     Ok(Some(signed))
 }

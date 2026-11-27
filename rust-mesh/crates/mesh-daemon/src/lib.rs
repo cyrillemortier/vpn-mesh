@@ -371,6 +371,7 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
             interface: e.interface.or_else(mesh_platform::default_interface_name),
             state: st.state.clone(),
             status: Some(st),
+            migration: mesh_node::migration_summary(&self.dir),
         })
     }
 
@@ -1197,6 +1198,12 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
                     Ok(Response::ok())
                 }
                 Request::Grant { target, role, remove } => {
+                    let role = if mesh_core::is_tag(&role) {
+                        mesh_core::normalize_tag(&role)
+                            .ok_or_else(|| anyhow::anyhow!("étiquette invalide : « {role} » (1..=32 caractères parmi [a-z0-9_-])"))?
+                    } else {
+                        role
+                    };
                     let rec = mesh_node::set_role(&self.dir, &target, &role, !remove)?;
                     info!(node = %rec.node_id.short(), %role, remove, "rôle modifié");
                     // Auto-attribution : le certificat local vient d'être ré-émis, le moteur le recharge tout de suite.

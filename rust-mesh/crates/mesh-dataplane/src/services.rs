@@ -28,12 +28,16 @@ pub fn same_owner(a: &MemberCert, b: &MemberCert) -> bool {
     }
 }
 
-/// Le pair `peer` peut-il joindre le SSH de `own` ? Même propriétaire, ou nommé dans `allow`, ou `*`.
+/// Le pair `peer` peut-il joindre le service de `own` ? Même propriétaire, ou nommé dans `allow`, ou étiquette `tag:<nom>`, ou `*`.
 pub fn peer_allowed(own: &MemberCert, peer: &MemberCert, allow: &[String]) -> bool {
     same_owner(own, peer)
         || allow.iter().any(|a| {
             let a = a.trim();
-            a == "*" || a.eq_ignore_ascii_case(&peer.name)
+            a == "*"
+                || a.eq_ignore_ascii_case(&peer.name)
+                || (a.len() > 4
+                    && a.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("tag:"))
+                    && peer.roles.iter().any(|r| r.eq_ignore_ascii_case(a)))
         })
 }
 
@@ -296,5 +300,18 @@ mod tests {
         assert!(!peer_allowed(&a, &cert("b", Some("alice"), Some("s-1")), &[]), "un seul des deux a un sub");
         // sans propriétaire : jamais du même
         assert!(!peer_allowed(&cert("a", None, None), &cert("b", None, None), &[]));
+    }
+
+    #[test]
+    fn politique_etiquette_tag() {
+        let me = cert("poste", Some("alice"), Some("s-1"));
+        let mut srv = cert("nas", Some("bob"), Some("s-2"));
+        srv.roles = vec!["tag:serveur".into(), "exit".into()];
+        let s = |l: &[&str]| l.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(peer_allowed(&me, &srv, &s(&["tag:serveur"])));
+        assert!(peer_allowed(&me, &srv, &s(&["TAG:SERVEUR"])), "insensible à la casse");
+        assert!(!peer_allowed(&me, &srv, &s(&["tag:autre"])));
+        assert!(!peer_allowed(&me, &srv, &s(&["tag:"])));
+        assert!(!peer_allowed(&me, &srv, &s(&["exit"])), "un rôle non-tag n'est pas confondu avec un nom");
     }
 }

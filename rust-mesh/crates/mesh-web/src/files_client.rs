@@ -109,28 +109,75 @@ pub fn list(ip: SocketAddr, path: &str) -> Result<Listing, String> {
     serde_json::from_str(&body).map_err(|_| "ce chemin est un fichier, pas un dossier".to_string())
 }
 
-/// Télécharge `path` vers `dest` (écrit `dest.part` puis renomme). `progress(octets reçus, total)`. Renvoie la taille.
+/// Télécharge `path` vers `dest` (écrit `dest.part` puis renomme, avec reprise automatique si `dest.part` existe).
+/// `progress(octets reçus, total)`. Renvoie la taille totale du fichier.
 pub fn get(ip: SocketAddr, path: &str, dest: &Path, progress: &mut dyn FnMut(u64, Option<u64>)) -> Result<u64, String> {
-    let url = format!("{}{}", base(ip), encode_path(path));
-    let mut resp = agent().get(&url).call().map_err(|e| format!("pair injoignable ({ip}) : {e}"))?;
-    let code = resp.status().as_u16();
-    if code != 200 {
-        let body = resp.body_mut().read_to_string().unwrap_or_default();
-        return Err(status_msg(code, &body));
-    }
-    let total = resp.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
-    if resp.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|t| t.starts_with("application/json")) {
-        return Err("ce chemin est un dossier (`mesh files ls`)".into());
-    }
+    get_with_resume(ip, path, dest, true, progress)
+}
+
+/// Télécharge `path` vers `dest` avec reprise optionnelle (`Range: bytes=<offset>-`) si `dest.part` existe déjà.
+pub fn get_with_resume(
+    ip: SocketAddr,
+    path: &str,
+    dest: &Path,
+    resume: bool,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<u64, String> {
     let mut tmp = dest.as_os_str().to_owned();
     tmp.push(".part");
     let tmp = std::path::PathBuf::from(tmp);
+    let mut offset = if resume {
+        std::fs::metadata(&tmp).ok().filter(|m| m.is_file()).map(|m| m.len()).unwrap_or(0)
+    } else {
+        0
+    };
+    let url = format!("{}{}", base(ip), encode_path(path));
+    let ag = agent();
+    let mut req = ag.get(&url);
+    if offset > 0 {
+        req = req.header("Range", format!("bytes={offset}-"));
+    }
+    let mut resp = req.call().map_err(|e| format!("pair injoignable ({ip}) : {e}"))?;
+    let mut code = resp.status().as_u16();
+    if code == 416 && offset > 0 {
+        let _ = std::fs::remove_file(&tmp);
+        offset = 0;
+        resp = ag.get(&url).call().map_err(|e| format!("pair injoignable ({ip}) : {e}"))?;
+        code = resp.status().as_u16();
+    }
+    if code != 200 && code != 206 {
+        let body = resp.body_mut().read_to_string().unwrap_or_default();
+        return Err(status_msg(code, &body));
+    }
+    if resp.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|t| t.starts_with("application/json")) {
+        return Err("ce chemin est un dossier (`mesh files ls`)".into());
+    }
+    let content_len = resp.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
+    let total = if code == 206 && offset > 0 {
+        let cr_total = resp
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.rsplit_once('/'))
+            .and_then(|(_, t)| t.trim().parse::<u64>().ok());
+        cr_total.or_else(|| content_len.map(|cl| offset + cl))
+    } else {
+        content_len
+    };
+    let mut done = if code == 206 && offset > 0 { offset } else { 0 };
     let res = (|| -> Result<u64, String> {
-        let mut out = std::fs::File::create(&tmp).map_err(|e| format!("{} : {e}", tmp.display()))?;
+        let mut out = if code == 206 && offset > 0 {
+            std::fs::OpenOptions::new().append(true).open(&tmp)
+        } else {
+            std::fs::File::create(&tmp)
+        }
+        .map_err(|e| {
+            done = 0;
+            format!("{} : {e}", tmp.display())
+        })?;
         let mut r = resp.body_mut().as_reader();
         let mut buf = vec![0u8; 64 * 1024];
-        let mut done = 0u64;
-        progress(0, total);
+        progress(done, total);
         loop {
             let n = r.read(&mut buf).map_err(|e| format!("transfert interrompu : {e}"))?;
             if n == 0 {
@@ -152,7 +199,9 @@ pub fn get(ip: SocketAddr, path: &str, dest: &Path, progress: &mut dyn FnMut(u64
             Ok(n)
         }
         Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
+            if done == 0 {
+                let _ = std::fs::remove_file(&tmp);
+            }
             Err(e)
         }
     }
@@ -230,5 +279,40 @@ mod tests {
         assert_eq!(encode_path("/"), "/files/");
         assert_eq!(encode_path("/docs/a b.txt"), "/files/docs/a%20b.txt");
         assert_eq!(encode_path("é/#?.bin"), "/files/%C3%A9/%23%3F.bin");
+    }
+
+    #[test]
+    fn reprise_sur_fichier_part_et_conservation_si_interrompu() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            // 1er appel : répond 200 avec Content-Length: 10 mais coupe après 5 octets
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut req1 = [0u8; 512];
+            let _ = s1.read(&mut req1);
+            s1.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 10\r\nConnection: close\r\n\r\n01234").unwrap();
+            drop(s1);
+            // 2e appel : doit envoyer Range: bytes=5- et recevoir 206 avec la seconde moitié
+            let (mut s2, _) = listener.accept().unwrap();
+            let mut req2 = [0u8; 512];
+            let n = s2.read(&mut req2).unwrap();
+            let head = String::from_utf8_lossy(&req2[..n]).to_ascii_lowercase();
+            assert!(head.contains("range: bytes=5-"), "en-tête Range attendu : {head}");
+            s2.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 5-9/10\r\nContent-Length: 5\r\nConnection: close\r\n\r\n56789").unwrap();
+        });
+        let dir = std::env::temp_dir().join(format!("mesh-fc-reprise-{}", mesh_core::NodeId::random().unwrap().short()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("test.bin");
+        let part = dir.join("test.bin.part");
+        // 1er essai interrompu : échoue mais conserve `.part` avec les 5 premiers octets
+        assert!(get(addr, "/test.bin", &dest, &mut |_, _| {}).is_err());
+        assert_eq!(std::fs::read(&part).unwrap(), b"01234");
+        // 2e essai : reprend à 5 et renomme en `test.bin`
+        let n = get(addr, "/test.bin", &dest, &mut |_, _| {}).unwrap();
+        assert_eq!(n, 10);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"0123456789");
+        assert!(!part.exists());
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

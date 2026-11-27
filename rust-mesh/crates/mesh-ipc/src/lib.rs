@@ -130,7 +130,7 @@ pub enum Request {
         #[serde(default)]
         allow: Option<Vec<String>>,
     },
-    /// Autorité : accorde (ou retire) un rôle (`exit`, `dns`, `invite`) à un nœud ; effectif à son prochain renouvellement.
+    /// Autorité : accorde (ou retire) un rôle (`exit`, `dns`, `invite`, `authority` ou `tag:<nom>`) à un nœud ; effectif à son prochain renouvellement.
     Grant {
         target: String,
         role: String,
@@ -194,6 +194,9 @@ pub struct MeshInfo {
     pub state: String,
     #[serde(default)]
     pub status: Option<DaemonStatus>,
+    /// État d'une migration F7 en cours ou exécutée sur ce mesh (Contrats v35/v37), si présent.
+    #[serde(default)]
+    pub migration: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

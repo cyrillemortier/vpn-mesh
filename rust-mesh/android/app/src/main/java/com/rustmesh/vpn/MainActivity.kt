@@ -406,6 +406,52 @@ class MainActivity : Activity() {
         scanButton.isEnabled = false
         toast("Connexion au réseau…")
         val dir = MeshVpnService.stateDir(this)
+        val isUrl = input.startsWith("http://") || input.startsWith("https://")
+        var promptDialog: AlertDialog? = null
+        var promptedCode = ""
+        val promptPoller = object : Runnable {
+            override fun run() {
+                if (!joining) return
+                val p = MeshBridge.parse(MeshBridge.nativeJoinPrompt())
+                if (p.optBoolean("pending")) {
+                    val userCode = p.strOrEmpty("userCode")
+                    val uri = p.strOrEmpty("verificationUriComplete").ifEmpty { p.strOrEmpty("verificationUri") }
+                    if (userCode.isNotEmpty() && userCode != promptedCode) {
+                        promptedCode = userCode
+                        promptDialog?.dismiss()
+                        promptDialog = AlertDialog.Builder(this@MainActivity)
+                            .setTitle("Connexion Keycloak requise")
+                            .setMessage(
+                                "Ce lien exige une authentification.\n\n" +
+                                    "Code de vérification : $userCode\n\n" +
+                                    "Ouvrez la page de connexion dans le navigateur, identifiez-vous, puis revenez dans l'application."
+                            )
+                            .setCancelable(false)
+                            .setPositiveButton("Ouvrir la page de connexion", null)
+                            .setNegativeButton("Annuler") { _, _ ->
+                                MeshBridge.nativeJoinCancel()
+                            }
+                            .create()
+                            .also { dlg ->
+                                dlg.setOnShowListener {
+                                    dlg.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
+                                        if (uri.isNotEmpty()) {
+                                            runCatching {
+                                                startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(uri)))
+                                            }.onFailure {
+                                                toast("Impossible d'ouvrir : $uri")
+                                            }
+                                        }
+                                    }
+                                }
+                                dlg.show()
+                            }
+                    }
+                }
+                if (joining) handler.postDelayed(this, 400L)
+            }
+        }
+        if (isUrl) handler.postDelayed(promptPoller, 400L)
         io.execute {
             var backup: File? = null
             if (leave) {
@@ -417,7 +463,7 @@ class MainActivity : Activity() {
                 backup = backupAndLeave()
             }
             val res = MeshBridge.parse(
-                if (input.startsWith("http://") || input.startsWith("https://")) {
+                if (isUrl) {
                     MeshBridge.nativeJoinUrl(dir, input, name)
                 } else {
                     MeshBridge.nativeJoinInvite(dir, input, name)
@@ -425,6 +471,9 @@ class MainActivity : Activity() {
             )
             if (!res.optBoolean("ok") && backup != null) restoreBackup(backup)
             runOnUiThread {
+                handler.removeCallbacks(promptPoller)
+                promptDialog?.dismiss()
+                promptDialog = null
                 joining = false
                 joinButton.isEnabled = true
                 scanButton.isEnabled = true
@@ -742,6 +791,12 @@ class MainActivity : Activity() {
             sb.append("Pairs : $n")
             if (off > 0) sb.append(" (+ $off hors ligne)")
             exitLabel(st)?.let { sb.append("\nSortie : $it") }
+            st.strOrEmpty("nat_type").takeIf { it.isNotEmpty() && it != "inconnu" }?.let { sb.append("\nNAT : $it") }
+            val pubEps = st.optJSONArray("public_endpoints")
+            if (pubEps != null && pubEps.length() > 0) {
+                val eps = (0 until pubEps.length()).mapNotNull { pubEps.optString(it).takeIf(String::isNotEmpty) }
+                if (eps.isNotEmpty()) sb.append("\nEndpoints publics : ${eps.joinToString(", ")}")
+            }
         } else {
             sb.append(if (running) "Démarrage…" else "VPN arrêté")
         }
@@ -979,6 +1034,26 @@ class MainActivity : Activity() {
             text = "Les noms des domaines annoncés par un nœud du mesh sont résolus par ses serveurs, à travers le tunnel. Pris en compte au prochain démarrage du VPN."
             textSize = 12f
         })
+        val ipv6Was = Settings.ipv6Enabled(this)
+        val ipv6Box = CheckBox(this).apply {
+            text = "IPv6 dans le mesh"
+            isChecked = ipv6Was
+        }
+        box.addView(ipv6Box)
+        box.addView(TextView(this).apply {
+            text = "Active l'adressage IPv6 ULA du mesh (Contrats v21/v36). Effectif au redémarrage du VPN."
+            textSize = 12f
+        })
+        val wifiLowLatWas = Settings.wifiLowLatency(this)
+        val wifiLowLatBox = CheckBox(this).apply {
+            text = "Wi-Fi faible latence en veille"
+            isChecked = wifiLowLatWas
+        }
+        box.addView(wifiLowLatBox)
+        box.addView(TextView(this).apply {
+            text = "Maintient le Wi-Fi en mode faible latence pendant que le VPN est actif pour éviter les pics de latence écran éteint (N7)."
+            textSize = 12f
+        })
 
         // Partage d'un dossier (Contrats v28) : accessible aux appareils du même propriétaire, dans le mesh seulement.
         val dir = MeshVpnService.stateDir(this)
@@ -1099,6 +1174,16 @@ class MainActivity : Activity() {
                 Settings.setIntervalSec(this, Settings.intervalsSec[spin.selectedItemPosition])
                 Settings.setDnsEnabled(this, dnsBox.isChecked)
                 Settings.setDnsSharedEnabled(this, dnsSharedBox.isChecked)
+                Settings.setIpv6Enabled(this, ipv6Box.isChecked)
+                Settings.setWifiLowLatency(this, wifiLowLatBox.isChecked)
+                if (ipv6Box.isChecked != ipv6Was && isMember()) {
+                    val r = MeshBridge.parse(MeshBridge.nativeSetIpv6(dir, ipv6Box.isChecked))
+                    if (!r.optBoolean("ok")) {
+                        toast("IPv6 : ${r.optString("error", "échec")}")
+                    } else if (MeshVpnService.running) {
+                        startForegroundService(Intent(this, MeshVpnService::class.java).setAction(MeshVpnService.ACTION_RESTART))
+                    }
+                }
                 if (shareBox.isChecked != shareWas) {
                     val r = MeshBridge.parse(MeshBridge.nativeFilesShare(dir, if (shareBox.isChecked) "1" else "0", Settings.shareDir(this)))
                     if (!r.optBoolean("ok")) {

@@ -30,6 +30,7 @@ const AUTHORITY_KEY_FILE: &str = "authority/authority.key";
 const AUTHORITY_KEY_SEALED: &str = "authority/authority.key.sealed";
 
 pub mod authority;
+pub mod frost;
 pub mod prune;
 pub mod k8s;
 pub mod context;
@@ -629,8 +630,9 @@ pub(crate) fn admit_core(authority_dir: &Path, body: &JoinRequestBody, o: &Admit
         bail!("aucun mesh dans {} : lancez d'abord `mesh init`", authority_dir.display());
     }
     let mesh: MeshParams = read_toml(&mesh_path)?;
-    let identity = load_authority_key(authority_dir, &mesh)
-        .map_err(|_| anyhow!("ce nœud n'est pas l'autorité du mesh « {} » : `admit` doit être lancé sur l'autorité", mesh.name))?;
+    if !frost::has_authority_capability(authority_dir, &mesh) {
+        bail!("ce nœud n'est pas l'autorité du mesh « {} » : `admit` doit être lancé sur l'autorité", mesh.name);
+    }
     let node_cfg: NodeConfig = read_toml(&authority_dir.join(NODE_FILE))?;
     let body = body.clone();
     let (crl, _) = load_revocations(authority_dir, &mesh);
@@ -641,9 +643,9 @@ pub(crate) fn admit_core(authority_dir: &Path, body: &JoinRequestBody, o: &Admit
     let mut ipam = load_ipam(authority_dir)?;
     let key = body.node_id.to_string();
     // Contrats v10 : remplacement prouvé d'anciennes identités (révocation dans la même transaction).
-    let (new_crl, freed_ip) = apply_replacements(authority_dir, &mesh, &identity, &body, &mut ipam, now)?;
+    let (new_crl, freed_ip) = apply_replacements(authority_dir, &mesh, &body, &mut ipam, now)?;
     let (new_crl, freed_ip, inherited_roles, inherited_routes) = match &o.replace_name {
-        Some(name) => k8s::replace_by_name(authority_dir, &mesh, &identity, &body, &mut ipam, name, now, new_crl, freed_ip)?,
+        Some(name) => k8s::replace_by_name(authority_dir, &mesh, &body, &mut ipam, name, now, new_crl, freed_ip)?,
         None => (new_crl, freed_ip, Vec::new(), Vec::new()),
     };
     // Contrats v20 : la dernière adresse hôte est celle du résolveur DNS du mesh, jamais attribuée à un nœud.
@@ -713,7 +715,7 @@ pub(crate) fn admit_core(authority_dir: &Path, body: &JoinRequestBody, o: &Admit
         owner: o.owner.as_ref().map(|(n, _)| n.clone()),
         owner_sub: o.owner.as_ref().map(|(_, s)| s.clone()),
     };
-    let signed = sign_member(&identity, &cert)?;
+    let signed = frost::sign_cert_with(authority_dir, &mesh, &cert)?;
     ipam.nodes.insert(cert.node_id.to_string(), IssuedNode::from_cert(&cert, ttl));
 
     let seeds = if o.seeds.is_empty() {
@@ -745,7 +747,6 @@ pub(crate) fn admit_core(authority_dir: &Path, body: &JoinRequestBody, o: &Admit
 fn apply_replacements(
     dir: &Path,
     mesh: &MeshParams,
-    identity: &DeviceIdentity,
     body: &JoinRequestBody,
     ipam: &mut Ipam,
     now: u64,
@@ -787,7 +788,7 @@ fn apply_replacements(
         return Ok((None, freed));
     }
     let list = RevocationList { mesh_id: mesh.mesh_id, version: cur.version + 1, entries, issued_at: now };
-    let signed = mesh_crypto::sign_revocations(identity, &list)?;
+    let signed = frost::sign_revocations_with(dir, mesh, &list)?;
     write_toml(&dir.join(REVOCATIONS_FILE), &signed)?;
     Ok((Some(signed), freed))
 }
@@ -906,8 +907,9 @@ fn authority_seeds(dir: &Path, node_cfg: &NodeConfig) -> Vec<String> {
 pub fn create_invite(authority_dir: &Path, o: &InviteOptions) -> Result<String> {
     let mesh: MeshParams = read_toml(&authority_dir.join(MESH_FILE))
         .map_err(|_| anyhow!("aucun mesh dans {}", authority_dir.display()))?;
-    let identity = load_authority_key(authority_dir, &mesh)
-        .map_err(|_| anyhow!("ce nœud n'est pas l'autorité du mesh « {} » : impossible de créer une invitation", mesh.name))?;
+    if !frost::has_authority_capability(authority_dir, &mesh) {
+        bail!("ce nœud n'est pas l'autorité du mesh « {} » : impossible de créer une invitation", mesh.name);
+    }
     if o.max_uses == 0 || o.ttl_secs == 0 {
         bail!("max_uses et ttl doivent être > 0");
     }
@@ -921,7 +923,7 @@ pub fn create_invite(authority_dir: &Path, o: &InviteOptions) -> Result<String> 
     };
     let body = InviteBody {
         version: 1,
-        mesh,
+        mesh: mesh.clone(),
         invite_id: InviteId::random()?,
         issuer: cfg.node_id,
         seeds: if o.seeds.is_empty() { authority_seeds(authority_dir, &cfg) } else { o.seeds.clone() },
@@ -935,7 +937,7 @@ pub fn create_invite(authority_dir: &Path, o: &InviteOptions) -> Result<String> 
         oidc_issuer: oidc.as_ref().filter(|_| requires_oidc).map(|c| c.issuer.clone()),
         oidc_client_id: oidc.as_ref().filter(|_| requires_oidc).map(|c| c.client_id.clone()),
     };
-    let invite = mesh_crypto::sign_invite(&identity, &body)?;
+    let invite = frost::sign_invite_with(authority_dir, &mesh, &body)?;
     Ok(mesh_core::encode_token(INVITE_PREFIX, &invite)?)
 }
 
@@ -954,7 +956,7 @@ pub fn load_oidc(authority_dir: &Path) -> Result<Option<OidcConfig>> {
 
 /// Définit la configuration OIDC (autorité uniquement) ; lance le préchargement du JWKS.
 pub fn set_oidc(authority_dir: &Path, cfg: &OidcConfig) -> Result<()> {
-    authority_identity(authority_dir)?;
+    require_authority(authority_dir)?;
     if cfg.issuer.trim().is_empty() || cfg.client_id.trim().is_empty() {
         bail!("issuer et client_id sont obligatoires");
     }
@@ -968,7 +970,7 @@ pub fn set_oidc(authority_dir: &Path, cfg: &OidcConfig) -> Result<()> {
 
 /// Supprime la configuration OIDC (les nouvelles invitations n'exigeront plus OIDC).
 pub fn clear_oidc(authority_dir: &Path) -> Result<()> {
-    authority_identity(authority_dir)?;
+    require_authority(authority_dir)?;
     match std::fs::remove_file(authority_dir.join(OIDC_FILE)) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -994,7 +996,9 @@ impl NodeAdmission {
         // L'autorité ne fait confiance qu'à SES propres paramètres : l'invitation
         // doit être signée par sa clé et porter son mesh_id/authority_key.
         let mesh: MeshParams = read_toml(&self.dir.join(MESH_FILE))?;
-        load_authority_key(&self.dir, &mesh).map_err(|_| anyhow!("nœud non autorité"))?;
+        if !frost::has_authority_capability(&self.dir, &mesh) {
+            bail!("nœud non autorité");
+        }
         let now = mesh_core::now_secs();
         let inv = mesh_crypto::verify_invite_for(&join.invite, &mesh, now)
             .map_err(|e| anyhow!("invitation invalide : {e}"))?;
@@ -1705,28 +1709,49 @@ pub fn set_dns_use_shared(dir: &Path, on: bool) -> Result<()> {
     Ok(())
 }
 
-/// Accorde (`grant`) ou retire un rôle à un nœud (autorité uniquement). Rôles gérés : `exit`, `dns`, `invite` et `authority`.
+fn validate_role_or_tag(role: &str) -> Result<String> {
+    if mesh_core::is_tag(role) {
+        mesh_core::normalize_tag(role)
+            .ok_or_else(|| anyhow!("étiquette invalide : « {role} » (1..=32 caractères parmi [a-z0-9_-])"))
+    } else if matches!(role, "exit" | "dns" | "invite" | "authority") {
+        Ok(role.to_string())
+    } else {
+        bail!("rôle « {role} » non géré par `grant` (rôles : exit, dns, invite, authority, ou tag:<nom>)")
+    }
+}
+
+/// Pose ou retire une étiquette (`tag:<nom>`) sur un nœud (autorité uniquement, Contrats v37).
+pub fn set_tag(dir: &Path, target: &str, tag: &str, remove: bool) -> Result<NodeRecord> {
+    let norm = mesh_core::normalize_tag(tag)
+        .ok_or_else(|| anyhow!("étiquette invalide : « {tag} » (1..=32 caractères parmi [a-z0-9_-])"))?;
+    set_role(dir, target, &norm, !remove)
+}
+
+/// Accorde (`grant`) ou retire un rôle (ou une étiquette `tag:<nom>`) à un nœud (autorité uniquement).
+/// Rôles gérés : `exit`, `dns`, `invite`, `authority` et toute étiquette valide `tag:<nom>`.
 ///
 /// L'enregistrement de l'IPAM est la source des certificats renouvelés : le nœud reçoit le nouveau rôle à son prochain
 /// renouvellement (immédiat avec `mesh renew` sur ce nœud, sinon aux deux tiers de la vie du certificat). L'écriture passe par
 /// `authority::submit` (`AuthCmd::SetRole`) : répliquée par Raft, appliquée localement sur une autorité unique. Pour le nœud
 /// local (autorité qui s'accorde un rôle), le certificat local est ré-émis tout de suite (redémarrage du démon pour l'appliquer).
 pub fn set_role(dir: &Path, target: &str, role: &str, grant: bool) -> Result<NodeRecord> {
-    if !matches!(role, "exit" | "dns" | "invite" | "authority") {
-        bail!("rôle « {role} » non géré par `grant` (rôles : exit, dns, invite, authority)");
-    }
-    let (mesh, identity) = authority_identity(dir)?;
+    let role = validate_role_or_tag(role)?;
+    let mesh = require_authority(dir)?;
     let cfg: NodeConfig = read_toml(&dir.join(NODE_FILE))?;
     let t = target.trim();
     let is_local = t == cfg.name || (t.len() >= 4 && cfg.node_id.to_string().starts_with(&t.to_ascii_lowercase()));
-    if is_local && identity.public() == mesh.authority_key && read_toml::<SignedCert>(&dir.join(CERT_FILE)).is_ok() {
+    if is_local
+        && !authority::has_backend(dir)
+        && load_identity(dir).is_ok_and(|id| id.public() == mesh.authority_key)
+        && read_toml::<SignedCert>(&dir.join(CERT_FILE)).is_ok()
+    {
         let mut cert: MemberCert = read_toml::<SignedCert>(&dir.join(CERT_FILE))?
             .decode_unverified()
             .map_err(|e| anyhow!("certificat local illisible : {e}"))?;
-        edit_roles(&mut cert.roles, role, grant);
+        edit_roles(&mut cert.roles, &role, grant);
         cert.serial += 1;
         cert.issued_at = mesh_core::now_secs();
-        let signed = sign_member(&identity, &cert)?;
+        let signed = frost::sign_cert_with(dir, &mesh, &cert)?;
         write_toml(&dir.join(CERT_FILE), &signed)?;
         return Ok(NodeRecord {
             name: cert.name.clone(),
@@ -1739,7 +1764,7 @@ pub fn set_role(dir: &Path, target: &str, role: &str, grant: bool) -> Result<Nod
             roles: cert.roles.clone(),
         });
     }
-    let reply = authority::submit(dir, authority::AuthCmd::SetRole { target: target.to_string(), role: role.to_string(), grant, now: mesh_core::now_secs() })
+    let reply = authority::submit(dir, authority::AuthCmd::SetRole { target: target.to_string(), role, grant, now: mesh_core::now_secs() })
         .map_err(|e| anyhow!("{e}"))?;
     if let Some(e) = &reply.error {
         bail!("{e}");
@@ -1772,10 +1797,8 @@ struct RoleInfo {
 
 /// Cœur déterministe de `AuthCmd::SetRole` : met à jour les rôles de l'enregistrement IPAM (source des renouvellements).
 fn set_role_core(dir: &Path, target: &str, role: &str, grant: bool) -> Result<Vec<u8>> {
-    if !matches!(role, "exit" | "dns" | "invite" | "authority") {
-        bail!("rôle « {role} » non géré par `grant` (rôles : exit, dns, invite, authority)");
-    }
-    let (mesh, _identity) = authority_identity(dir)?;
+    let role = validate_role_or_tag(role)?;
+    let mesh = require_authority(dir)?;
     let mut ipam = load_ipam(dir)?;
     let id = resolve_target(&ipam, target)?;
     let (crl, _) = load_revocations(dir, &mesh);
@@ -1786,7 +1809,7 @@ fn set_role_core(dir: &Path, target: &str, role: &str, grant: bool) -> Result<Ve
         .nodes
         .get_mut(&id.to_string())
         .ok_or_else(|| anyhow!("aucun enregistrement pour ce nœud (certificat antérieur à la v3) : il doit d'abord se renouveler"))?;
-    edit_roles(&mut rec.roles, role, grant);
+    edit_roles(&mut rec.roles, &role, grant);
     let info = RoleInfo {
         name: rec.name.clone(),
         node_id: id,
@@ -1992,9 +2015,9 @@ pub fn load(dir: &Path) -> Result<LoadedNode> {
 }
 
 impl LoadedNode {
-    /// Ce nœud porte la clé d'autorité (fondateur ou réplique d'autorité).
+    /// Ce nœud porte la clé d'autorité (fondateur, réplique d'autorité ou signataire à seuil FROST).
     pub fn is_authority(&self) -> bool {
-        self.mesh.authority_key == self.identity.public() || load_authority_key(&self.dir, &self.mesh).is_ok()
+        self.mesh.authority_key == self.identity.public() || frost::has_authority_capability(&self.dir, &self.mesh)
     }
 
     /// Réplique d'autorité : clé d'autorité distincte de l'identité du nœud (signe JoinResponse / RenewResponse).
@@ -2274,6 +2297,14 @@ fn authority_identity(dir: &Path) -> Result<(MeshParams, DeviceIdentity)> {
     Ok((mesh, identity))
 }
 
+pub(crate) fn require_authority(dir: &Path) -> Result<MeshParams> {
+    let mesh: MeshParams = read_toml(&dir.join(MESH_FILE)).map_err(|_| anyhow!("aucun mesh dans {}", dir.display()))?;
+    if !frost::has_authority_capability(dir, &mesh) {
+        bail!("ce nœud n'est pas l'autorité du mesh « {} »", mesh.name);
+    }
+    Ok(mesh)
+}
+
 /// Clé qui signe pour l'autorité (Contrats v11), dans l'ordre : fichier chiffré `authority/authority.key.sealed`
 /// (réplique, `MESH_STATE_KEY_FILE`), fichier `authority/authority.key` (réplique sans clé d'état), puis
 /// `identity.key` du fondateur (autorité unique : l'identité du nœud EST la clé d'autorité). Doit correspondre à `mesh.authority_key`.
@@ -2294,9 +2325,9 @@ pub fn load_authority_key(dir: &Path, mesh: &MeshParams) -> Result<DeviceIdentit
     Ok(id)
 }
 
-/// Ce répertoire d'état détient la clé d'autorité (fondateur ou réplique).
+/// Ce répertoire d'état détient la capacité d'autorité (fondateur, réplique ou signataire à seuil FROST).
 pub fn is_authority(dir: &Path) -> bool {
-    read_toml::<MeshParams>(&dir.join(MESH_FILE)).is_ok_and(|m| load_authority_key(dir, &m).is_ok())
+    read_toml::<MeshParams>(&dir.join(MESH_FILE)).is_ok_and(|m| frost::has_authority_capability(dir, &m))
 }
 
 /// Écrit la clé d'autorité d'une réplique : chiffrée si une clé d'état est configurée, sinon en clair (0600).
@@ -2356,7 +2387,7 @@ pub fn revoke(dir: &Path, target: &str, reason: &str) -> Result<(RevokedEntry, S
 }
 
 fn revoke_core(dir: &Path, target: &str, reason: &str, now: u64) -> Result<(RevokedEntry, SignedRevocationList)> {
-    let (mesh, identity) = authority_identity(dir)?;
+    let mesh = require_authority(dir)?;
     let ipam = load_ipam(dir)?;
     let id = resolve_target(&ipam, target)?;
     // Seule la clé d'autorité elle-même est irrévocable ; une réplique votante (identité distincte) peut l'être :
@@ -2382,7 +2413,7 @@ fn revoke_core(dir: &Path, target: &str, reason: &str, now: u64) -> Result<(Revo
     let mut entries = cur.entries.clone();
     entries.push(entry.clone());
     let list = RevocationList { mesh_id: mesh.mesh_id, version: cur.version + 1, entries, issued_at: now };
-    let signed = mesh_crypto::sign_revocations(&identity, &list)?;
+    let signed = frost::sign_revocations_with(dir, &mesh, &list)?;
     write_toml(&dir.join(REVOCATIONS_FILE), &signed)?;
     Ok((entry, signed))
 }
@@ -2401,7 +2432,7 @@ pub struct NodeRecord {
 
 /// Certificats émis par l'autorité (`mesh nodes`).
 pub fn list_nodes(dir: &Path) -> Result<Vec<NodeRecord>> {
-    let (mesh, _) = authority_identity(dir)?;
+    let mesh = require_authority(dir)?;
     let ipam = load_ipam(dir)?;
     let (crl, _) = load_revocations(dir, &mesh);
     let mut v: Vec<NodeRecord> = ipam
@@ -2472,7 +2503,7 @@ impl std::fmt::Display for CallerError {
 /// À exécuter sur l'autorité.
 pub fn invite_caller(dir: &Path, ip: Ipv4Addr) -> std::result::Result<InviteCaller, CallerError> {
     let internal = |e: anyhow::Error| CallerError::Internal(format!("{e:#}"));
-    let (mesh, _) = authority_identity(dir).map_err(internal)?;
+    let mesh = require_authority(dir).map_err(internal)?;
     let ipam = load_ipam(dir).map_err(internal)?;
     let (crl, _) = load_revocations(dir, &mesh);
     // Une même IP peut porter plusieurs certificats : un nœud remplacé (pod k8s relancé, Contrats
@@ -2511,7 +2542,7 @@ pub fn renew_cert(dir: &Path, presented: &MemberCert) -> Result<SignedCert> {
 }
 
 fn renew_core(dir: &Path, presented: &MemberCert, now: u64) -> Result<SignedCert> {
-    let (mesh, identity) = authority_identity(dir)?;
+    let mesh = require_authority(dir)?;
     let (crl, _) = load_revocations(dir, &mesh);
     if let Some(e) = crl.get(&presented.node_id) {
         bail!("nœud révoqué (motif : {})", e.reason);
@@ -2548,10 +2579,23 @@ fn renew_core(dir: &Path, presented: &MemberCert, now: u64) -> Result<SignedCert
         owner: rec.owner.clone(),
         owner_sub: rec.owner_sub.clone(),
     };
-    let signed = sign_member(&identity, &cert)?;
+    let signed = frost::sign_cert_with(dir, &mesh, &cert)?;
     ipam.nodes.insert(key, IssuedNode::from_cert(&cert, rec.ttl_secs));
     write_toml(&dir.join(IPAM_FILE), &ipam)?;
     Ok(signed)
+}
+
+/// Résumé court de l'état de migration F7 d'un répertoire de mesh (`"vers <cible> (<état>)"`, Contrats v35/v37),
+/// d'après l'ordre du contexte signé (`context.toml`) et le dernier état traité (`migration.toml`).
+pub fn migration_summary(dir: &Path) -> Option<String> {
+    let ctx_order = load_context(dir).and_then(|(c, _)| c.federation.migration);
+    let local = migration::local_state(dir);
+    match (ctx_order, local) {
+        (Some(o), Some(l)) if l.serial >= o.serial => Some(format!("vers {} ({})", l.to_mesh, l.state)),
+        (Some(o), _) => Some(format!("vers {} (pending)", o.to_mesh.name)),
+        (None, Some(l)) if !l.to_mesh.is_empty() && !l.state.is_empty() => Some(format!("vers {} ({})", l.to_mesh, l.state)),
+        _ => None,
+    }
 }
 
 pub fn status_file(dir: &Path) -> PathBuf {
@@ -3388,6 +3432,15 @@ mod tests {
         set_role(&a, "tel", "exit", false).unwrap();
         assert!(!renew_cert(&a, &cert).unwrap().decode_unverified().unwrap().can_exit());
         assert!(set_role(&a, "inconnu", "exit", true).is_err());
+        // étiquettes (tag:<nom>) : accordées, normalisées, reprises au renouvellement et dans le contexte
+        let rec = set_tag(&a, "tel", "Serveur_1", false).unwrap();
+        assert!(rec.roles.contains(&"tag:serveur_1".to_string()));
+        let after_tag = renew_cert(&a, &cert).unwrap().decode_unverified().unwrap();
+        assert!(after_tag.has_tag("serveur_1") && after_tag.has_tag("TAG:SERVEUR_1"));
+        assert!(load_context(&a).unwrap().0.member(&cert.node_id).unwrap().roles.contains(&"tag:serveur_1".to_string()));
+        set_tag(&a, "tel", "tag:serveur_1", true).unwrap();
+        assert!(!renew_cert(&a, &cert).unwrap().decode_unverified().unwrap().has_tag("serveur_1"));
+        assert!(set_tag(&a, "tel", "mauvais tag!", false).is_err());
         // l'autorité elle-même : certificat local ré-émis
         let before = load(&a).unwrap().cert_body.serial;
         set_role(&a, &load(&a).unwrap().config.node_id.to_string(), "exit", true).unwrap();

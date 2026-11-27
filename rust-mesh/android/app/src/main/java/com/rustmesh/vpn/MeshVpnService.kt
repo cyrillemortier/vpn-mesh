@@ -23,6 +23,7 @@ import java.net.InetAddress
 /** Service VPN au premier plan : établit le TUN et lance le moteur Rust. */
 class MeshVpnService : VpnService() {
     private var tun: ParcelFileDescriptor? = null
+    private var wifiLock: android.net.wifi.WifiManager.WifiLock? = null
     private val main = Handler(Looper.getMainLooper())
 
     /** Nombre de relevés consécutifs en désaccord avec la configuration appliquée (évite de reconstruire sur un battement). */
@@ -125,6 +126,21 @@ class MeshVpnService : VpnService() {
         }
         lastError = null
         running = true
+        if (Settings.wifiLowLatency(this)) {
+            runCatching {
+                val wm = applicationContext.getSystemService(android.net.wifi.WifiManager::class.java)
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm?.createWifiLock(mode, "rust-mesh:vpn")?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }.onFailure { Log.w(TAG, "WifiLock indisponible : ${it.message}") }
+        }
         TrafficMonitor.start(this)
         main.removeCallbacks(exitWatch)
         if (exit != null) main.postDelayed(exitWatch, EXIT_POLL_MS)
@@ -226,6 +242,8 @@ class MeshVpnService : VpnService() {
         main.removeCallbacks(exitWatch)
         TrafficMonitor.stop() // dernier relevé avant l'arrêt du moteur
         MeshBridge.nativeStop()
+        wifiLock?.let { runCatching { if (it.isHeld) it.release() } }
+        wifiLock = null
         tun?.let { runCatching { it.close() } } // fd déjà détaché : sans effet
         tun = null
         running = false

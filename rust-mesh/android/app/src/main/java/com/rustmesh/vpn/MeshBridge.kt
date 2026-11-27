@@ -20,6 +20,15 @@ object MeshBridge {
     /** Lien d'enrôlement `https://hôte/j/<code>#ak=<empreinte>` : JSON `{ok, meshIp, meshName}` ou `{ok:false, error}`. */
     @JvmStatic external fun nativeJoinUrl(stateDir: String, url: String, name: String): String
 
+    /** État du device flow OIDC (Keycloak) lors d'une adhésion en cours : JSON `{pending, verificationUri, verificationUriComplete, userCode, expiresIn}`. */
+    @JvmStatic external fun nativeJoinPrompt(): String
+
+    /** Annule l'attente du device flow OIDC en cours. */
+    @JvmStatic external fun nativeJoinCancel()
+
+    /** Active ou coupe l'IPv6 dans le mesh (`node.toml`, Contrats v21/v36) : JSON `{ok, ipv6}` ou `{ok:false, error}`. */
+    @JvmStatic external fun nativeSetIpv6(stateDir: String, on: Boolean): String
+
     /** Identité locale (certificat) : JSON `{ok, meshIp, roles[], canInvite, isAuthority, revoked}`. */
     @JvmStatic external fun nativeIdentity(stateDir: String): String
 

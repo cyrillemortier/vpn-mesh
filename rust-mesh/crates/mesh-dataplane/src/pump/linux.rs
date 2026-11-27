@@ -23,6 +23,218 @@ const MAXB: usize = 256;
 const POLL_MS: i32 = 200;
 const OFF: usize = VIRTIO_NET_HDR_LEN;
 
+fn parse_worker_count(env: Option<&str>, avail: Option<usize>) -> usize {
+    if let Some(s) = env
+        && let Ok(n) = s.trim().parse::<usize>()
+    {
+        return n.clamp(1, 16);
+    }
+    avail.map(|n| n.clamp(1, 4)).unwrap_or(2)
+}
+
+/// Nombre de workers crypto du chemin rapide Linux : `RUST_MESH_WORKERS` (borné à `1..=16`),
+/// sinon `available_parallelism` borné à `1..=4` (repli à 2).
+pub fn worker_count() -> usize {
+    let env = std::env::var("RUST_MESH_WORKERS").ok();
+    let avail = std::thread::available_parallelism().ok().map(|n| n.get());
+    parse_worker_count(env.as_deref(), avail)
+}
+
+/// Regroupe un lot de `(index_paquet, index_pair)` par pair `pi` en préservant l'ordre des paquets
+/// pour chaque pair. Renvoie le nombre de pairs distincts dans le lot.
+pub fn partition_by_peer(items: &[(usize, usize)], groups: &mut Vec<(usize, Vec<usize>)>) -> usize {
+    groups.clear();
+    for &(pkt_idx, pi) in items {
+        if let Some((_, list)) = groups.iter_mut().find(|(p, _)| *p == pi) {
+            list.push(pkt_idx);
+        } else {
+            groups.push((pi, vec![pkt_idx]));
+        }
+    }
+    groups.len()
+}
+
+struct PktBuf {
+    plain: Vec<u8>,
+    cipher: Vec<u8>,
+    cipher_len: usize,
+}
+
+struct PeerJob {
+    pi: usize,
+    ep: SocketAddr,
+    pkts: Vec<PktBuf>,
+}
+
+fn run_peer_jobs(table: &DataTable, jobs: &mut [PeerJob]) {
+    for job in jobs {
+        let sh = &table.peers[job.pi].shared;
+        let mut g = sh.tunn();
+        for p in &mut job.pkts {
+            p.cipher_len = match g.encapsulate(&p.plain, &mut p.cipher) {
+                TunnResult::WriteToNetwork(d) => {
+                    sh.count_tx_pkt();
+                    d.len()
+                }
+                _ => 0,
+            };
+        }
+    }
+}
+
+struct WorkerHandle {
+    tx: Option<std::sync::mpsc::SyncSender<(Arc<DataTable>, Vec<PeerJob>)>>,
+    rx: std::sync::mpsc::Receiver<Vec<PeerJob>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+/// Pool de workers dédiés (`mesh-tx-w1..`) pour chiffrer plusieurs pairs en parallèle
+/// sans toucher au chemin mono-pair zéro-copie.
+pub struct CryptoPool {
+    workers: Vec<WorkerHandle>,
+    slot: usize,
+    free_pkts: Vec<PktBuf>,
+}
+
+impl CryptoPool {
+    pub fn new(workers: usize, slot: usize) -> Self {
+        let helper_count = workers.saturating_sub(1);
+        let mut handles = Vec::with_capacity(helper_count);
+        for w in 0..helper_count {
+            let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<(Arc<DataTable>, Vec<PeerJob>)>(1);
+            let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<Vec<PeerJob>>(1);
+            if let Ok(h) = std::thread::Builder::new()
+                .name(format!("mesh-tx-w{}", w + 1))
+                .spawn(move || {
+                    while let Ok((table, mut jobs)) = job_rx.recv() {
+                        run_peer_jobs(&table, &mut jobs);
+                        if done_tx.send(jobs).is_err() {
+                            break;
+                        }
+                    }
+                })
+            {
+                handles.push(WorkerHandle { tx: Some(job_tx), rx: done_rx, handle: Some(h) });
+            }
+        }
+        Self { workers: handles, slot, free_pkts: Vec::with_capacity(MAXB) }
+    }
+
+    fn take_pkt(&mut self, src: &[u8]) -> PktBuf {
+        let mut p = self.free_pkts.pop().unwrap_or_else(|| PktBuf {
+            plain: Vec::with_capacity(self.slot),
+            cipher: vec![0u8; self.slot],
+            cipher_len: 0,
+        });
+        p.plain.clear();
+        p.plain.extend_from_slice(src);
+        if p.cipher.len() < self.slot {
+            p.cipher.resize(self.slot, 0);
+        }
+        p.cipher_len = 0;
+        p
+    }
+
+    /// Chiffre les groupes `(pi, indices_paquets)` : en parallèle sur les workers si `>= 2` pairs
+    /// et `workers > 1`, sinon directement dans `sb`.
+    pub fn encrypt_groups(
+        &mut self,
+        table: &Arc<DataTable>,
+        groups: &[(usize, Vec<usize>)],
+        bufs: &[Vec<u8>],
+        sizes: &[usize],
+        sb: &mut SendBatch,
+    ) {
+        if groups.len() <= 1 || self.workers.is_empty() {
+            for (pi, indices) in groups {
+                encrypt_peer_direct(table, *pi, indices, bufs, sizes, sb);
+            }
+            return;
+        }
+        let active = self.workers.len().min(groups.len() - 1);
+        let mut batches: Vec<Vec<PeerJob>> = (0..active).map(|_| Vec::new()).collect();
+        for (gi, (pi, indices)) in groups[1..].iter().enumerate() {
+            let Some(ep) = table.peers[*pi].shared.endpoint() else { continue };
+            let mut pkts = Vec::with_capacity(indices.len());
+            for &idx in indices {
+                pkts.push(self.take_pkt(&bufs[idx][..sizes[idx]]));
+            }
+            batches[gi % active].push(PeerJob { pi: *pi, ep, pkts });
+        }
+        let mut dispatched = Vec::with_capacity(active);
+        for (w, mut jobs) in batches.into_iter().enumerate() {
+            if jobs.is_empty() {
+                continue;
+            }
+            let sent = self.workers[w]
+                .tx
+                .as_ref()
+                .and_then(|tx| tx.send((table.clone(), jobs)).err());
+            if let Some(err) = sent {
+                jobs = err.0.1;
+                run_peer_jobs(table, &mut jobs);
+                self.commit_jobs(jobs, sb);
+            } else {
+                dispatched.push(w);
+            }
+        }
+        // Pendant que les workers chiffrent `groups[1..]`, ce thread chiffre `groups[0]` directement dans `sb`.
+        encrypt_peer_direct(table, groups[0].0, &groups[0].1, bufs, sizes, sb);
+        for w in dispatched {
+            if let Ok(jobs) = self.workers[w].rx.recv() {
+                self.commit_jobs(jobs, sb);
+            }
+        }
+    }
+
+    fn commit_jobs(&mut self, jobs: Vec<PeerJob>, sb: &mut SendBatch) {
+        for job in jobs {
+            for p in job.pkts {
+                if p.cipher_len > 0 {
+                    sb.tail()[..p.cipher_len].copy_from_slice(&p.cipher[..p.cipher_len]);
+                    sb.commit(p.cipher_len, job.ep);
+                }
+                self.free_pkts.push(p);
+            }
+        }
+    }
+}
+
+impl Drop for CryptoPool {
+    fn drop(&mut self) {
+        for w in &mut self.workers {
+            drop(w.tx.take());
+        }
+        for w in &mut self.workers {
+            if let Some(h) = w.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+fn encrypt_peer_direct(
+    table: &DataTable,
+    pi: usize,
+    indices: &[usize],
+    bufs: &[Vec<u8>],
+    sizes: &[usize],
+    sb: &mut SendBatch,
+) {
+    let sh = &table.peers[pi].shared;
+    let Some(ep) = sh.endpoint() else { return };
+    let mut g = sh.tunn();
+    for &idx in indices {
+        let pkt = &bufs[idx][..sizes[idx]];
+        let len = match g.encapsulate(pkt, sb.tail()) {
+            TunnResult::WriteToNetwork(d) => d.len(),
+            _ => continue,
+        };
+        sh.count_tx_pkt();
+        sb.commit(len, ep);
+    }
+}
+
 pub struct Pump {
     stop: Arc<AtomicBool>,
     handles: Vec<JoinHandle<()>>,
@@ -42,7 +254,8 @@ impl Pump {
         let gso = !no_gso && gso_supported(fd);
         let mtu = tun.mtu().unwrap_or(1500) as usize;
         let slot = (mtu + 128).next_multiple_of(64).max(2048);
-        info!(gso, gro, mtu, "chemin rapide Linux (offload TUN, 2 threads de données)");
+        let workers = worker_count();
+        info!(gso, gro, mtu, workers, "chemin rapide Linux (offload TUN, 2 threads de données)");
         let stop = Arc::new(AtomicBool::new(false));
         let mut handles = Vec::new();
         {
@@ -50,7 +263,7 @@ impl Pump {
             handles.push(
                 std::thread::Builder::new()
                     .name("mesh-tx".into())
-                    .spawn(move || tx_loop(&tun, &udp, publish, &ev, &stop, slot, gso, dns))?,
+                    .spawn(move || tx_loop(&tun, &udp, publish, &ev, &stop, slot, gso, dns, workers))?,
             );
         }
         {
@@ -88,6 +301,7 @@ fn tx_loop(
     slot: usize,
     gso: bool,
     dns: crate::dns::DnsTargets,
+    workers: usize,
 ) {
     let sync = std::ops::Deref::deref(tun);
     let mut reader = Reader::new(publish);
@@ -98,6 +312,9 @@ fn tx_loop(
     let mut sizes = vec![0usize; MAXB];
     let mut sb = SendBatch::new(MAXB, slot, gso);
     sb.set_v6(udp.local_addr().is_ok_and(|a| a.is_ipv6()));
+    let mut pool = CryptoPool::new(workers, slot);
+    let mut resolved = Vec::with_capacity(MAXB);
+    let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
     while !stop.load(Ordering::Relaxed) {
         if !poll_fd(tun_fd, libc::POLLIN, POLL_MS) {
             continue;
@@ -119,46 +336,60 @@ fn tx_loop(
             }
         }
         let table = reader.get();
-        {
-            let mut cur: Option<(usize, std::sync::MutexGuard<'_, Tunn>, Option<SocketAddr>)> = None;
-            for i in 0..n {
-                let pkt = &bufs[i][..sizes[i]];
-                // IPv4 et IPv6 (Contrats v21) par le même chemin : seule la recherche de la destination diffère.
-                let pi = match pkt.first().map(|b| b >> 4) {
-                    Some(4) if pkt.len() >= 20 => {
-                        let dst = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
-                        // DNS du mesh (Contrats v20) : transmis au thread de contrôle avant la table (la route par défaut d'une sortie l'avalerait).
-                        if dns.v4 == Some(dst) && crate::dns::is_dns_packet(pkt, dst) {
-                            let _ = ev.try_send(Event::Dns(pkt.to_vec()));
-                            continue;
-                        }
-                        table.lookup_flow(dst, || crate::exit::flow_hash(pkt))
+        resolved.clear();
+        let mut first_pi: Option<usize> = None;
+        let mut multi_peer = false;
+        for i in 0..n {
+            let pkt = &bufs[i][..sizes[i]];
+            // IPv4 et IPv6 (Contrats v21) par le même chemin : seule la recherche de la destination diffère.
+            let pi = match pkt.first().map(|b| b >> 4) {
+                Some(4) if pkt.len() >= 20 => {
+                    let dst = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
+                    // DNS du mesh (Contrats v20) : transmis au thread de contrôle avant la table (la route par défaut d'une sortie l'avalerait).
+                    if dns.v4 == Some(dst) && crate::dns::is_dns_packet(pkt, dst) {
+                        let _ = ev.try_send(Event::Dns(pkt.to_vec()));
+                        continue;
                     }
-                    Some(6) if pkt.len() >= 40 => {
-                        let d: [u8; 16] = pkt[24..40].try_into().expect("16 octets");
-                        let dst = Ipv6Addr::from(d);
-                        if dns.v6 == Some(dst) && crate::dns::is_dns_packet6(pkt, dst) {
-                            let _ = ev.try_send(Event::Dns(pkt.to_vec()));
-                            continue;
-                        }
-                        table.lookup6_flow(dst, || crate::exit::flow_hash(pkt))
-                    }
-                    _ => continue,
-                };
-                let Some(pi) = pi else { continue };
-                if cur.as_ref().map(|c| c.0) != Some(pi) {
-                    drop(cur.take());
-                    let sh = &table.peers[pi].shared;
-                    let ep = sh.endpoint();
-                    cur = Some((pi, sh.tunn(), ep));
+                    table.lookup_flow(dst, || crate::exit::flow_hash(pkt))
                 }
-                let Some((_, g, Some(ep))) = cur.as_mut() else { continue };
-                let len = match g.encapsulate(pkt, sb.tail()) {
-                    TunnResult::WriteToNetwork(d) => d.len(),
-                    _ => continue,
-                };
-                table.peers[pi].shared.count_tx_pkt();
-                sb.commit(len, *ep);
+                Some(6) if pkt.len() >= 40 => {
+                    let d: [u8; 16] = pkt[24..40].try_into().expect("16 octets");
+                    let dst = Ipv6Addr::from(d);
+                    if dns.v6 == Some(dst) && crate::dns::is_dns_packet6(pkt, dst) {
+                        let _ = ev.try_send(Event::Dns(pkt.to_vec()));
+                        continue;
+                    }
+                    table.lookup6_flow(dst, || crate::exit::flow_hash(pkt))
+                }
+                _ => continue,
+            };
+            let Some(pi) = pi else { continue };
+            match first_pi {
+                None => first_pi = Some(pi),
+                Some(p) if p != pi => multi_peer = true,
+                _ => {}
+            }
+            resolved.push((i, pi));
+        }
+        if let Some(pi) = first_pi {
+            if !multi_peer {
+                // Chemin mono-pair zéro-copie : un seul verrou Tunn pour tout le lot, écriture directe dans `sb.tail()`.
+                let sh = &table.peers[pi].shared;
+                if let Some(ep) = sh.endpoint() {
+                    let mut g = sh.tunn();
+                    for &(idx, _) in &resolved {
+                        let pkt = &bufs[idx][..sizes[idx]];
+                        let len = match g.encapsulate(pkt, sb.tail()) {
+                            TunnResult::WriteToNetwork(d) => d.len(),
+                            _ => continue,
+                        };
+                        sh.count_tx_pkt();
+                        sb.commit(len, ep);
+                    }
+                }
+            } else {
+                partition_by_peer(&resolved, &mut groups);
+                pool.encrypt_groups(&table, &groups, &bufs, &sizes, &mut sb);
             }
         }
         if !sb.is_empty() {
@@ -296,5 +527,45 @@ impl Rx<'_> {
                 let _ = self.ev.try_send(Event::Roam { id: p.id, src });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nombre_de_workers_et_bornes() {
+        let w = worker_count();
+        assert!((1..=16).contains(&w), "worker_count hors bornes : {w}");
+        assert_eq!(parse_worker_count(Some("0"), Some(4)), 1);
+        assert_eq!(parse_worker_count(Some("1"), Some(8)), 1);
+        assert_eq!(parse_worker_count(Some("6"), Some(2)), 6);
+        assert_eq!(parse_worker_count(Some("99"), Some(2)), 16);
+        assert_eq!(parse_worker_count(Some("invalide"), Some(8)), 4);
+        assert_eq!(parse_worker_count(None, Some(1)), 1);
+        assert_eq!(parse_worker_count(None, Some(12)), 4);
+        assert_eq!(parse_worker_count(None, None), 2);
+    }
+
+    #[test]
+    fn partitionnement_lot_multi_pairs_preserve_ordre_par_pair() {
+        // Lot entrelacé vers 3 pairs (pi = 2, 0, 2, 1, 0, 2)
+        let resolved = vec![(0, 2), (1, 0), (2, 2), (3, 1), (4, 0), (5, 2)];
+        let mut groups = Vec::new();
+        let n_peers = partition_by_peer(&resolved, &mut groups);
+        assert_eq!(n_peers, 3);
+        assert_eq!(
+            groups,
+            vec![
+                (2, vec![0, 2, 5]),
+                (0, vec![1, 4]),
+                (1, vec![3]),
+            ]
+        );
+        // Réutilisation du tampon `groups` sur un lot mono-pair
+        let mono = vec![(10, 4), (11, 4)];
+        assert_eq!(partition_by_peer(&mono, &mut groups), 1);
+        assert_eq!(groups, vec![(4, vec![10, 11])]);
     }
 }

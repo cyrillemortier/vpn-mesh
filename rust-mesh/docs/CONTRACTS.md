@@ -1605,3 +1605,39 @@ Lève les limites de la v12 et de la v21 (`L9 suite`) : un nœud de sortie Inter
 - **Statut** : `Status.exit_offering_v6`, `Status.exit_route_v6`, `ExitNodeStatus.v6` (et `StatusDto` de `/api/status`) ; affichés dans `mesh status`, `mesh exit list`, `mesh exit status`, la page de statut, la console et Android.
 - **Tests** : `mesh-dataplane` (`exit::tests::exclusions_ipv6_du_reseau_local`, `routing::tests::sortie_ipv6_par_defaut_et_repartition_par_flux`, `fedlink::tests`, `state::tests::exit_ipv6_route_et_retour_internet`), `mesh-platform` (`linux::tests`, `ipv6::tests::commandes_route6_par_os`, `commandes_sortie_cliente_par_os`), `mesh-node` (`set_ipv6`, `set_exit_offer_v6`), `mesh-agent` (`cli_ipv6_et_exit_offer_v6`), `mesh-android` (`exit_json_with_v6`).
 
+# Contrats v37 : FROST 2 sur 3 branché à l'autorité, récupération par parts de secours, étiquettes par appareil, data plane multi-cœurs et optimisations Android
+
+Lève les limites de la v13 (`L1`), de la v16 (`N10`), de la v28 (`L2 F1`), de la v35 (`L3 F7`) et complète les optimisations Linux (`P1.3`) et Android (`N7`, `L4 S2`).
+
+## A. FROST 2 sur 3 branché à la signature de l'autorité et récupération (`L1`)
+
+- **Signature avant proposition Raft (`AuthCmd::PreSigned`, `mesh_node::frost`)** :
+  - Toute écriture d'autorité (`issue_cert`, `revoke_core`, `admit_core`, `renew_core`, `rebuild_context`, `prune_core`, `k8s::replace_by_name`) passe désormais par `frost::sign_*_with` -> `frost::sign_authority`.
+  - Lorsqu'un backend répliqué Raft et un signataire FROST (`set_frost_signer`, `authority/frost-share.toml`) sont actifs sans clé d'autorité complète sur disque, `authority::submit` pré-calcule sur le leader les signatures à seuil 2 sur 3 (`presign_cmd`) et propose `AuthCmd::PreSigned { cmd, sigs }` au journal Raft.
+  - À l'application (`apply_cmd`), chaque réplique vérifie les signatures pré-calculées contre `mesh.authority_key` et produit de façon déterministe exactement les mêmes `SignedCert`, `SignedRevocationList` et `SignedContext` sans détenir `authority/authority.key`.
+  - **Isolation des parts** : `authority/frost-public.toml` (`FrostPublicBundle`) figure dans `STATE_FILES` (instantané Raft), mais `authority/frost-share.toml` (`FrostShareBundle`, mode `0600`) n'y figure **jamais** : aucune réplique ni aucun instantané ne contient la clé d'autorité complète.
+- **DKG, parts de secours (RTS) et récupération après perte totale du quorum** :
+  - `mesh frost dkg [--out-dir <dossier>]` (`frost::init_frost_quorum`) : exécute un DKG 2 sur 3, écrit `authority/frost-public.toml` et les 3 parts de votants (`1..=3`), et supprime `authority/authority.key`.
+  - `mesh frost backup-share --share1 <f1> --share2 <f2> --id <4..> --out <fichier>` (`frost::issue_backup_share`) : émet une part de secours par partage réparable (`backup_deltas` → `backup_sigma` → `backup_share` + `with_backup`) sans jamais reconstituer la clé privée.
+  - `mesh frost status` : affiche le mode de signature de l'autorité (`frost` 2 sur 3 ou clé unique).
+  - `mesh recover --with-shares <part1.toml> <part2.toml>` (`frost::recover_with_shares`) : après perte totale des répliques en mémoire, reconstruit `authority/ipam.toml`, `revocations.toml`, `authority/federation.toml` et `authority/ctxinfo.toml` à partir du dernier `context.toml` signé porté par un appareil membre, vérifie que la clé de groupe des deux parts de secours correspond à `mesh.authority_key`, et signe un nouveau `SignedContext` de version `v + 1` avec les deux parts de secours seules — **aucun appareil déjà enrôlé n'a besoin de se réenrôler**.
+
+## B. Étiquettes (`tag:<nom>`) par appareil (`N10`)
+
+- **Format et stockage** (`mesh_core::{TAG_PREFIX, is_tag, normalize_tag}`, `MemberCert::{tags, has_tag}`) : portées dans `roles: Vec<String>` sous la forme `tag:<nom>` (`1..=32` caractères `[a-z0-9_-]`, normalisées en minuscules ; 100 % rétrocompatible avec CBOR, `ContextMember` et `Exports`).
+- **Attribution et héritage** : `mesh tag <nœud> <tag> [--remove]` (`mesh_node::set_tag`, répliqué par `AuthCmd::SetRole`, pris en compte au renouvellement du certificat) ; lors du remplacement d'un pod Kubernetes relancé (`k8s::replace_by_name`), ses étiquettes `tag:*` sont héritées comme ses rôles.
+- **Filtrage des capacités et fédération** : `services::peer_allowed` (SSH v29, écran v30), `mesh_web::files` (`files_allow` v28, pairs du mesh local uniquement) et `Exports::covers_node` (fédération v32/v33) acceptent toute entrée `tag:<nom>` (insensible à la casse).
+
+## C. Data plane Linux multi-cœurs (`P1.3`), reprise de téléchargement (`L2 F1`) et migration dans `mesh meshes` (`L3 F7`)
+
+- **Data plane Linux multi-cœurs (`mesh_dataplane::pump::linux`)** : `worker_count()` (`RUST_MESH_WORKERS` borné à `1..=16`, sinon parallélisme disponible borné à `1..=4`). Un lot mono-pair conserve le chemin direct zéro-copie dans `SendBatch` (aucun surcoût de latence) ; un lot visant au moins 2 pairs distincts avec `workers > 1` est partitionné par pair (`partition_by_peer`, ordre par pair préservé) et chiffré en parallèle par `CryptoPool` (`mesh-tx-w1..`).
+- **Reprise de téléchargement (`mesh_web::files_client::get_with_resume`)** : si `<dest>.part` existe (`offset > 0`), `get` envoie `Range: bytes=<offset>-`, reprend en mode `append` sur HTTP `206 Partial Content` (ou repart de 0 sur `200` / `416`), et conserve `<dest>.part` en cas de coupure après écriture (`done > 0`).
+- **État de migration dans `mesh meshes`** : `MeshInfo.migration` (`mesh_node::migration_summary`) remonte `"vers <mesh> (<état>)"` et `mesh meshes` affiche `[migration : …]`.
+
+## D. Android : faible latence en veille (`N7`), device flow OIDC (`L4 S2`), interrupteur IPv6 et diagnostic NAT
+
+- **Veille Wi-Fi (`N7`)** : `MeshVpnService` acquiert un `WifiLock` `WIFI_MODE_FULL_LOW_LATENCY` (API 29+, repli `WIFI_MODE_FULL_HIGH_PERF`) tant que le VPN tourne lorsque l'option « Wi-Fi faible latence en veille » (`Settings.wifiLowLatency`, défaut `true`) est activée.
+- **Device flow OIDC (`L4 S2`)** : `op_join_url` utilise `join_with_url_hooks` et expose `nativeJoinPrompt()` / `nativeJoinCancel()` ; `MainActivity` ouvre la fenêtre « Connexion Keycloak requise » (code utilisateur, bouton d'ouverture du navigateur, annulation).
+- **IPv6 et NAT** : interrupteur « IPv6 dans le mesh » dans les Paramètres (`nativeSetIpv6`) et affichage de `nat_type` / `public_endpoints` sur la carte principale.
+
+

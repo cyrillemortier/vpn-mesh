@@ -11,7 +11,6 @@ use std::path::Path;
 
 use anyhow::{Result, anyhow};
 use mesh_core::{AdmissionBundle, JoinRequest, JoinRequestBody, MemberCert, MeshParams, RevokedEntry, RevocationList, SignedRevocationList, JOIN_REQUEST_PREFIX};
-use mesh_crypto::DeviceIdentity;
 
 use super::{AdmitOptions, Ipam, MAX_CRL_ENTRIES, admit_body, load_revocations, write_toml, REVOCATIONS_FILE};
 
@@ -146,7 +145,6 @@ pub(crate) type Replaced = (Option<SignedRevocationList>, Option<Ipv4Addr>, Vec<
 pub(crate) fn replace_by_name(
     dir: &Path,
     mesh: &MeshParams,
-    identity: &DeviceIdentity,
     body: &JoinRequestBody,
     ipam: &mut Ipam,
     name: &str,
@@ -160,13 +158,19 @@ pub(crate) fn replace_by_name(
     if olds.is_empty() {
         return Ok((crl, freed, Vec::new(), Vec::new()));
     }
-    // Rôles accordés à la main (`exit`, `invite`) : hérités de la dernière identité de ce nom, sinon une mise à jour
-    // du StatefulSet (nouvelle identité à chaque pod, état en mémoire) les perdait (nœud de sortie disparu en 0.5.x).
+    // Rôles accordés à la main (`exit`, `invite`, `dns`) et étiquettes (`tag:<nom>`) : hérités de la dernière identité de ce nom,
+    // sinon une mise à jour du StatefulSet (nouvelle identité à chaque pod, état en mémoire) les perdait.
     let inherited: Vec<String> = olds
         .iter()
         .max_by_key(|(_, _, serial)| *serial)
         .and_then(|(k, _, _)| ipam.nodes.get(k))
-        .map(|r| r.roles.iter().filter(|x| INHERITED_ROLES.contains(&x.as_str())).cloned().collect())
+        .map(|r| {
+            r.roles
+                .iter()
+                .filter(|x| INHERITED_ROLES.contains(&x.as_str()) || mesh_core::is_tag(x))
+                .cloned()
+                .collect()
+        })
         .unwrap_or_default();
     // Routes de sous-réseau (ex. `MESH_INIT_ROUTES` du fondateur) : héritées de même, sinon le pod relancé n'annonce plus
     // le réseau local (accès au LAN et DNS partagé perdus, incident du 26/11/2026).
@@ -197,7 +201,7 @@ pub(crate) fn replace_by_name(
         return Ok((crl, freed, inherited, inherited_routes));
     }
     let list = RevocationList { mesh_id: mesh.mesh_id, version: cur.version + 1, entries, issued_at: now };
-    let signed = mesh_crypto::sign_revocations(identity, &list)?;
+    let signed = super::frost::sign_revocations_with(dir, mesh, &list)?;
     write_toml(&dir.join(REVOCATIONS_FILE), &signed)?;
     tracing::info!(pod = name, new = %body.node_id.short(), ?inherited, "identités précédentes du pod révoquées");
     Ok((Some(signed), freed, inherited, inherited_routes))
@@ -345,7 +349,7 @@ mod tests {
         }
     }
 
-    /// Rôle accordé à la main (`exit`) : repris par la nouvelle identité du pod relancé (mise à jour du StatefulSet).
+    /// Rôle accordé à la main (`exit`) et étiquette (`tag:<nom>`) : repris par la nouvelle identité du pod relancé.
     #[test]
     fn pod_relance_garde_ses_roles_accordes() {
         let a = authority();
@@ -354,16 +358,19 @@ mod tests {
         let (c1, _, _) = admit_pod(&a, &policy(), &f, "pod:rust-mesh-1", &r1).unwrap();
         crate::set_role(&a, &c1.node_id.to_string(), mesh_core::ROLE_EXIT, true).unwrap();
         crate::set_role(&a, &c1.node_id.to_string(), mesh_core::ROLE_DNS, true).unwrap();
+        crate::set_tag(&a, &c1.node_id.to_string(), "ingress", false).unwrap();
         let (_d2, r2) = pod_request("rust-mesh-1");
         let (c2, _, _) = admit_pod(&a, &policy(), &f, "pod:rust-mesh-1", &r2).unwrap();
         assert_ne!(c2.node_id, c1.node_id);
         assert!(c2.roles.iter().any(|r| r == mesh_core::ROLE_EXIT), "exit repris : {:?}", c2.roles);
         assert!(c2.roles.iter().any(|r| r == mesh_core::ROLE_DNS), "dns repris : {:?}", c2.roles);
+        assert!(c2.has_tag("ingress"), "tag:ingress repris : {:?}", c2.roles);
         assert!(c2.roles.iter().any(|r| r == "authority"));
         // l'autre pod ne reçoit rien
         let (_d3, r3) = pod_request("rust-mesh-2");
         let (c3, _, _) = admit_pod(&a, &policy(), &f, "pod:rust-mesh-2", &r3).unwrap();
         assert!(!c3.roles.iter().any(|r| r == mesh_core::ROLE_EXIT));
+        assert!(!c3.has_tag("ingress"));
     }
 
     /// Routes du fondateur (`MESH_INIT_ROUTES`) : reprises par la nouvelle identité du pod relancé, et seulement par lui.
