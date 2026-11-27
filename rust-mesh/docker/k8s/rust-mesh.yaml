@@ -192,6 +192,13 @@ spec:
         rust-mesh.mortier.live/portail: "true"
     spec:
       serviceAccountName: rust-mesh
+      # Réseau de l'hôte (2026-11-27) : les pods ont l'IPv4 ET l'IPv6 du nœud (préfixe délégué par la Livebox au VLAN 60),
+      # d'où des liens WireGuard directs vers les appareils en 4G (IPv6) sans ouvrir de port ; le cluster k3s reste en IPv4.
+      # Ports sur l'IP du nœud : 51820/udp, 7400 (Raft, authentification mutuelle par certificat), 8081/8082 (portail, relais),
+      # 8083 (admission, jeton vérifié par TokenReview), 8084 (console, IP du nœud). La NetworkPolicy ne s'applique plus
+      # à ces pods ; l'anti-affinité garde un pod par nœud (pas de conflit de port).
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
       enableServiceLinks: false
       nodeSelector:
         kubernetes.io/arch: amd64
