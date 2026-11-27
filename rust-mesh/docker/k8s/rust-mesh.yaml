@@ -265,9 +265,9 @@ spec:
             - name: MESH_PORTAL_ADDR
               value: 0.0.0.0:8081
             - name: MESH_PUBLIC_URL
-              value: https://c02c4085-008d-0acd-ca8b-0150872b88e0.mortier.live
+              value: https://6448624b-50fc-321b-3906-490dfca8a7b2.mortier.live
             - name: MESH_PRIVATE_URL
-              value: https://c02c4085-008d-0acd-ca8b-0150872b88e0.priv.mortier.live
+              value: https://6448624b-50fc-321b-3906-490dfca8a7b2.priv.mortier.live
             - name: MESH_RELAY_ADDR
               value: 0.0.0.0:8082
             - name: MESH_RELAY_WS
@@ -376,7 +376,7 @@ metadata:
     metallb.universe.tf/loadBalancerIPs: 192.168.60.207
 spec:
   type: LoadBalancer
-  externalTrafficPolicy: Local
+  externalTrafficPolicy: Cluster
   selector:
     statefulset.kubernetes.io/pod-name: rust-mesh-0
   ports:
@@ -395,7 +395,7 @@ metadata:
     metallb.universe.tf/loadBalancerIPs: 192.168.60.208
 spec:
   type: LoadBalancer
-  externalTrafficPolicy: Local
+  externalTrafficPolicy: Cluster
   selector:
     statefulset.kubernetes.io/pod-name: rust-mesh-1
   ports:
@@ -414,7 +414,7 @@ metadata:
     metallb.universe.tf/loadBalancerIPs: 192.168.60.209
 spec:
   type: LoadBalancer
-  externalTrafficPolicy: Local
+  externalTrafficPolicy: Cluster
   selector:
     statefulset.kubernetes.io/pod-name: rust-mesh-2
   ports:
