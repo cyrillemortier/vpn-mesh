@@ -297,7 +297,7 @@ spec:
             # sortie, il n'est annoncé que par le pod qui a le rôle `dns` (`mesh grant rust-mesh-0 dns`, hérité au
             # redémarrage) ET dont une route couvre le serveur : les autres pods l'ignorent (avertissement dans les journaux).
             - name: MESH_DNS_SHARE
-              value: "priv.mortier.live=192.168.60.200"
+              value: "priv.mortier.live=192.168.60.201"
             - name: RUST_LOG
               value: info
             - name: TZ
