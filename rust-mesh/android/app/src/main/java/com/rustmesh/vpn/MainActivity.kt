@@ -47,6 +47,9 @@ class MainActivity : Activity() {
     private lateinit var bleButton: Button
     private var bleScanner: BlePairing.Scanner? = null
     private lateinit var peersBox: LinearLayout
+    private lateinit var searchInput: EditText
+    private lateinit var countBadge: TextView
+    private var searchQuery: String = ""
     private lateinit var card: LinearLayout
     private lateinit var settingsButton: Button
     private lateinit var rateSection: LinearLayout
@@ -190,7 +193,38 @@ class MainActivity : Activity() {
         mapView.onSelect = { refreshMapDetail() }
         root.addView(mapSection)
 
-        root.addView(heading("Pairs"))
+        root.addView(heading("Machines"))
+        searchInput = EditText(this).apply {
+            hint = "Rechercher par nom, IP, tag, rôle…"
+            setSingleLine()
+            textSize = 14f
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(8).toFloat()
+                setStroke(dp(1), Color.parseColor("#D9DDE3"))
+            }
+            addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    searchQuery = s?.toString()?.trim()?.lowercase().orEmpty()
+                    refreshStatus()
+                }
+                override fun afterTextChanged(s: android.text.Editable?) {}
+            })
+        }
+        root.addView(searchInput, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4); bottomMargin = dp(8) })
+        countBadge = TextView(this).apply {
+            text = "0 machines"
+            textSize = 12f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#444341"))
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(999).toFloat()
+                setColor(Color.parseColor("#EBE9E6"))
+            }
+        }
+        root.addView(countBadge, LinearLayout.LayoutParams(-2, -2).apply { bottomMargin = dp(8) })
         peersBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.addView(peersBox)
         setContentView(ScrollView(this).apply { addView(root) })
@@ -826,54 +860,162 @@ class MainActivity : Activity() {
 
         peersBox.removeAllViews()
         if (!running || snap.peers.isEmpty()) {
+            countBadge.text = "0 machines"
             peersBox.addView(TextView(this).apply {
                 text = if (running) "Aucun pair" else "-"
             })
             return
         }
-        for (p in snap.peers.sortedBy { it.offline }) peersBox.addView(peerView(p, snap.peerHistory[p.nodeId].orEmpty()))
+        val filtered = snap.peers.sortedBy { it.offline }.filter { p ->
+            if (searchQuery.isEmpty()) true
+            else {
+                val hay = (listOf(p.name, p.meshIp, p.meshIp6, p.owner.orEmpty(), p.endpoint.orEmpty(), p.path.label) +
+                    p.roles + p.routes + p.capabilities).joinToString(" ").lowercase()
+                hay.contains(searchQuery)
+            }
+        }
+        countBadge.text = "${filtered.size} machine" + if (filtered.size > 1) "s" else ""
+        for (p in filtered) peersBox.addView(peerView(p, snap.peerHistory[p.nodeId].orEmpty()))
+    }
+
+    private fun makeBadge(label: String, bgHex: String, fgHex: String, pill: Boolean = false): TextView = TextView(this).apply {
+        text = label
+        textSize = 11f
+        setTypeface(typeface, Typeface.BOLD)
+        setTextColor(Color.parseColor(fgHex))
+        setPadding(dp(8), dp(2), dp(8), dp(2))
+        background = GradientDrawable().apply {
+            cornerRadius = dp(if (pill) 999 else 5).toFloat()
+            setColor(Color.parseColor(bgHex))
+        }
+    }
+
+    private fun copyToClipboard(label: String, value: String) {
+        val cm = getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+        cm.setPrimaryClip(android.content.ClipData.newPlainText(label, value))
+        Toast.makeText(this, "$label copié : $value", Toast.LENGTH_SHORT).show()
     }
 
     private fun peerView(p: PeerSample, hist: List<RatePoint>): View {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(8), 0, dp(8))
-            alpha = if (p.offline) 0.45f else 1f
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            alpha = if (p.offline) 0.5f else 1f
+            background = GradientDrawable().apply {
+                cornerRadius = dp(10).toFloat()
+                setStroke(dp(1), Color.parseColor("#E5E3E0"))
+            }
         }
-        val hs = p.handshakeSecs?.let { "handshake il y a ${Format.age(it)}" } ?: "pas de handshake"
-        val rtt = p.rttMs?.let { "RTT $it ms" } ?: "RTT -"
-        box.addView(TextView(this).apply {
-            text = "${p.name}  ${p.meshIp}" + if (p.offline) "  (hors ligne)" else ""
+        // En-tête style Tailscale : point vert/gris + nom à gauche, IP mesh (cliquable pour copier) à droite
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val online = !p.offline && p.state == "connected"
+        val dot = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor(if (online) "#15B077" else "#C6C4C2"))
+            }
+        }
+        topRow.addView(dot, LinearLayout.LayoutParams(dp(9), dp(9)).apply { rightMargin = dp(8) })
+        topRow.addView(TextView(this).apply {
+            text = p.name + if (p.offline) " (hors ligne)" else ""
             textSize = 16f
             setTypeface(typeface, Typeface.BOLD)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        topRow.addView(TextView(this).apply {
+            text = "${p.meshIp} ▾"
+            textSize = 14f
+            typeface = Typeface.MONOSPACE
+            setPadding(dp(6), dp(2), dp(6), dp(2))
+            setOnClickListener {
+                val items = ArrayList<Pair<String, String>>()
+                if (p.meshIp.isNotEmpty()) items.add("IPv4 : ${p.meshIp}" to p.meshIp)
+                if (p.meshIp6.isNotEmpty()) items.add("IPv6 ULA : ${p.meshIp6}" to p.meshIp6)
+                if (!p.endpoint.isNullOrEmpty()) items.add("Endpoint : ${p.endpoint}" to p.endpoint)
+                if (p.routes.isNotEmpty()) items.add("Subnets : ${p.routes.joinToString(", ")}" to p.routes.joinToString(", "))
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Adresses de ${p.name}")
+                    .setItems(items.map { it.first }.toTypedArray()) { _, which ->
+                        copyToClipboard(p.name, items[which].second)
+                    }
+                    .show()
+            }
         })
+        box.addView(topRow)
+
+        // Sous-titre propriétaire + chemin (Direct IPv6 / LAN / Relais) + RTT
+        val isV6 = p.endpoint?.startsWith("[") == true
+        val pathLabel = when {
+            isV6 && p.path == PathKind.DIRECT -> "Direct IPv6"
+            else -> p.path.label
+        }
+        val hs = p.handshakeSecs?.let { "il y a ${Format.age(it)}" } ?: "pas de handshake"
+        val rtt = p.rttMs?.let { "$it ms" } ?: "-"
+        val ownerPrefix = p.owner?.let { "$it · " } ?: ""
         box.addView(TextView(this).apply {
-            text = "${p.path.label} · $rtt · $hs"
+            text = "$ownerPrefix$pathLabel · $rtt · $hs"
+            textSize = 12.5f
+            setTextColor(Color.parseColor("#6F6D6A"))
+            setPadding(dp(17), dp(2), 0, dp(4))
         })
+
+        // Badges style Tailscale : tags, Subnets, Exit Node, Authority, DNS, SSH, Files
+        val badgesRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(17), dp(2), 0, dp(6))
+        }
+        fun addBadge(tv: TextView) {
+            badgesRow.addView(tv, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(5) })
+        }
+        for (tg in p.roles.filter { it.startsWith("tag:") }) {
+            addBadge(makeBadge(tg, "#EBE9E6", "#1F1E1D", pill = true))
+        }
+        if (p.routes.isNotEmpty()) {
+            addBadge(makeBadge("Subnets (${p.routes.joinToString(", ")})", "#DDE8FF", "#1D4ED8"))
+        }
+        if (p.roles.contains("exit")) {
+            addBadge(makeBadge("Exit Node", "#DDE8FF", "#1D4ED8"))
+        }
+        if (p.roles.contains("authority")) {
+            addBadge(makeBadge("Authority", "#F3E8FF", "#6B21A8"))
+        }
+        if (p.roles.contains("dns")) {
+            addBadge(makeBadge("DNS", "#F3E8FF", "#6B21A8"))
+        }
+        if (p.capabilities.contains("ssh") || p.sshPort != null) {
+            addBadge(makeBadge("SSH", "#DCFCE7", "#15803D"))
+        }
+        if (p.capabilities.contains("files")) {
+            addBadge(makeBadge("Files", "#DCFCE7", "#15803D"))
+        }
+        if (badgesRow.childCount > 0) {
+            box.addView( android.widget.HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                addView(badgesRow)
+            })
+        }
+
         box.addView(TextView(this).apply {
-            text = "Volume : ↑ ${Format.bytes(p.txBytes)}  ↓ ${Format.bytes(p.rxBytes)}\n" +
-                "Débit : ↑ ${Format.rate(p.upBps)}  ↓ ${Format.rate(p.downBps)}"
+            text = "↓ ${Format.bytes(p.rxBytes)} (${Format.rate(p.downBps)})   ↑ ${Format.bytes(p.txBytes)} (${Format.rate(p.upBps)})"
+            textSize = 12f
+            setTextColor(Color.parseColor("#6F6D6A"))
+            setPadding(dp(17), 0, 0, dp(4))
         })
-        box.addView(Sparkline(this).also { it.setData(hist) }, LinearLayout.LayoutParams(-1, dp(36)))
+        box.addView(Sparkline(this).also { it.setData(hist) }, LinearLayout.LayoutParams(-1, dp(32)))
         p.sshPort?.let { port ->
-            // Capacité `ssh` du pair (Contrats v29) : pas de client SSH dans l'application, on copie la commande (Termux, ConnectBot…).
             val cmd = "ssh " + (if (port != 22) "-p $port " else "") + "utilisateur@${p.meshIp}"
-            box.addView(TextView(this).apply { text = "SSH : $cmd" })
             box.addView(Button(this).apply {
-                text = "Copier la commande ssh"
-                setOnClickListener {
-                    val cm = getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                    cm.setPrimaryClip(android.content.ClipData.newPlainText("ssh", cmd))
-                    Toast.makeText(this@MainActivity, "Commande copiée", Toast.LENGTH_SHORT).show()
-                }
+                text = "Copier : $cmd"
+                textSize = 12f
+                setOnClickListener { copyToClipboard("SSH", cmd) }
             })
         }
         p.screenUrl?.let { url ->
-            // Capacité `screen` du pair (Contrats v30) : l'application n'embarque aucun client ; on délègue à une application VNC ou RDP
-            // installée (Intent ACTION_VIEW). Android n'offre pas son propre écran (MediaProjection hors périmètre).
-            box.addView(TextView(this).apply { text = "Écran : $url" })
             box.addView(Button(this).apply {
-                text = "Ouvrir l'écran"
+                text = "Ouvrir l'écran ($url)"
+                textSize = 12f
                 setOnClickListener {
                     try {
                         startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url)))
@@ -884,7 +1026,10 @@ class MainActivity : Activity() {
                 }
             })
         }
-        return box
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(box, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+        }
     }
 
     private fun refreshNetworks(snap: TrafficSnapshot, running: Boolean) {

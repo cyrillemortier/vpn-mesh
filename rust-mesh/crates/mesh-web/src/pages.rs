@@ -136,27 +136,152 @@ document.getElementById('cmd').textContent='mesh join '+u;</script>"##,
     )
 }
 
-/// Console d'administration réservée au réseau local (Contrats v17) : carte, nœuds, sorties, invitations.
+/// Console d'administration réservée au réseau local (Contrats v17) : UI/UX inspirée de l'admin Tailscale (Machines, Topologie, DNS & Sorties, Fédérations).
 pub fn console_page() -> String {
     page(
         "Console du mesh",
-        r##"<style>main{max-width:1280px}td .sec{padding:3px 8px}</style><h1 id="t">Console du mesh</h1><p class="mut" id="sub">chargement…</p>
-<div class="row" style="margin:8px 0"><button id="tabm">Mesh</button><button class="sec" id="tabf">Fédérations</button></div>
+        r##"<style>
+:root{--bg:#f9f9f8;--fg:#1f1e1d;--mut:#6f6d6a;--card:#ffffff;--bd:#e5e3e0;--ac:#3b5ccc;--ac-h:#2f4eb2;--ok:#15b077;--warn:#d97706;--bad:#dc2626;--pill-bg:#ebe9e6;--pill-fg:#444341;--blue-bg:#dde8ff;--blue-fg:#1d4ed8;--green-bg:#dcfce7;--green-fg:#15803d;--purple-bg:#f3e8ff;--purple-fg:#6b21a8;--row-h:#f4f3f1}
+@media(prefers-color-scheme:dark){:root{--bg:#121316;--fg:#eceef2;--mut:#98a0ab;--card:#1a1c21;--bd:#2b2f38;--ac:#5978f3;--ac-h:#6f8bff;--ok:#22c55e;--warn:#f59e0b;--bad:#ef4444;--pill-bg:#282c34;--pill-fg:#d0d5dd;--blue-bg:#1e2e5c;--blue-fg:#93c5fd;--green-bg:#143825;--green-fg:#86efac;--purple-bg:#331d4a;--purple-fg:#d8b4fe;--row-h:#20232a}}
+body{background:var(--bg);color:var(--fg);font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,sans-serif}
+main{max-width:1240px;margin:0 auto;padding:0 24px 48px}
+.ts-topbar{display:flex;align-items:center;justify-content:space-between;padding:14px 0;border-bottom:1px solid var(--bd);gap:12px;flex-wrap:wrap}
+.ts-brand{display:flex;align-items:center;gap:10px;font-weight:600;font-size:15px}
+.ts-dots{display:grid;grid-template-columns:repeat(3,4px);gap:2px}.ts-dots span{width:4px;height:4px;border-radius:50%;background:var(--fg);opacity:.75}.ts-dots span:nth-child(2),.ts-dots span:nth-child(5){opacity:.25}
+.ts-nav{display:flex;gap:4px;border-bottom:1px solid var(--bd);margin:0 0 24px;overflow-x:auto}
+.ts-tab{background:transparent;color:var(--mut);border:none;border-bottom:2px solid transparent;border-radius:0;padding:12px 14px;font-weight:500;font-size:14px;cursor:pointer}
+.ts-tab:hover{color:var(--fg)}.ts-tab.act{color:var(--fg);border-bottom-color:var(--ac);font-weight:600}
+.ts-hdr{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;margin:8px 0 18px;flex-wrap:wrap}
+.ts-hdr h1{font-size:26px;font-weight:600;margin:0 0 4px;letter-spacing:-.01em}
+.ts-hdr p{margin:0;color:var(--mut);font-size:14px}
+.btn-primary{background:var(--ac);color:#fff;border:1px solid var(--ac);border-radius:6px;padding:8px 14px;font-weight:500;font-size:14px;display:inline-flex;align-items:center;gap:6px;cursor:pointer}
+.btn-primary:hover{background:var(--ac-h);border-color:var(--ac-h)}
+.ts-toolbar{display:flex;gap:10px;align-items:center;margin:0 0 14px;flex-wrap:wrap}
+.ts-search{flex:1;min-width:240px;position:relative}
+.ts-search input{width:100%;padding:8px 12px 8px 34px;border-radius:6px;border:1px solid var(--bd);background:var(--card);font-size:14px}
+.ts-search input:focus{outline:2px solid var(--ac);border-color:transparent}
+.ts-search-ic{position:absolute;left:11px;top:50%;transform:translateY(-50%);color:var(--mut);pointer-events:none;font-size:14px}
+.ts-filter-btn{background:var(--card);color:var(--fg);border:1px solid var(--bd);border-radius:6px;padding:8px 12px;font-weight:500;display:inline-flex;align-items:center;gap:6px}
+.ts-count-bar{display:flex;align-items:center;justify-content:space-between;margin:10px 0 12px;gap:10px;flex-wrap:wrap}
+.ts-count-pill{display:inline-block;background:var(--pill-bg);color:var(--pill-fg);font-size:12px;font-weight:600;padding:3px 10px;border-radius:999px}
+.ts-table-wrap{background:transparent;overflow:visible}
+table.ts-table{width:100%;border-collapse:collapse}
+table.ts-table thead th{font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.05em;color:var(--mut);padding:10px 12px;border-bottom:1px solid var(--bd);text-align:left}
+table.ts-table tbody tr{border-bottom:1px solid var(--bd);transition:background .1s}
+table.ts-table tbody tr:hover{background:var(--row-h)}
+table.ts-table tbody td{padding:14px 12px;vertical-align:top;white-space:normal}
+.m-title{display:flex;align-items:center;gap:8px;font-weight:600;font-size:14.5px;color:var(--fg)}
+.dot{width:8px;height:8px;border-radius:50%;display:inline-block;flex-shrink:0}
+.dot.on{background:var(--ok)}.dot.off{background:#c6c4c2}.dot.rev{background:var(--bad)}
+.m-sub{color:var(--mut);font-size:13px;margin:2px 0 0 16px}
+.m-badges{display:flex;flex-wrap:wrap;gap:5px;margin:6px 0 0 16px}
+.badge{display:inline-flex;align-items:center;font-size:11.5px;font-weight:500;padding:1px 7px;border-radius:4px;line-height:1.45}
+.badge.neutral{background:var(--pill-bg);color:var(--pill-fg)}
+.badge.blue{background:var(--blue-bg);color:var(--blue-fg)}
+.badge.green{background:var(--green-bg);color:var(--green-fg)}
+.badge.purple{background:var(--purple-bg);color:var(--purple-fg)}
+.badge.tag{background:var(--card);color:var(--fg);border:1px solid var(--bd);border-radius:999px;padding:1px 9px}
+.addr-wrap,.act-wrap{position:relative;display:inline-block}
+.addr-btn{background:transparent;color:var(--fg);border:1px solid transparent;border-radius:5px;padding:3px 7px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13.5px;display:inline-flex;align-items:center;gap:5px;cursor:pointer}
+.addr-btn:hover{background:var(--pill-bg)}
+.dots-btn{background:transparent;color:var(--mut);border:1px solid transparent;border-radius:5px;padding:4px 9px;font-weight:700;letter-spacing:1px;cursor:pointer}
+.dots-btn:hover{background:var(--pill-bg);color:var(--fg)}
+.pop{position:absolute;z-index:50;top:100%;right:0;margin-top:4px;background:var(--card);border:1px solid var(--bd);border-radius:8px;box-shadow:0 10px 25px rgba(0,0,0,.12);min-width:250px;padding:6px;display:none}
+.pop.left{left:0;right:auto;min-width:290px}
+.pop.open{display:block}
+.pop-item{display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;text-align:left;background:transparent;color:var(--fg);border:none;border-radius:5px;padding:7px 10px;font-size:13px;cursor:pointer}
+.pop-item:hover{background:var(--row-h)}
+.pop-item.danger{color:var(--bad)}
+.pop-sep{height:1px;background:var(--bd);margin:4px 0}
+.pop-lbl{font-size:11px;font-weight:600;text-transform:uppercase;color:var(--mut);padding:4px 10px 2px}
+.ver-main{display:flex;align-items:center;gap:6px;font-size:13.5px;color:var(--fg)}
+.ver-sub{color:var(--mut);font-size:12.5px;margin-top:2px}
+td .sec{padding:3px 8px}
+</style>
+<header class="ts-topbar">
+  <div class="ts-brand">
+    <div class="ts-dots"><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span></div>
+    <span id="t">homelab</span>
+    <span class="badge neutral" id="rep-pill" style="font-weight:500">chargement…</span>
+  </div>
+  <div class="mut" id="sub" style="font-size:12.5px">chargement…</div>
+</header>
+<nav class="ts-nav">
+  <button class="ts-tab act" id="tabm">Machines</button>
+  <button class="ts-tab" id="tabt">Topologie &amp; DNS</button>
+  <button class="ts-tab" id="tabf">Fédérations</button>
+</nav>
+
 <div id="tab-mesh">
-<div class="card"><h2>Inviter un appareil</h2>
-<div class="row"><label>Validité<br><select id="ttl"><option value="900">15 min</option><option value="3600" selected>1 h</option><option value="86400">1 jour</option><option value="604800">7 jours</option></select></label>
-<label>Utilisations<br><input id="uses" type="number" min="1" max="20" value="1" style="width:6em"></label>
-<label>Note<br><input id="note" maxlength="80" placeholder="ex. téléphone de Léa"></label>
-<label><input id="inv" type="checkbox"> peut inviter à son tour</label><label id="rl_wrap" style="display:none"><input id="rl" type="checkbox"> connexion Keycloak requise</label><button id="mk">Créer l'invitation</button></div>
-<div id="out" style="display:none;margin-top:12px"><div class="row" style="align-items:start"><div class="qr" id="qr"></div><div style="flex:1;min-width:240px"><p>Scannez ce QR avec l'application rust-mesh, ou ouvrez le lien sur l'appareil :</p><p class="mono" id="link"></p><button class="sec" id="cp">Copier le lien</button> <span class="mut" id="exp"></span></div></div></div>
-<p class="mut" id="imsg" style="margin:6px 0 0"></p></div>
-<div class="card"><h2>Carte</h2><svg id="map" viewBox="0 0 600 340" width="100%" role="img" aria-label="Carte du mesh"></svg><div id="rel" style="margin-top:8px"></div><p class="mut" style="margin:4px 0 0">Vue de la réplique d'autorité qui répond. Vert : LAN, bleu : Internet direct, orange : relais. Cliquez un nœud pour voir ses liens.</p></div>
-<div class="card"><h2>Nœuds</h2><label class="mut"><input id="showrev" type="checkbox"> afficher les identités révoquées</label>
-<table><thead><tr><th>Nom</th><th>IP mesh</th><th>Rôles</th><th>Capacités</th><th>État</th><th>Chemin</th><th>RTT</th><th>Endpoint</th><th>NAT</th><th>Actions</th></tr></thead><tbody id="nodes"></tbody></table><p class="mut" id="nmsg" style="margin:6px 0 0"></p></div>
-<div class="card"><h2>Sorties Internet</h2><table><thead><tr><th>Nom</th><th>IP mesh</th><th>État</th><th>Chemin</th><th>RTT</th><th>DNS</th></tr></thead><tbody id="exits"></tbody></table><p class="mut" style="margin:6px 0 0">Un appareil choisit sa sortie dans son application (Android) ou avec <code>mesh exit use &lt;nom&gt;</code>. Le rôle <code>exit</code> s'accorde ici ; le nœud doit aussi l'offrir (<code>MESH_EXIT_NODE=on</code>).</p></div>
-<div class="card"><h2>DNS partagés</h2><table><thead><tr><th>Domaine</th><th>Nœud</th><th>Serveurs</th></tr></thead><tbody id="dsh"></tbody></table><p class="mut" style="margin:6px 0 0">Un nœud avec le rôle <code>dns</code> annonce <code>MESH_DNS_SHARE</code> (<code>priv.mortier.live=192.168.60.200</code>) ; les appareils du mesh y résolvent ces noms à travers le tunnel. Vue de la réplique qui répond.</p></div>
-<div class="card"><h2>Invitations en cours</h2><table><thead><tr><th>Note</th><th>Créée par</th><th>Expire</th><th>Restant</th><th></th></tr></thead><tbody id="codes"></tbody></table></div>
+  <div class="ts-hdr">
+    <div>
+      <h1>Machines</h1>
+      <p>Gérez les appareils connectés à votre réseau mesh. <a href="/api/console/overview" style="color:var(--ac);text-decoration:none">Voir le JSON</a></p>
+    </div>
+    <button class="btn-primary" id="btn-add-dev">Ajouter un appareil ▾</button>
+  </div>
+
+  <div class="card" id="invite-card" style="display:none;margin-bottom:18px">
+    <h2>Inviter un appareil</h2>
+    <div class="row">
+      <label>Validité<br><select id="ttl"><option value="900">15 min</option><option value="3600" selected>1 h</option><option value="86400">1 jour</option><option value="604800">7 jours</option></select></label>
+      <label>Utilisations<br><input id="uses" type="number" min="1" max="20" value="1" style="width:6em"></label>
+      <label>Note<br><input id="note" maxlength="80" placeholder="ex. OnePlus 9, PC portable…"></label>
+      <label><input id="inv" type="checkbox"> peut inviter à son tour</label>
+      <label id="rl_wrap" style="display:none"><input id="rl" type="checkbox"> connexion Keycloak requise</label>
+      <button id="mk" class="btn-primary">Créer l'invitation</button>
+    </div>
+    <div id="out" style="display:none;margin-top:12px"><div class="row" style="align-items:start"><div class="qr" id="qr"></div><div style="flex:1;min-width:240px"><p>Scannez ce QR avec l'application rust-mesh, ou ouvrez le lien sur l'appareil :</p><p class="mono" id="link"></p><button class="sec" id="cp">Copier le lien</button> <span class="mut" id="exp"></span></div></div></div>
+    <p class="mut" id="imsg" style="margin:6px 0 0"></p>
+  </div>
+
+  <div class="ts-toolbar">
+    <div class="ts-search">
+      <span class="ts-search-ic">🔍</span>
+      <input id="qsearch" type="search" placeholder="Rechercher par nom, propriétaire, tag, rôle, IP, chemin…">
+    </div>
+    <select id="qfilter" class="ts-filter-btn">
+      <option value="">Filtres : Tous les appareils</option>
+      <option value="online">En ligne uniquement</option>
+      <option value="offline">Hors ligne</option>
+      <option value="exit">Exit Node (sortie Internet)</option>
+      <option value="subnets">Subnets (routeur LAN)</option>
+      <option value="authority">Autorité / Votant Raft</option>
+      <option value="dns">DNS partagé</option>
+      <option value="ssh">SSH actif</option>
+    </select>
+    <label class="mut" style="font-size:13px;display:inline-flex;align-items:center;gap:5px;cursor:pointer"><input id="showrev" type="checkbox"> Révoqués</label>
+  </div>
+
+  <div class="ts-count-bar">
+    <span class="ts-count-pill" id="mcount">0 machines</span>
+    <span class="mut" id="nmsg" style="font-size:13px"></span>
+  </div>
+
+  <div class="ts-table-wrap">
+    <table class="ts-table">
+      <thead>
+        <tr>
+          <th style="width:44%">MACHINE</th>
+          <th style="width:24%">ADDRESSES ⓘ</th>
+          <th style="width:26%">VERSION &amp; CHEMIN</th>
+          <th style="width:6%;text-align:right"></th>
+        </tr>
+      </thead>
+      <tbody id="nodes"></tbody>
+    </table>
+  </div>
+
+  <div id="sec-topo" style="margin-top:28px">
+    <div class="card"><h2>Carte du réseau mesh</h2><svg id="map" viewBox="0 0 600 320" width="100%" role="img" aria-label="Carte du mesh"></svg><div id="rel" style="margin-top:8px"></div><p class="mut" style="margin:4px 0 0">Vue de la réplique d'autorité qui répond. Vert : LAN, bleu : Internet direct (IPv6 / IPv4), orange : relais WSS. Cliquez un nœud pour inspecter ses liens.</p></div>
+    <div class="row" style="align-items:stretch">
+      <div class="card" style="flex:1;min-width:300px"><h2>Sorties Internet (Exit Nodes)</h2><table><thead><tr><th>Nom</th><th>IP mesh</th><th>État</th><th>Chemin</th><th>RTT</th><th>DNS</th></tr></thead><tbody id="exits"></tbody></table><p class="mut" style="margin:6px 0 0">Choisissez votre sortie dans l'application Android ou via <code>mesh exit use &lt;nom&gt;</code>.</p></div>
+      <div class="card" style="flex:1;min-width:300px"><h2>DNS partagés (Split DNS)</h2><table><thead><tr><th>Domaine</th><th>Nœud</th><th>Serveurs</th></tr></thead><tbody id="dsh"></tbody></table><p class="mut" style="margin:6px 0 0">Les appareils du mesh (y compris en 4G) résolvent ces domaines internes à travers le tunnel.</p></div>
+    </div>
+    <div class="card"><h2>Invitations actives</h2><table><thead><tr><th>Note</th><th>Créée par</th><th>Expire</th><th>Restant</th><th></th></tr></thead><tbody id="codes"></tbody></table></div>
+  </div>
 </div>
+
 <div id="tab-fed" style="display:none">
 <div class="card"><h2>Proposer une fédération</h2>
 <p class="mut" style="margin-top:0">Choisissez ce que ce mesh met à disposition de l'autre, puis donnez le lien (valable 15 minutes, usage unique) à l'administrateur de l'autre mesh : il le colle dans sa propre console.</p>
@@ -184,40 +309,163 @@ pub fn console_page() -> String {
 <div class="card"><h2>Accords de fédération</h2><table><thead><tr><th>Mesh pair</th><th>Empreinte</th><th>Nous exportons</th><th>Il exporte</th><th>Expire</th><th>Approuvé par</th><th>État</th><th></th></tr></thead><tbody id="feds"></tbody></table>
 <p class="mut" id="f_msg" style="margin:6px 0 0">Un accord actif ouvre la confiance croisée : chaque appareil n'accepte que les nœuds exportés par le voisin et n'expose que ce que ce mesh exporte. La révocation (de l'un ou l'autre côté) coupe aussitôt les liens.</p></div>
 </div>
-<p class="mut">Console réservée au réseau local · <a href="/api/console/overview">JSON</a></p>
 <script>
 const $=id=>document.getElementById(id),H={'Content-Type':'application/json','X-Requested-With':'mesh-console'};
 const fb=n=>{if(n==null)return'—';const u=['o','Ko','Mo','Go','To'];let i=0;while(n>=1024&&i<4){n/=1024;i++}return n.toFixed(i?1:0)+' '+u[i]};
-const pth=p=>p=='lan'?'LAN':p=='internet'?'Internet':p=='relay'?'Relais':'—';
+const pth=p=>p=='lan'?'LAN':p=='internet'?'Direct (IPv6/IPv4)':p=='relay'?'Relais WSS':'—';
 function td(tr,t,c){const d=document.createElement('td');d.textContent=t;if(c)d.className=c;tr.appendChild(d);return d}
 function btn(t,cls,f){const b=document.createElement('button');b.textContent=t;b.className=cls||'sec';b.style.marginRight='4px';b.onclick=f;return b}
+function mkBadge(t,cls,title){const s=document.createElement('span');s.className='badge '+(cls||'neutral');s.textContent=t;if(title)s.title=title;return s}
 function svg(n,a,p){const e=document.createElementNS('http://www.w3.org/2000/svg',n);for(const k in a)e.setAttribute(k,a[k]);if(p)p.appendChild(e);return e}
 async function call(m,u,b){const r=await fetch(u,{method:m,headers:H,body:b?JSON.stringify(b):undefined});const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||('erreur '+r.status));return j}
-let last=null,sel=null;
-function draw(o){const m=$('map');m.replaceChildren();const s=o.status;if(!s){const t=svg('text',{x:300,y:170,'text-anchor':'middle'},m);t.textContent='statut de la réplique indisponible';return}
+let last=null,sel=null,openPop=null;
+document.addEventListener('click',()=>{if(openPop){openPop.classList.remove('open');openPop=null}});
+function togglePop(p,ev){ev.stopPropagation();if(openPop&&openPop!==p)openPop.classList.remove('open');const o=p.classList.toggle('open');openPop=o?p:null}
+function copyTxt(val,lbl){if(navigator.clipboard)navigator.clipboard.writeText(val);$('nmsg').textContent=(lbl||val)+' copié dans le presse-papiers.'}
+$('btn-add-dev').onclick=()=>{const c=$('invite-card');c.style.display=c.style.display==='none'?'':'none'};
+function draw(o){const m=$('map');m.replaceChildren();const s=o.status;if(!s){const t=svg('text',{x:300,y:160,'text-anchor':'middle'},m);t.textContent='statut de la réplique indisponible';return}
 const ns=o.nodes.filter(n=>!n.revoked).map(n=>({id:n.node_id,name:n.name,ip:n.mesh_ip,self:n.is_self,on:n.online}));
 for(const e of s.topology||[])for(const k of [e.a,e.b])if(!ns.some(n=>n.id==k))ns.push({id:k,name:k.slice(0,8),ip:null,self:false,on:false});
-if(!sel||!ns.some(n=>n.id==sel))sel=s.node_id;const cx=300,cy=165,n=ns.length;
-ns.forEach((q,i)=>{const a=2*Math.PI*i/Math.max(n,1)-Math.PI/2;q.x=cx+190*Math.cos(a);q.y=cy+120*Math.sin(a)});
-const by=new Map(ns.map(q=>[q.id,q])),es=s.topology||[];const col=e=>e.path=='lan'?'#16a34a':e.path=='internet'?'#2563eb':e.path=='relay'?'#d97706':'#98a2b3';
+if(!sel||!ns.some(n=>n.id==sel))sel=s.node_id;const cx=300,cy=155,n=ns.length;
+ns.forEach((q,i)=>{const a=2*Math.PI*i/Math.max(n,1)-Math.PI/2;q.x=cx+190*Math.cos(a);q.y=cy+115*Math.sin(a)});
+const by=new Map(ns.map(q=>[q.id,q])),es=s.topology||[];const col=e=>e.path=='lan'?'#15b077':e.path=='internet'?'#3b5ccc':e.path=='relay'?'#d97706':'#98a2b3';
 for(const e of es.slice().sort((x,y)=>(x.a==sel||x.b==sel)-(y.a==sel||y.b==sel))){const A=by.get(e.a),B=by.get(e.b);if(!A||!B)continue;const hl=e.a==sel||e.b==sel;
-svg('line',{x1:A.x,y1:A.y,x2:B.x,y2:B.y,stroke:col(e),'stroke-width':hl?3:1.2,'stroke-opacity':hl?1:.45},m)}
+svg('line',{x1:A.x,y1:A.y,x2:B.x,y2:B.y,stroke:col(e),'stroke-width':hl?3:1.3,'stroke-opacity':hl?1:.45},m)}
 for(const q of ns){const g=svg('g',{style:'cursor:pointer'},m);g.addEventListener('click',()=>{sel=q.id;draw(last)});
-svg('circle',{cx:q.x,cy:q.y,r:q.self?13:10,fill:q.self?'#2563eb':q.on?'#16a34a':'#98a2b3',stroke:q.id==sel?'#f59e0b':'none','stroke-width':3},g);
+svg('circle',{cx:q.x,cy:q.y,r:q.self?13:10,fill:q.self?'#3b5ccc':q.on?'#15b077':'#98a2b3',stroke:q.id==sel?'#f59e0b':'none','stroke-width':3},g);
 const t=svg('text',{x:q.x,y:q.y+(q.y<cy?-18:26),'text-anchor':'middle'},g);t.textContent=q.name+(q.on||q.self?'':' (hors ligne)')}
 const d=$('rel'),q=by.get(sel);d.replaceChildren();if(!q)return;const h=document.createElement('strong');h.textContent=q.name+(q.ip?' ('+q.ip+')':'')+' — relié à :';d.appendChild(h);
 const ul=document.createElement('ul');for(const e of es.filter(e=>e.a==sel||e.b==sel)){const r=by.get(e.a==sel?e.b:e.a),li=document.createElement('li');li.textContent=(r?r.name:'?')+' · '+pth(e.path)+(e.rtt_ms!=null?' · '+e.rtt_ms+' ms':'');ul.appendChild(li)}
 if(!ul.children.length){const li=document.createElement('li');li.className='mut';li.textContent='aucun lien connu';ul.appendChild(li)}d.appendChild(ul)}
-function render(o){last=o;const s=o.status,mh=o.mesh;$('t').textContent='Mesh '+mh.name;
+
+function matchFilter(n,q,flt){
+  const roles=n.roles||[],caps=n.capabilities||[],routes=n.routes||[];
+  if(flt==='online'&&!n.online)return false;
+  if(flt==='offline'&&n.online)return false;
+  if(flt==='exit'&&!roles.includes('exit'))return false;
+  if(flt==='subnets'&&!routes.length)return false;
+  if(flt==='authority'&&!roles.includes('authority'))return false;
+  if(flt==='dns'&&!roles.includes('dns'))return false;
+  if(flt==='ssh'&&!caps.includes('ssh'))return false;
+  if(!q)return true;
+  const hay=[n.name,n.mesh_ip,n.mesh_ip6,n.owner,n.endpoint,n.path,...roles,...caps,...routes].filter(Boolean).join(' ').toLowerCase();
+  return hay.includes(q);
+}
+
+function render(o){last=o;const s=o.status,mh=o.mesh,sfx=mh.dns_suffix||(mh.name+'.mesh');
+$('t').textContent=mh.name;
+$('rep-pill').textContent=s?('réplique '+s.node_name):'autorité';
 const live=o.nodes.filter(n=>!n.revoked),on=live.filter(n=>n.online).length;
-$('sub').textContent='UUID '+mh.uuid+' · '+live.length+' nœud(s), '+on+' en ligne · public '+(mh.public_url||'—')+' · interne '+(mh.private_url||'—')+(s?' · réplique '+s.node_name:'');
-const tb=$('nodes');tb.replaceChildren();for(const n of o.nodes){if(n.revoked&&!$('showrev').checked)continue;const tr=document.createElement('tr');if(n.revoked||!n.online)tr.style.opacity=n.revoked?'.45':'.7';
-td(tr,n.name+(n.is_self?' (cette réplique)':''));td(tr,n.mesh_ip,'mono');td(tr,(n.roles||[]).map(r=>r==='exit'&&n.exit_v6?'exit (v6)':r).join(', ')||'—');td(tr,(n.capabilities||[]).map(c=>c==='ssh'?'ssh:'+(n.ssh_port||22):c==='screen'?'screen:'+(n.screen_proto||'vnc'):c).join(', ')||'—');
-td(tr,n.revoked?'révoqué':n.online?'en ligne':'hors ligne',n.revoked?'bad':n.online?'ok':'warn');td(tr,pth(n.path));td(tr,n.rtt_ms!=null?n.rtt_ms+' ms':'—');td(tr,n.endpoint||'—','mono');td(tr,({aucun:'aucun',independant:'indépendant',dependant:'dépendant'}[n.nat_type])||'—');
-const a=td(tr,'');const auth=(n.roles||[]).includes('authority');if(!n.revoked){for(const r of ['invite','exit','dns']){const has=(n.roles||[]).includes(r);
-a.appendChild(btn((has?'− ':'+ ')+r,'sec',async()=>{try{await call('POST','/api/console/nodes/'+n.node_id+'/role',{role:r,grant:!has});$('nmsg').textContent='Rôle '+r+(has?' retiré à ':' accordé à ')+n.name+' : pris en compte à son prochain renouvellement (reconnexion du VPN sur Android).';tick()}catch(e){$('nmsg').textContent=e.message}}))}
-if(!auth)a.appendChild(btn('Révoquer','sec',async()=>{const why=prompt('Révoquer '+n.name+' ? Il sera coupé du mesh. Motif :','perdu');if(why===null)return;try{await call('POST','/api/console/nodes/'+n.node_id+'/revoke',{reason:why});$('nmsg').textContent=n.name+' révoqué.';tick()}catch(e){$('nmsg').textContent=e.message}}))}
-tb.appendChild(tr)}
+$('sub').textContent=on+'/'+live.length+' en ligne · UUID '+mh.uuid;
+const q=($('qsearch').value||'').trim().toLowerCase(),flt=$('qfilter').value;
+const tb=$('nodes');tb.replaceChildren();
+let shown=0;
+for(const n of o.nodes){
+  if(n.revoked&&!$('showrev').checked)continue;
+  if(!matchFilter(n,q,flt))continue;
+  shown++;
+  const tr=document.createElement('tr');
+  if(n.revoked)tr.style.opacity='.5';
+  const roles=n.roles||[],caps=n.capabilities||[],routes=n.routes||[];
+  const tags=roles.filter(r=>r.startsWith('tag:'));
+  const fqdn=n.name+'.'+sfx;
+
+  // Colonne 1 : MACHINE (point de statut + nom + propriétaire/tags + badges Tailscale)
+  const tdM=document.createElement('td');
+  const title=document.createElement('div');title.className='m-title';
+  const dot=document.createElement('span');dot.className='dot '+(n.revoked?'rev':n.online?'on':'off');
+  title.appendChild(dot);
+  const nm=document.createElement('span');nm.textContent=n.name;title.appendChild(nm);
+  tdM.appendChild(title);
+
+  const sub=document.createElement('div');sub.className='m-sub';
+  sub.textContent=n.owner||(roles.includes('authority')?'k8s-system · réplique Raft':'membre du mesh');
+  tdM.appendChild(sub);
+
+  const bwrap=document.createElement('div');bwrap.className='m-badges';
+  for(const tg of tags)bwrap.appendChild(mkBadge(tg,'tag'));
+  if(n.revoked)bwrap.appendChild(mkBadge('Révoqué','neutral'));
+  else if(n.expires_at)bwrap.appendChild(mkBadge('Expire le '+new Date(n.expires_at*1000).toLocaleDateString(),'neutral'));
+  else bwrap.appendChild(mkBadge('Expiry disabled','neutral'));
+  if(routes.length)bwrap.appendChild(mkBadge('Subnets','blue','Sous-réseaux routés : '+routes.join(', ')));
+  if(roles.includes('exit'))bwrap.appendChild(mkBadge(n.exit_v6?'Exit Node (v4+v6)':'Exit Node','blue'));
+  if(roles.includes('authority'))bwrap.appendChild(mkBadge('Authority','purple'));
+  if(roles.includes('dns'))bwrap.appendChild(mkBadge('DNS','purple'));
+  if(caps.includes('ssh'))bwrap.appendChild(mkBadge('SSH'+(n.ssh_port&&n.ssh_port!=22?':'+n.ssh_port:''),'green'));
+  if(caps.includes('files'))bwrap.appendChild(mkBadge('Files','green'));
+  if(caps.includes('screen'))bwrap.appendChild(mkBadge((n.screen_proto||'VNC').toUpperCase(),'green'));
+  tdM.appendChild(bwrap);
+  tr.appendChild(tdM);
+
+  // Colonne 2 : ADDRESSES (bouton IPv4 + menu déroulant copier IPv4 / IPv6 / MagicDNS / Endpoint / Subnets)
+  const tdA=document.createElement('td');
+  const aw=document.createElement('div');aw.className='addr-wrap';
+  const ab=document.createElement('button');ab.className='addr-btn';
+  ab.textContent=(n.mesh_ip||'—')+' ▾';
+  const ap=document.createElement('div');ap.className='pop left';
+  const addCopyRow=(lbl,val)=>{if(!val)return;const it=document.createElement('button');it.className='pop-item';
+    const sp1=document.createElement('span');sp1.className='mono';sp1.textContent=val;
+    const sp2=document.createElement('span');sp2.className='mut';sp2.style.fontSize='11px';sp2.textContent=lbl;
+    it.appendChild(sp1);it.appendChild(sp2);it.onclick=()=>copyTxt(val,lbl+' ('+val+')');ap.appendChild(it)};
+  const l1=document.createElement('div');l1.className='pop-lbl';l1.textContent='Adresses du mesh (cliquer pour copier)';ap.appendChild(l1);
+  addCopyRow('IPv4',n.mesh_ip);
+  addCopyRow('IPv6 ULA',n.mesh_ip6);
+  addCopyRow('MagicDNS',fqdn);
+  if(n.endpoint){const sep=document.createElement('div');sep.className='pop-sep';ap.appendChild(sep);addCopyRow('Endpoint direct',n.endpoint)}
+  if(routes.length){const sep=document.createElement('div');sep.className='pop-sep';ap.appendChild(sep);addCopyRow('Subnets',routes.join(', '))}
+  ab.onclick=ev=>togglePop(ap,ev);
+  aw.appendChild(ab);aw.appendChild(ap);tdA.appendChild(aw);
+  if(routes.length){const rsub=document.createElement('div');rsub.className='mut mono';rsub.style.fontSize='12px';rsub.style.paddingLeft='7px';rsub.textContent=routes.join(', ');tdA.appendChild(rsub)}
+  tr.appendChild(tdA);
+
+  // Colonne 3 : VERSION & CHEMIN
+  const tdV=document.createElement('td');
+  const vm=document.createElement('div');vm.className='ver-main';
+  const isV6=n.endpoint&&n.endpoint.startsWith('[');
+  const pathTxt=n.is_self?'Cette réplique (locale)':isV6?'Direct IPv6':n.path=='lan'?'Direct LAN':n.path=='internet'?'Direct IPv4':n.path=='relay'?'Relais WSS':(n.online?'Connecté':'Hors ligne');
+  vm.textContent='0.10.1 · '+pathTxt+(n.rtt_ms!=null?' ('+n.rtt_ms+' ms)':'');
+  tdV.appendChild(vm);
+  const vs=document.createElement('div');vs.className='ver-sub';
+  const parts=[];
+  if(n.endpoint)parts.push(n.endpoint);
+  if(n.nat_type&&n.nat_type!=='inconnu')parts.push('NAT '+n.nat_type);
+  if(n.rx_bytes||n.tx_bytes)parts.push('↓ '+fb(n.rx_bytes||0)+' ↑ '+fb(n.tx_bytes||0));
+  else if(n.last_handshake_secs!=null)parts.push('handshake il y a '+n.last_handshake_secs+' s');
+  vs.textContent=parts.join(' · ')||(n.is_self?'Autorité active':'—');
+  tdV.appendChild(vs);
+  tr.appendChild(tdV);
+
+  // Colonne 4 : Menu d'actions •••
+  const tdAct=document.createElement('td');tdAct.style.textAlign='right';
+  if(!n.revoked){
+    const xw=document.createElement('div');xw.className='act-wrap';
+    const xb=document.createElement('button');xb.className='dots-btn';xb.textContent='•••';xb.title='Actions';
+    const xp=document.createElement('div');xp.className='pop';
+    const addAct=(txt,fn,cls)=>{const b=document.createElement('button');b.className='pop-item'+(cls?' '+cls:'');b.textContent=txt;b.onclick=async()=>{xp.classList.remove('open');openPop=null;await fn()};xp.appendChild(b)};
+    addAct('Copier l\u2019adresse IPv4 ('+n.mesh_ip+')',()=>copyTxt(n.mesh_ip,'IPv4'));
+    if(n.mesh_ip6)addAct('Copier l\u2019adresse IPv6',()=>copyTxt(n.mesh_ip6,'IPv6'));
+    const sep1=document.createElement('div');sep1.className='pop-sep';xp.appendChild(sep1);
+    const rlLbl=document.createElement('div');rlLbl.className='pop-lbl';rlLbl.textContent='Rôles & capacités';xp.appendChild(rlLbl);
+    for(const [r,label] of [['exit','Exit Node (sortie Internet)'],['dns','DNS partagé'],['invite','Peut inviter des appareils']]){
+      const has=roles.includes(r);
+      addAct((has?'✓ ':'+ ')+label,async()=>{try{await call('POST','/api/console/nodes/'+n.node_id+'/role',{role:r,grant:!has});$('nmsg').textContent='Rôle '+r+(has?' retiré à ':' accordé à ')+n.name+'.';tick()}catch(e){$('nmsg').textContent=e.message}});
+    }
+    addAct('Ajouter une étiquette (tag:…)…',async()=>{const t=prompt('Nom de l\u2019étiquette pour '+n.name+' (ex. homelab, serveur, mobile) :','homelab');if(!t)return;try{await call('POST','/api/console/nodes/'+n.node_id+'/tag',{tag:t.trim(),grant:true});$('nmsg').textContent='Étiquette ajoutée à '+n.name+'.';tick()}catch(e){$('nmsg').textContent=e.message}});
+    for(const tg of tags){
+      addAct('Retirer '+tg,async()=>{try{await call('POST','/api/console/nodes/'+n.node_id+'/tag',{tag:tg,grant:false});$('nmsg').textContent='Étiquette '+tg+' retirée de '+n.name+'.';tick()}catch(e){$('nmsg').textContent=e.message}});
+    }
+    if(!roles.includes('authority')){
+      const sep2=document.createElement('div');sep2.className='pop-sep';xp.appendChild(sep2);
+      addAct('Révoquer l\u2019appareil…',async()=>{const why=prompt('Révoquer '+n.name+' ? Il sera coupé du mesh. Motif :','perdu');if(why===null)return;try{await call('POST','/api/console/nodes/'+n.node_id+'/revoke',{reason:why});$('nmsg').textContent=n.name+' révoqué.';tick()}catch(e){$('nmsg').textContent=e.message}},'danger');
+    }
+    xb.onclick=ev=>togglePop(xp,ev);
+    xw.appendChild(xb);xw.appendChild(xp);tdAct.appendChild(xw);
+  }
+  tr.appendChild(tdAct);
+  tb.appendChild(tr);
+}
+$('mcount').textContent=shown+' machine'+(shown>1?'s':'');
+
 const ex=$('exits');ex.replaceChildren();const xs=(s&&s.exit_nodes)||[];if(!xs.length){const tr=document.createElement('tr');td(tr,'aucune sortie annoncée','mut');ex.appendChild(tr)}
 for(const x of xs){const tr=document.createElement('tr');if(!x.online)tr.style.opacity='.5';td(tr,x.name+(x.v6?' (IPv4+IPv6)':''));td(tr,x.mesh_ip||'—','mono');td(tr,x.online?'en ligne':'hors ligne',x.online?'ok':'warn');td(tr,x.path=='relay'?'Relais':x.path?'Direct':'—');td(tr,x.rtt_ms!=null?x.rtt_ms+' ms':'—');td(tr,x.dns||'—','mono');ex.appendChild(tr)}
 const dsb=$('dsh');dsb.replaceChildren();const dl=[...((s&&s.dns_share_own)||[]).map(r=>({domain:r.domain,node:s.node_name,servers:r.servers})),...((s&&s.dns_shared)||[])];if(!dl.length){const tr=document.createElement('tr');td(tr,'aucun DNS partagé annoncé','mut');dsb.appendChild(tr)}
@@ -231,6 +479,8 @@ async function needLogin(el){if(!LOGIN_REQ)return null;const s=await call('POST'
 function setLogin(v){LOGIN_REQ=!!v;$('rl_wrap').style.display=LOGIN_REQ?'':'none'}
 async function tick(){try{const o=await(await fetch('/api/console/overview',{cache:'no-store'})).json();setLogin(o.login_required);render(o)}catch(e){$('sub').textContent='console indisponible : '+e.message}}
 $('showrev').onchange=()=>last&&render(last);
+$('qsearch').oninput=()=>last&&render(last);
+$('qfilter').onchange=()=>last&&render(last);
 $('mk').onclick=async()=>{$('imsg').textContent='';try{const c=await call('POST','/api/console/codes',{ttl_secs:+$('ttl').value,max_uses:+$('uses').value,note:$('note').value,can_invite:$('inv').checked,require_login:$('rl').checked});
 $('qr').innerHTML=c.qr_svg||'';$('link').textContent=c.url;$('exp').textContent='expire le '+new Date(c.expires_at*1000).toLocaleString();$('out').style.display='';tick()}catch(e){$('imsg').textContent=e.message}};
 $('cp').onclick=()=>navigator.clipboard&&navigator.clipboard.writeText($('link').textContent).then(()=>{$('cp').textContent='Copié'});
@@ -239,8 +489,19 @@ const rdx=p=>({roles:LST($(p+'_roles').value),nodes:LST($(p+'_nodes').value),sub
 const exT=e=>{const r=[];if(e.roles&&e.roles.length)r.push('rôles '+e.roles.join(', '));if(e.nodes&&e.nodes.length)r.push('nœuds '+e.nodes.join(', '));if(e.subnets&&e.subnets.length)r.push('réseaux '+e.subnets.join(', '));if(e.exits)r.push('sorties Internet');return r.join(' · ')||'rien'};
 const dt=s=>new Date(s*1000).toLocaleDateString();
 const FST={active:['actif','ok'],pending:['à venir','warn'],expired:['expiré','mut'],revoked:['révoqué','bad'],invalid:['invalide','bad']};
-function tab(f){$('tab-mesh').style.display=f?'none':'';$('tab-fed').style.display=f?'':'none';$('tabm').className=f?'sec':'';$('tabf').className=f?'':'sec';if(f){fedTick();migTick()}}
-$('tabm').onclick=()=>tab(false);$('tabf').onclick=()=>tab(true);
+function setTab(which){
+  const isFed=which==='fed';
+  $('tab-mesh').style.display=isFed?'none':'';
+  $('tab-fed').style.display=isFed?'':'none';
+  $('tabm').className='ts-tab'+(which==='machines'?' act':'');
+  $('tabt').className='ts-tab'+(which==='topo'?' act':'');
+  $('tabf').className='ts-tab'+(isFed?' act':'');
+  if(which==='topo')$('sec-topo').scrollIntoView({behavior:'smooth'});
+  if(isFed){fedTick();migTick()}
+}
+$('tabm').onclick=()=>setTab('machines');
+$('tabt').onclick=()=>setTab('topo');
+$('tabf').onclick=()=>setTab('fed');
 async function migTick(){try{const o=await(await fetch('/api/console/migration',{cache:'no-store'})).json();
 const cb=$('camps');cb.replaceChildren();if(!o.campaigns.length){const tr=document.createElement('tr');td(tr,'aucune campagne','mut');cb.appendChild(tr)}
 for(const x of o.campaigns){const tr=document.createElement('tr');td(tr,x.url,'mono');td(tr,x.note);td(tr,dt(x.expires_at));td(tr,x.uses_left+' / '+x.max_uses);td(tr,'').appendChild(btn('Révoquer','sec',async()=>{try{await call('DELETE','/api/console/codes/'+x.id);migTick()}catch(e){$('c_msg').textContent=e.message}}));cb.appendChild(tr)}
@@ -268,7 +529,7 @@ $('o_cp').onclick=()=>navigator.clipboard&&navigator.clipboard.writeText($('o_li
 $('a_look').onclick=async()=>{$('a_msg').textContent='';$('a_det').style.display='none';try{const v=await call('POST','/api/console/federation/preview',{link:$('a_link').value});
 $('a_txt').textContent='Le mesh « '+v.peer.name+' » (empreinte '+v.peer.fingerprint+', plage '+v.peer.ipv4_range+') propose : '+exT(v.exports_offered)+', jusqu\'au '+dt(v.not_after)+'. Vérifiez l\'empreinte auprès de son administrateur.';$('a_det').style.display=''}catch(e){$('a_msg').textContent=e.message}};
 $('a_ok').onclick=async()=>{$('a_msg').textContent='';try{const lid=await needLogin($('a_msg'));const r=await call('POST','/api/console/federation/accept',{link:$('a_link').value,exports:rdx('a'),login_id:lid});$('a_msg').textContent='Accord signé par les deux autorités avec '+r.peer+'.';$('a_det').style.display='none';$('a_link').value='';fedTick()}catch(e){$('a_msg').textContent=e.message}};
-tick();setInterval(tick,5000);setInterval(()=>{if($('tab-fed').style.display!='none'){fedTick();migTick()}},5000);
+tick();setInterval(()=>{if(!openPop)tick()},5000);setInterval(()=>{if($('tab-fed').style.display!='none'){fedTick();migTick()}},5000);
 </script>"##,
     )
 }

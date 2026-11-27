@@ -1696,10 +1696,14 @@ impl State {
             // sonde tout de suite (le pair fait de même en recevant le nôtre : envoi quasi simultané).
             // Seulement pendant une fenêtre de sondage du pair (recul exponentiel, `nat::ProbeSchedule`) : un lien qui
             // reste sur le relais (CGNAT) ne coûte plus un perçage permanent.
+            let mut punch_now: Vec<SocketAddr> = Vec::new();
             if via_relay && peer.probe.window(now) {
                 for e in hello.local_endpoints.iter().take(MAX_ENDPOINTS) {
                     if valid_endpoint(e) && !self.local_eps.contains(e) {
                         self.punch.add(*e, now);
+                        if !hello.reply && !punch_now.contains(e) {
+                            punch_now.push(*e);
+                        }
                     }
                 }
             }
@@ -1710,7 +1714,7 @@ impl State {
                 && peer.last_upgrade.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(3))
             {
                 peer.last_upgrade = Some(now);
-                if let TunnResult::WriteToNetwork(d) = peer.shared.tunn().format_handshake_initiation(out, false) {
+                if let TunnResult::WriteToNetwork(d) = peer.shared.tunn().format_handshake_initiation(out, true) {
                     info!(peer = %sender.short(), endpoint = %src, "chemin direct possible : handshake direct");
                     peer.note_tx(src, d, now);
                     io.udp(src, d);
@@ -1740,6 +1744,13 @@ impl State {
                         peer.note_tx(ep, d, now);
                         io.udp(ep, d);
                     }
+            if !punch_now.is_empty()
+                && let Some(pkt) = self.build_hello(false, None)
+            {
+                for dst in punch_now {
+                    io.udp(dst, &pkt);
+                }
+            }
         }
 
         // Hints

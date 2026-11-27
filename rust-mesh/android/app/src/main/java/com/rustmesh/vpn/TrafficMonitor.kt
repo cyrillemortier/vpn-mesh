@@ -67,6 +67,7 @@ class PeerSample(
     val nodeId: String,
     val name: String,
     val meshIp: String,
+    val meshIp6: String = "",
     val endpoint: String?,
     val state: String,
     val handshakeSecs: Long?,
@@ -79,6 +80,14 @@ class PeerSample(
     val wirePath: String = "",
     /** Aucun signe de vie depuis plus de 10 minutes (Contrats v10) : grisé, non compté parmi les pairs joignables. */
     val offline: Boolean = false,
+    /** Rôles et étiquettes (`exit`, `authority`, `dns`, `invite`, `tag:<nom>`). */
+    val roles: List<String> = emptyList(),
+    /** Sous-réseaux routés par ce pair (`192.168.60.0/24`…). */
+    val routes: List<String> = emptyList(),
+    /** Capacités annoncées (`files`, `ssh`, `screen`). */
+    val capabilities: List<String> = emptyList(),
+    /** Propriétaire inscrit dans le certificat. */
+    val owner: String? = null,
     /** Port SSH annoncé quand le pair offre la capacité `ssh` (Contrats v29) ; `null` sinon. */
     val sshPort: Int? = null,
     /** Écran offert par le pair (capacité `screen`, Contrats v30) : lien `vnc://ip:port` ou `rdp://ip:port` ; `null` sinon. */
@@ -333,10 +342,14 @@ object TrafficMonitor {
         while (q.isNotEmpty() && now - q.first().timeMs > WINDOW_MS) q.removeFirst()
     }
 
+    private fun strList(a: org.json.JSONArray?): List<String> =
+        if (a == null) emptyList() else (0 until a.length()).mapNotNull { a.optString(it).takeIf(String::isNotEmpty) }
+
     private fun parsePeer(o: JSONObject) = PeerSample(
         nodeId = o.optString("node_id"),
         name = o.optString("name"),
         meshIp = if (o.isNull("mesh_ip")) "" else o.optString("mesh_ip"),
+        meshIp6 = if (o.isNull("mesh_ip6")) "" else o.optString("mesh_ip6"),
         endpoint = if (o.isNull("endpoint")) null else o.optString("endpoint"),
         state = o.optString("state"),
         handshakeSecs = if (o.isNull("last_handshake_secs")) null else o.optLong("last_handshake_secs"),
@@ -345,6 +358,10 @@ object TrafficMonitor {
         rxBytes = o.optLong("rx_bytes"),
         wirePath = o.optString("path"),
         offline = o.optBoolean("offline", false),
+        roles = strList(o.optJSONArray("roles")),
+        routes = strList(o.optJSONArray("routes")),
+        capabilities = strList(o.optJSONArray("capabilities")),
+        owner = if (o.isNull("owner")) null else o.optString("owner").takeIf(String::isNotEmpty),
         sshPort = o.optJSONArray("capabilities")?.let { caps ->
             if ((0 until caps.length()).any { caps.optString(it) == "ssh" }) (if (o.isNull("ssh_port")) 22 else o.optInt("ssh_port", 22)) else null
         },

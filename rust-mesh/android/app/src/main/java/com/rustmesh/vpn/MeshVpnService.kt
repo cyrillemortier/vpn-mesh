@@ -28,6 +28,8 @@ class MeshVpnService : VpnService() {
 
     /** Nombre de relevés consécutifs en désaccord avec la configuration appliquée (évite de reconstruire sur un battement). */
     private var exitPending = 0
+    private var routePending = 0
+    private var appliedRoutes: Set<String> = emptySet()
 
     private val exitWatch = object : Runnable {
         override fun run() {
@@ -77,8 +79,11 @@ class MeshVpnService : VpnService() {
             .addAddress(cfg.getString("address"), cfg.getInt("prefix"))
             .setBlocking(false)
         val routes = cfg.getJSONArray("routes")
+        val routeSet = LinkedHashSet<String>()
         for (i in 0 until routes.length()) {
-            val (net, len) = routes.getString(i).split("/").let { it[0] to it[1].toInt() }
+            val r = routes.getString(i)
+            routeSet.add(r)
+            val (net, len) = r.split("/").let { it[0] to it[1].toInt() }
             builder.addRoute(net, len)
         }
         // IPv6 du mesh (Contrats v21) : adresse /64 du nœud et route du /48 (les paquets IPv6 du mesh vont dans le tunnel).
@@ -117,7 +122,9 @@ class MeshVpnService : VpnService() {
         }
         tun = pfd
         exitRouteApplied = exitOn
+        appliedRoutes = routeSet
         exitPending = 0
+        routePending = 0
         // detachFd : Rust devient propriétaire du fd TUN.
         if (!MeshBridge.nativeStart(dir, pfd.detachFd(), udpFd, exitOn, dnsOn, Settings.dnsSharedEnabled(this), upstream)) {
             lastError = "démarrage du moteur échoué"
@@ -143,7 +150,7 @@ class MeshVpnService : VpnService() {
         }
         TrafficMonitor.start(this)
         main.removeCallbacks(exitWatch)
-        if (exit != null) main.postDelayed(exitWatch, EXIT_POLL_MS)
+        main.postDelayed(exitWatch, EXIT_POLL_MS)
         return true
     }
 
@@ -206,11 +213,28 @@ class MeshVpnService : VpnService() {
     }.getOrDefault("")
 
     /**
-     * Surveille la sortie : sans kill switch, la route par défaut est retirée quand la sortie est injoignable (trafic
-     * direct) et remise quand elle revient ; le DNS annoncé par la sortie est appliqué. Chaque changement reconstruit
-     * le VPN, après deux relevés concordants.
+     * Surveille les routes de sous-réseaux des pairs (ex. `192.168.60.0/24` appris au premier Hello) et la sortie :
+     * sans kill switch, la route par défaut est retirée quand la sortie est injoignable (trafic direct) et remise
+     * quand elle revient ; le DNS annoncé par la sortie est appliqué. Chaque changement reconstruit le VPN, après
+     * deux relevés concordants.
      */
     private fun checkExit() {
+        val cfg = MeshBridge.parse(MeshBridge.nativeConfig(stateDir(this)))
+        val wantRoutes = strings(cfg.optJSONArray("routes")).toSet()
+        if (wantRoutes.isNotEmpty() && wantRoutes != appliedRoutes) {
+            if (++routePending >= 2) {
+                Log.i(TAG, "routes des pairs mises à jour ($appliedRoutes -> $wantRoutes), reconstruction du VPN")
+                val keepExit = exitRouteApplied
+                stopMesh()
+                if (!startMesh(keepExit)) {
+                    stopMesh()
+                    stopSelf()
+                }
+                return
+            }
+        } else {
+            routePending = 0
+        }
         val st = MeshBridge.parse(MeshBridge.nativeStatus())
         val sel = st.strOrEmpty("exit_selected")
         val wanted = sel.isNotEmpty() || st.optBoolean("exit_all") || (st.optJSONArray("exit_set")?.length() ?: 0) > 0

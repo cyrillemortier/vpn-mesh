@@ -1,0 +1,84 @@
+Le mesh homelab a de nouveau perdu son quorum et sa clé d'autorité : il est hors service tant qu'on ne le refonde pas, et ce n'est pas lié au passage en hostNetwork. J'ai documenté l'état et les actions, et tout est poussé sur Gitea (et GitHub).
+
+Ce qui s'est passé à 17 h 26 :
+
+Les conteneurs rust-mesh-0 (nuc-2) et rust-mesh-1 (nuc-3) ont été arrêtés par le runtime (code 255, raison « Unknown »).
+Au même moment, le nœud z640 est passé NotReady et rust-mesh-2, qui tournait dessus, a été évincé.
+Les trois répliques ont donc perdu leur état en même temps. Comme le 26/11, l'autorité n'existait qu'en mémoire.
+rust-mesh-0 est en recovery et ne refonde pas de mesh tant que l'ancre existe. rust-mesh-1 attend en joining, et rust-mesh-2 ne sera recréé qu'une fois les deux autres prêts.
+Le hostNetwork est bien dans le StatefulSet, mais aucun pod n'a encore été remplacé : la mise à jour attend des pods prêts. Je n'ai pas cherché la cause de l'arrêt des conteneurs ni de la panne de z640.
+Ce qui est poussé :
+
+homelab-k8s : les pods rust-mesh en hostNetwork (commit a596f64).
+homelab-vpn : le même changement dans le manifeste de référence, plus deux fichiers à la racine :
+CONTEXTE-SESSION.md : la synthèse de la session (dépôts, versions, état du déploiement, IPv6, règles de travail) ;
+actions-a-poursuivre.md : l'incident en cours avec les commandes pour repartir, puis ce qu'il reste à faire dans chaque dépôt (homelab-vpn, homelab-k8s, terraform-homelab, homelab-architecture), sur la Livebox et sur les appareils.
+Ta décision pour repartir : il faut supprimer l'ancre puis les pods 0 et 1. Le mesh est alors refondé, avec un nouvel UUID, et les pods redémarrent en hostNetwork. C'est irréversible, et tous les appareils devront se réenrôler. Les commandes sont au § 1 de actions-a-poursuivre.md. Je le lance ?
+
+La priorité suivante est FROST (L1) : avec des parts de secours de la clé d'autorité gardées hors du cluster, une panne simultanée des trois répliques ne ferait plus perdre le mesh. C'est le deuxième incident de ce type en deux jours.
+
+
+
+c'est pousser sur gitea ?
+Bash
+IN
+git fetch -q origin && git status -sb | head -1 && git log --oneline -3 origin/main; cd ../homelab-k8s && git fetch -q origin && git status -sb | head -1; cd ../terraform-homelab && git fetch -q origin && git status -sb | head -1
+
+OUT
+ok fetched
+## main...origin/main
+ddb52c8f docs: actions à poursuivre (incident du 27/11, à faire par dépôt pour remettre le mesh en service)
+09e36500 docs: contexte de la session (24-27/11), manifeste de référence en réseau de l'hôte (IPv6 du nœud)
+66ce5dd9 chore(release): 0.9.2
+ok fetched
+## main...origin/main
+ok fetched
+## master...origin/master
+Shell cwd was reset to /home/mc/git/homelab/homelab-vpn
+6:42 PM
+Oui, tout est poussé sur Gitea. Les trois dépôts sont au même commit que Gitea, sans rien en attente :
+
+homelab-vpn : actions-a-poursuivre.md (ddb52c8f) et CONTEXTE-SESSION.md (09e36500), tous les deux à la racine. Ils sont aussi sur GitHub.
+homelab-k8s : le passage des pods rust-mesh en hostNetwork.
+terraform-homelab : l'IPv6 du RB5009 (v1.2.75) et le querier IGMP/MLD du CRS328 (v1.2.76).
+
+
+le k3S est en ipv4 et ipV6 ?
+Bash
+IN
+ssh mc@192.168.60.22 'sudo k3s kubectl get nodes -o jsonpath="{range .items[*]}{.metadata.name} podCIDRs={.spec.podCIDRs} IPs={.status.addresses[?(@.type==\"InternalIP\")].address}{\"\n\"}{end}"; sudo k3s kubectl get svc kubernetes -n default -o jsonpath="{.spec.ipFamilies}{\"\n\"}"'; for h in 192.168.60.22 192.168.60.105 192.168.60.106 192.168.60.30; do echo "$h: $(ssh -o ConnectTimeout=5 mc@$h 'ip -6 addr show scope global | grep -oE "inet6 2a01[^ ]+" | head -1' 2>/dev/null)"; done
+
+OUT
+gen8 podCIDRs=["10.42.5.0/24"] IPs=192.168.60.30
+nuc-1 podCIDRs=["10.42.1.0/24"] IPs=192.168.60.106
+nuc-2 podCIDRs=["10.42.0.0/24"] IPs=192.168.60.22
+nuc-3 podCIDRs=["10.42.2.0/24"] IPs=192.168.60.105
+pi4-4go podCIDRs=["10.42.8.0/24"] IPs=192.168.60.24
+pi4-8go podCIDRs=["10.42.9.0/24"] IPs=192.168.60.23
+z640 podCIDRs=["10.42.7.0/24"] IPs=192.168.60.104
+["IPv4"]
+192.168.60.22: inet6 2a01:cb15:8055:5ff1:f64d:30ff:fe65:1864/64
+192.168.60.105: inet6 2a01:cb15:8055:5ff1:baae:edff:fe71:3bd3/64
+192.168.60.106: inet6 2a01:cb15:8055:5ff1:f64d:30ff:fe65:2c83/64
+192.168.60.30:
+6:43 PM
+Non. Le cluster k3s est en IPv4 seulement ; ce sont les machines qui ont maintenant de l'IPv6, pas Kubernetes.
+
+Le cluster (Kubernetes) :
+
+Les pods sont en 10.42.x.0/24, uniquement en IPv4, sur tous les nœuds.
+Les services aussi : le service kubernetes déclare ipFamilies: ["IPv4"].
+Les nœuds sont déclarés à Kubernetes avec leur seule adresse IPv4 (192.168.60.x).
+Passer k3s en double pile IPv4/IPv6 obligerait à reconstruire le cluster, ce qu'on a écarté. D'où le hostNetwork pour les seuls pods rust-mesh : ils prendront l'IPv6 du nœud quand ils redémarreront.
+Les machines (hors Kubernetes) : elles reçoivent maintenant une IPv6 publique sur le VLAN 60 :
+
+Nœud	IPv6
+nuc-2	2a01:cb15:8055:5ff1:f64d:30ff:fe65:1864
+nuc-3	2a01:cb15:8055:5ff1:baae:edff:fe71:3bd3
+nuc-1	2a01:cb15:8055:5ff1:f64d:30ff:fe65:2c83
+gen8	pas encore d'IPv6 (relié par agrégat de liens LACP, à vérifier)
+Le préfixe a changé depuis hier. C'était 2a01:cb15:858e:e6f1::/64 le 26 ; c'est maintenant 2a01:cb15:8055:5ff1::/64. Orange attribue un préfixe dynamique, et il a changé, sans doute après un redémarrage de la Livebox.
+
+Le reste se met à jour tout seul : le RB5009 a repris le nouveau préfixe et les machines aussi. rust-mesh annonce ses adresses à chaque connexion, donc ça ne le gêne pas. Il ne faudra donc jamais écrire une IPv6 publique en dur.
+
+Je n'ai pas vérifié si ce changement est lié à l'incident de 17 h 26.

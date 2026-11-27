@@ -117,17 +117,82 @@ pub fn ipv6_json(enabled: bool, mesh_id: &mesh_core::MeshId, mesh_ip: std::net::
     })
 }
 
+/// Fichier de persistance des routes de sous-réseaux apprises des pairs (`192.168.60.0/24`…).
+const PEER_ROUTES_FILE: &str = "peer-routes.txt";
+
+/// Routes de sous-réseaux des pairs apprises par le moteur en marche (par dossier d'état).
+static LEARNED_ROUTES: Mutex<Vec<ipnet::Ipv4Net>> = Mutex::new(Vec::new());
+
+/// `RouteSink` Android : mémorise et persiste les sous-réseaux annoncés par les pairs (ex. `192.168.60.0/24`
+/// de `rust-mesh-0`) afin que `op_config` les ajoute à `VpnService.Builder.addRoute` (et à `keep` avec une sortie)
+/// et que `MeshVpnService` reconstruise le TUN dès qu'une nouvelle route de sous-réseau est apprise.
+struct AndroidRoutes {
+    dir: std::path::PathBuf,
+}
+
+impl mesh_dataplane::RouteSink for AndroidRoutes {
+    fn set_routes(&self, routes: &[ipnet::Ipv4Net]) {
+        let mut v: Vec<ipnet::Ipv4Net> = routes.to_vec();
+        v.sort();
+        v.dedup();
+        *LEARNED_ROUTES.lock().unwrap_or_else(|e| e.into_inner()) = v.clone();
+        let text = v.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+        let _ = std::fs::write(self.dir.join(PEER_ROUTES_FILE), text);
+    }
+}
+
+/// Sous-réseaux joignables via les pairs du mesh : certificat de l'autorité (`authority_cert.toml`), routes
+/// persistées dans `peer-routes.txt` et routes apprises en mémoire par le moteur courant.
+fn peer_routes_of(dir: &Path, node: &mesh_node::LoadedNode) -> Vec<ipnet::Ipv4Net> {
+    let space = node.mesh.address_space;
+    let own = &node.cert_body.routes;
+    let keep_net = |n: &ipnet::Ipv4Net| n.prefix_len() > 0 && !space.contains(n) && !own.contains(n);
+    let mut out: Vec<ipnet::Ipv4Net> = Vec::new();
+    if let Some(sc) = node.engine_config(None).authority_cert
+        && let Ok(c) = sc.decode_unverified()
+    {
+        for r in &c.routes {
+            if keep_net(r) && !out.contains(r) {
+                out.push(*r);
+            }
+        }
+    }
+    if let Ok(txt) = std::fs::read_to_string(dir.join(PEER_ROUTES_FILE)) {
+        for line in txt.lines() {
+            if let Ok(r) = line.trim().parse::<ipnet::Ipv4Net>()
+                && keep_net(&r)
+                && !out.contains(&r)
+            {
+                out.push(r);
+            }
+        }
+    }
+    for r in LEARNED_ROUTES.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        if keep_net(r) && !out.contains(r) {
+            out.push(*r);
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 fn op_config(dir: &Path) -> anyhow::Result<String> {
     let node = mesh_node::load(dir)?;
     let space = node.mesh.address_space;
+    let peer_routes = peer_routes_of(dir, &node);
+    let mut all_routes = vec![space.to_string()];
+    all_routes.extend(peer_routes.iter().map(ToString::to_string));
+    let mut keep = vec![space];
+    keep.extend(peer_routes);
     let mut v: serde_json::Value = serde_json::from_str(&config_json(
         node.cert_body.mesh_ip,
         space.prefix_len(),
         node.config.mtu,
-        &[space.to_string()],
+        &all_routes,
         node.config.listen_port,
     ))?;
-    if let Some(x) = exit_json_with_v6(&node.exit_selection(), &[space], &[mesh_core::ipv6::mesh_prefix(&node.mesh.mesh_id)]) {
+    if let Some(x) = exit_json_with_v6(&node.exit_selection(), &keep, &[mesh_core::ipv6::mesh_prefix(&node.mesh.mesh_id)]) {
         v["exit"] = x;
     }
     v["meshDns"] = mesh_dns_json(&node.dns_config());
@@ -833,7 +898,9 @@ struct FilesServe {
 }
 
 /// Corps du thread moteur : runtime tokio + Engine::run.
+#[allow(clippy::too_many_arguments)]
 fn run_engine(
+    dir: std::path::PathBuf,
     mut cfg: mesh_dataplane::EngineConfig,
     files: Option<FilesServe>,
     tun_fd: OwnedFd,
@@ -870,7 +937,7 @@ fn run_engine(
             }
         };
         let _ = ready.send(Ok(()));
-        let routes = std::sync::Arc::new(mesh_dataplane::NoRoutes);
+        let routes = std::sync::Arc::new(AndroidRoutes { dir });
         // Renouvellement du certificat à chaque démarrage du VPN : un certificat sans échéance ne se
         // renouvelle jamais seul, et Android n'a pas de `mesh renew` ; sans cela un rôle accordé après
         // l'enrôlement (`mesh grant <nœud> invite|exit`) n'arrivait jamais. Le certificat renouvelé est
@@ -920,7 +987,8 @@ fn op_start(dir: &Path, tun_fd: i32, udp_fd: i32, exit_route: bool, dns_on: bool
             cfg: mesh_web::FilesConfig::new(node.share_dir(), c.files_allow.clone(), c.files_write, c.files_max_bytes),
         }
     });
-    CONTROLLER.start(move |sd, st, ready| run_engine(cfg, files, tun, udp, sd, st, ready))
+    let dir_buf = dir.to_path_buf();
+    CONTROLLER.start(move |sd, st, ready| run_engine(dir_buf, cfg, files, tun, udp, sd, st, ready))
 }
 
 // ---------------------------------------------------------------------------
@@ -1680,6 +1748,39 @@ mod tests {
         let r = j(op_set_ipv6(&dir, true));
         assert_eq!((r["ok"].as_bool(), r["ipv6"].as_bool()), (Some(true), Some(true)));
         assert!(j(op_config(&dir).unwrap()).get("ipv6").is_some(), "IPv6 réactivé");
+    }
+
+    #[test]
+    fn routes_des_pairs_incluses_dans_config_et_gardees_avec_sortie() {
+        use mesh_dataplane::RouteSink as _;
+        let (a, b) = (tmp(), tmp());
+        mesh_node::init_mesh(
+            &a,
+            &mesh_node::InitOptions {
+                mesh_name: "homelab".into(),
+                cidr: "10.73.0.0/16".parse().unwrap(),
+                node_name: "rust-mesh-0".into(),
+                listen_port: 51820,
+                routes: vec!["192.168.60.0/24".parse().unwrap()],
+            },
+        )
+        .unwrap();
+        let req = mesh_node::create_join_request(&b, "LE2113", 51820).unwrap();
+        let (_c, tok) = mesh_node::admit(&a, &req, &mesh_node::AdmitOptions::default()).unwrap();
+        mesh_node::join(&b, &tok).unwrap();
+        let sink = AndroidRoutes { dir: b.clone() };
+        sink.set_routes(&["192.168.60.0/24".parse().unwrap()]);
+        // Sans sortie : 192.168.60.0/24 est ajoutée aux routes du VpnService
+        let cfg = j(op_config(&b).unwrap());
+        let rts: Vec<String> = cfg["routes"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();
+        assert!(rts.contains(&"10.73.0.0/16".to_string()) && rts.contains(&"192.168.60.0/24".to_string()), "{rts:?}");
+        // Avec sortie + allow_lan=true : 192.168.0.0/16 est scindé autour de 192.168.60.0/24 (gardé dans le tunnel)
+        op_exit_choice(&b, "rust-mesh-0", "fixe", 0, 1);
+        let cfg = j(op_config(&b).unwrap());
+        let ex: Vec<ipnet::Ipv4Net> = cfg["exit"]["exclude"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().parse().unwrap()).collect();
+        let lan60: std::net::Ipv4Addr = "192.168.60.200".parse().unwrap();
+        assert!(!ex.iter().any(|n| n.contains(&lan60)), "192.168.60.0/24 ne doit pas être exclu du tunnel : {ex:?}");
+        *LEARNED_ROUTES.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
     }
 }
 

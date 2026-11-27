@@ -1,0 +1,1282 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Guide Réseau Homelab — Scénario 0, Scénario 1 (10G / Livebox) & Anatomie IPv6</title>
+  <style>
+    :root {
+      --bg-0: #0b0f17;
+      --bg-1: #111827;
+      --bg-2: #1e293b;
+      --bg-3: #334155;
+      --border: #2e3c52;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-2: #818cf8;
+      --green: #22c55e;
+      --green-bg: rgba(34, 197, 94, 0.14);
+      --amber: #f59e0b;
+      --amber-bg: rgba(245, 158, 11, 0.15);
+      --red: #ef4444;
+      --red-bg: rgba(239, 68, 68, 0.15);
+      --purple: #c084fc;
+      --purple-bg: rgba(192, 132, 252, 0.14);
+      --cyan: #2dd4bf;
+      --cyan-bg: rgba(45, 212, 191, 0.14);
+      --pink: #f472b6;
+      --radius: 12px;
+      --mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      background: radial-gradient(circle at top right, #172554 0%, var(--bg-0) 45%);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.6;
+      padding-bottom: 4rem;
+    }
+
+    a {
+      color: var(--accent);
+      text-decoration: none;
+    }
+
+    code, pre {
+      font-family: var(--mono);
+    }
+
+    code {
+      background: rgba(15, 23, 42, 0.75);
+      border: 1px solid var(--border);
+      color: #e2e8f0;
+      padding: 0.12rem 0.42rem;
+      border-radius: 6px;
+      font-size: 0.86em;
+    }
+
+    pre {
+      background: #090d14;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1rem 1.2rem;
+      overflow-x: auto;
+      font-size: 0.85rem;
+      line-height: 1.55;
+      color: #cbd5e1;
+    }
+
+    /* Header */
+    header {
+      background: rgba(17, 24, 39, 0.85);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      padding: 0.9rem 2rem;
+    }
+
+    .header-inner {
+      max-width: 1360px;
+      margin: 0 auto;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.85rem;
+    }
+
+    .brand-badge {
+      background: linear-gradient(135deg, #0284c7, #6366f1);
+      color: white;
+      font-weight: 800;
+      font-family: var(--mono);
+      padding: 0.45rem 0.7rem;
+      border-radius: 8px;
+      font-size: 0.9rem;
+      letter-spacing: 0.03em;
+    }
+
+    .brand h1 {
+      font-size: 1.15rem;
+      font-weight: 700;
+    }
+
+    .brand p {
+      font-size: 0.8rem;
+      color: var(--muted);
+    }
+
+    .nav-tabs {
+      display: flex;
+      gap: 0.5rem;
+      flex-wrap: wrap;
+    }
+
+    .nav-btn {
+      background: var(--bg-2);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 0.48rem 0.95rem;
+      border-radius: 8px;
+      font-size: 0.85rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.18s ease;
+    }
+
+    .nav-btn:hover {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    .nav-btn.active {
+      background: rgba(56, 189, 248, 0.16);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    /* Main Container */
+    .container {
+      max-width: 1360px;
+      margin: 2rem auto;
+      padding: 0 1.5rem;
+    }
+
+    .section {
+      display: none;
+      animation: fadeIn 0.22s ease;
+    }
+
+    .section.active {
+      display: block;
+    }
+
+    @keyframes fadeIn {
+      from { opacity: 0; transform: translateY(4px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    /* Cards & Grid */
+    .card {
+      background: rgba(17, 24, 39, 0.9);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1.5rem;
+      margin-bottom: 1.5rem;
+      box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.35);
+    }
+
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      margin-bottom: 1.2rem;
+      padding-bottom: 0.85rem;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .card-title {
+      font-size: 1.2rem;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 0.6rem;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      padding: 0.22rem 0.65rem;
+      border-radius: 999px;
+      font-size: 0.76rem;
+      font-weight: 700;
+      font-family: var(--mono);
+    }
+
+    .pill-green { background: var(--green-bg); color: var(--green); border: 1px solid rgba(34, 197, 94, 0.4); }
+    .pill-amber { background: var(--amber-bg); color: var(--amber); border: 1px solid rgba(245, 158, 11, 0.4); }
+    .pill-red { background: var(--red-bg); color: var(--red); border: 1px solid rgba(239, 68, 68, 0.4); }
+    .pill-blue { background: rgba(56, 189, 248, 0.14); color: var(--accent); border: 1px solid rgba(56, 189, 248, 0.4); }
+    .pill-purple { background: var(--purple-bg); color: var(--purple); border: 1px solid rgba(192, 132, 252, 0.4); }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+      gap: 1.25rem;
+    }
+
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
+      gap: 1.25rem;
+    }
+
+    /* Alerts */
+    .alert {
+      border-radius: 10px;
+      padding: 1rem 1.2rem;
+      margin: 1rem 0;
+      border-left: 4px solid var(--accent);
+      background: rgba(30, 41, 59, 0.65);
+      font-size: 0.92rem;
+    }
+
+    .alert-title {
+      font-weight: 700;
+      margin-bottom: 0.3rem;
+      display: flex;
+      align-items: center;
+      gap: 0.45rem;
+    }
+
+    .alert-warn {
+      border-left-color: var(--amber);
+      background: rgba(245, 158, 11, 0.09);
+    }
+
+    .alert-danger {
+      border-left-color: var(--red);
+      background: rgba(239, 68, 68, 0.1);
+    }
+
+    .alert-ok {
+      border-left-color: var(--green);
+      background: rgba(34, 197, 94, 0.09);
+    }
+
+    /* Hardware Front Panels */
+    .mode-switcher {
+      display: inline-flex;
+      background: var(--bg-0);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 0.25rem;
+      gap: 0.25rem;
+    }
+
+    .mode-btn {
+      background: transparent;
+      border: none;
+      color: var(--muted);
+      padding: 0.42rem 0.9rem;
+      border-radius: 7px;
+      font-size: 0.82rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .mode-btn.active {
+      background: var(--bg-2);
+      color: var(--text);
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
+    }
+
+    .chassis {
+      background: linear-gradient(180deg, #1e293b 0%, #0f172a 100%);
+      border: 2px solid #475569;
+      border-radius: 12px;
+      padding: 1.1rem 1.25rem;
+      margin-bottom: 1.25rem;
+      position: relative;
+    }
+
+    .chassis-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 0.85rem;
+      font-family: var(--mono);
+      font-size: 0.82rem;
+      color: #cbd5e1;
+    }
+
+    .chassis-model {
+      font-weight: 800;
+      color: #f8fafc;
+      letter-spacing: 0.04em;
+    }
+
+    .ports-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.55rem;
+      align-items: stretch;
+    }
+
+    .port-box {
+      background: #090d14;
+      border: 2px solid #334155;
+      border-radius: 8px;
+      padding: 0.45rem 0.5rem;
+      min-width: 82px;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: space-between;
+      text-align: center;
+      position: relative;
+      transition: all 0.22s ease;
+    }
+
+    .port-box.sfp {
+      border-style: dashed;
+      min-width: 92px;
+      background: #070b12;
+    }
+
+    .port-id {
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      font-weight: 700;
+      color: var(--muted);
+    }
+
+    .port-speed {
+      font-family: var(--mono);
+      font-size: 0.65rem;
+      padding: 0.08rem 0.35rem;
+      border-radius: 4px;
+      margin: 0.2rem 0;
+      background: rgba(255, 255, 255, 0.07);
+    }
+
+    .port-role {
+      font-size: 0.71rem;
+      font-weight: 600;
+      line-height: 1.25;
+      color: #e2e8f0;
+    }
+
+    /* Port color codes */
+    .port-wan { border-color: #f59e0b; background: rgba(245, 158, 11, 0.12); }
+    .port-wan .port-id { color: #fbbf24; }
+    .port-trunk { border-color: #38bdf8; background: rgba(56, 189, 248, 0.14); }
+    .port-trunk .port-id { color: #38bdf8; }
+    .port-v45-old { border-color: #ef4444; background: rgba(239, 68, 68, 0.18); box-shadow: 0 0 14px rgba(239, 68, 68, 0.35); }
+    .port-v45-old .port-id { color: #fca5a5; }
+    .port-v45-new { border-color: #22c55e; background: rgba(34, 197, 94, 0.2); box-shadow: 0 0 16px rgba(34, 197, 94, 0.45); }
+    .port-v45-new .port-id { color: #86efac; }
+    .port-v60 { border-color: #818cf8; background: rgba(129, 140, 248, 0.12); }
+    .port-v60 .port-id { color: #a5b4fc; }
+    .port-v20 { border-color: #2dd4bf; background: rgba(45, 212, 191, 0.11); }
+    .port-v20 .port-id { color: #5eead4; }
+    .port-v30 { border-color: #f472b6; background: rgba(244, 114, 182, 0.12); }
+    .port-v30 .port-id { color: #f9a8d4; }
+    .port-cubes { border-color: #c084fc; background: rgba(192, 132, 252, 0.14); }
+    .port-cubes .port-id { color: #d8b4fe; }
+    .port-free { opacity: 0.48; }
+
+    .crs-grid {
+      display: grid;
+      grid-template-columns: repeat(12, minmax(72px, 1fr));
+      gap: 0.45rem;
+      margin-bottom: 0.65rem;
+      overflow-x: auto;
+    }
+
+    .legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.85rem;
+      margin-top: 0.75rem;
+      font-size: 0.78rem;
+      color: var(--muted);
+    }
+
+    .legend-item {
+      display: flex;
+      align-items: center;
+      gap: 0.4rem;
+    }
+
+    .legend-dot {
+      width: 12px;
+      height: 12px;
+      border-radius: 3px;
+    }
+
+    /* Checklist */
+    .checklist {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 0.8rem;
+    }
+
+    .check-item {
+      background: var(--bg-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1rem 1.15rem;
+      display: flex;
+      align-items: flex-start;
+      gap: 0.9rem;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+
+    .check-item:hover {
+      border-color: var(--accent);
+    }
+
+    .check-item.done {
+      background: rgba(34, 197, 94, 0.08);
+      border-color: rgba(34, 197, 94, 0.4);
+    }
+
+    .check-item input[type="checkbox"] {
+      width: 20px;
+      height: 20px;
+      margin-top: 0.18rem;
+      accent-color: var(--green);
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .check-content h4 {
+      font-size: 0.98rem;
+      margin-bottom: 0.25rem;
+    }
+
+    .check-content p {
+      font-size: 0.86rem;
+      color: var(--muted);
+    }
+
+    /* Tables */
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.88rem;
+      margin: 0.75rem 0;
+    }
+
+    th, td {
+      padding: 0.7rem 0.9rem;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+    }
+
+    th {
+      background: rgba(30, 41, 59, 0.7);
+      color: #cbd5e1;
+      font-weight: 700;
+      font-size: 0.8rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    tr:hover td {
+      background: rgba(30, 41, 59, 0.35);
+    }
+
+    /* IPv6 Anatomy Visual */
+    .ipv6-bar {
+      display: flex;
+      flex-wrap: wrap;
+      border-radius: 10px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      margin: 1rem 0;
+      font-family: var(--mono);
+    }
+
+    .ipv6-seg {
+      padding: 0.85rem 1rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.25rem;
+      flex: 1;
+      min-width: 180px;
+    }
+
+    .ipv6-bits {
+      font-size: 0.72rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      opacity: 0.85;
+      font-weight: 700;
+    }
+
+    .ipv6-hex {
+      font-size: 1.15rem;
+      font-weight: 800;
+      word-break: break-all;
+    }
+
+    .ipv6-desc {
+      font-size: 0.78rem;
+      font-family: var(--sans);
+      opacity: 0.92;
+      line-height: 1.35;
+    }
+
+    .seg-isp { background: rgba(245, 158, 11, 0.18); border-right: 1px solid rgba(245, 158, 11, 0.35); color: #fcd34d; }
+    .seg-sub { background: rgba(56, 189, 248, 0.18); border-right: 1px solid rgba(56, 189, 248, 0.35); color: #7dd3fc; }
+    .seg-iid { background: rgba(34, 197, 94, 0.18); color: #86efac; }
+    .seg-ula { background: rgba(192, 132, 252, 0.18); border-right: 1px solid rgba(192, 132, 252, 0.35); color: #e9d5ff; }
+
+    /* Firewall Flow Diagram */
+    .fw-flow {
+      display: flex;
+      flex-direction: column;
+      gap: 0.65rem;
+      margin: 1rem 0;
+    }
+
+    .fw-rule {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      padding: 0.7rem 1rem;
+      border-radius: 8px;
+      background: var(--bg-2);
+      border: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 0.82rem;
+    }
+
+    .fw-idx {
+      background: var(--bg-0);
+      color: var(--muted);
+      padding: 0.15rem 0.5rem;
+      border-radius: 5px;
+      font-weight: 700;
+    }
+
+    @media (max-width: 900px) {
+      .grid-2 { grid-template-columns: 1fr; }
+      .crs-grid { grid-template-columns: repeat(6, minmax(75px, 1fr)); }
+    }
+  </style>
+</head>
+<body>
+
+  <header>
+    <div class="header-inner">
+      <div class="brand">
+        <span class="brand-badge">HOMELAB · RÉSEAU</span>
+        <div>
+          <h1>Guide de Rebrassage (Scénarios 0 & 1), Remplacement Livebox & Anatomie IPv6</h1>
+          <p>RB5009UG+S+ · CRS328-24P-4S+RM · Cubes 60 GHz (Couble & Ferriol) · Dual-Stack VLAN 60</p>
+        </div>
+      </div>
+      <nav class="nav-tabs">
+        <button class="nav-btn active" onclick="showTab('tab-s0', this)">1. Scénario 0 (0 € — Pas-à-pas)</button>
+        <button class="nav-btn" onclick="showTab('tab-s1', this)">2. Scénario 1 (8 Gbit/s) & Livebox</button>
+        <button class="nav-btn" onclick="showTab('tab-ipv6', this)">3. Anatomie IPv6 & Sécurité</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+
+    <!-- =================================================================== -->
+    <!-- ONGLET 1 : SCÉNARIO 0                                               -->
+    <!-- =================================================================== -->
+    <section id="tab-s0" class="section active">
+
+      <div class="card">
+        <div class="card-header">
+          <div class="card-title">
+            <span>Schéma visuel des façades — Rebrassage du Scénario 0</span>
+            <span class="pill pill-green">0 € · Zéro achat</span>
+          </div>
+          <div class="mode-switcher">
+            <button id="btn-before" class="mode-btn active" onclick="setWiringView('before')">État actuel (Avant)</button>
+            <button id="btn-after" class="mode-btn" onclick="setWiringView('after')">Cible Scénario 0 (Après)</button>
+          </div>
+        </div>
+
+        <p style="color: var(--muted); font-size: 0.9rem; margin-bottom: 1rem;">
+          Un seul câble physique change de place dans le Scénario 0 : le cordon RJ45 qui relie le <strong>2<sup>e</sup> port LAN de la Livebox</strong> (bypass VLAN 45 pour le Wi-Fi Calling de Couble) quitte <code>RB5009 ether2</code> pour aller directement sur <code>CRS328 ether5</code>. Le VLAN 45 est ainsi commuté en pur L2 matériel sur le switch CRS328 (<code>ether5 → ether12</code>) sans traverser le RB5009 ni le DAC 10G.
+        </p>
+
+        <!-- CHASSIS 1 : LIVEBOX -->
+        <div class="chassis">
+          <div class="chassis-header">
+            <span class="chassis-model">ORANGE LIVEBOX 7 (XGS-PON · 192.168.1.1)</span>
+            <span>Fibre 8 Gbit/s symétrique · DMZ IPv4 + DHCPv6-PD /56</span>
+          </div>
+          <div class="ports-row">
+            <div class="port-box port-wan">
+              <span class="port-id">PON Fibre</span>
+              <span class="port-speed">XGS-PON 10G</span>
+              <span class="port-role">Arrivée Fibre Orange</span>
+            </div>
+            <div class="port-box port-wan">
+              <span class="port-id">Port 4 (10G)</span>
+              <span class="port-speed">RJ45 10G/2.5G</span>
+              <span class="port-role">→ RB5009 ether1 (WAN 2.5G)</span>
+            </div>
+            <div id="lb-lan2" class="port-box port-v45-old">
+              <span class="port-id">Port LAN 2</span>
+              <span class="port-speed">RJ45 1G</span>
+              <span id="lb-lan2-role" class="port-role">→ RB5009 ether2 (VLAN 45)</span>
+            </div>
+            <div class="port-box port-free">
+              <span class="port-id">Ports LAN 1/3</span>
+              <span class="port-speed">RJ45 1G</span>
+              <span class="port-role">Libres</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- CHASSIS 2 : RB5009 -->
+        <div class="chassis">
+          <div class="chassis-header">
+            <span class="chassis-model">MIKROTIK RB5009UG+S+IN (Routeur · 192.168.30.1)</span>
+            <span>FastTrack IPv4 hw_offload activé (Scénario 0)</span>
+          </div>
+          <div class="ports-row">
+            <div class="port-box sfp port-trunk">
+              <span class="port-id">sfp-sfpplus1</span>
+              <span class="port-speed">DAC 10G</span>
+              <span class="port-role">Trunk → CRS328 sfp1</span>
+            </div>
+            <div class="port-box port-wan">
+              <span class="port-id">ether1</span>
+              <span class="port-speed">2.5G RJ45</span>
+              <span class="port-role">WAN ← Livebox 10G</span>
+            </div>
+            <div id="rb-ether2" class="port-box port-v45-old">
+              <span class="port-id">ether2</span>
+              <span class="port-speed">1G RJ45</span>
+              <span id="rb-ether2-role" class="port-role">DÉBRANCHER ← Livebox LAN2</span>
+            </div>
+            <div class="port-box port-free">
+              <span class="port-id">ether3..6</span>
+              <span class="port-speed">1G RJ45</span>
+              <span class="port-role">Libres (désactivés)</span>
+            </div>
+            <div class="port-box port-v30">
+              <span class="port-id">ether7</span>
+              <span class="port-speed">1G RJ45</span>
+              <span class="port-role">VLAN 30 (iLO Gen8 / secours)</span>
+            </div>
+            <div class="port-box port-free">
+              <span class="port-id">ether8</span>
+              <span class="port-speed">1G RJ45</span>
+              <span class="port-role">Libre</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- CHASSIS 3 : CRS328 -->
+        <div class="chassis">
+          <div class="chassis-header">
+            <span class="chassis-model">MIKROTIK CRS328-24P-4S+RM (Switch cœur PoE · 192.168.30.2)</span>
+            <span>Pont br-core (vlan-filtering=yes, MLDv2 querier=yes)</span>
+          </div>
+
+          <div style="font-size: 0.75rem; color: var(--muted); margin-bottom: 0.35rem; font-family: var(--mono);">Ports RJ45 PoE 1 Gbit/s — Rangée haute (ether1 à ether12) :</div>
+          <div class="crs-grid">
+            <div class="port-box port-v20"><span class="port-id">ether1</span><span class="port-speed">100M</span><span class="port-role">Pont Hue (V20)</span></div>
+            <div class="port-box port-v20"><span class="port-id">ether2</span><span class="port-speed">100M PoE</span><span class="port-role">SLZB-06M (V20)</span></div>
+            <div class="port-box port-free"><span class="port-id">ether3</span><span class="port-speed">1G</span><span class="port-role">Libre</span></div>
+            <div class="port-box port-v60"><span class="port-id">ether4</span><span class="port-speed">1G PoE</span><span class="port-role">pi3-radio (V60)</span></div>
+            <div id="crs-ether5" class="port-box port-v45-new"><span class="port-id">ether5</span><span class="port-speed">1G (PVID 45)</span><span id="crs-ether5-role" class="port-role">BRANCHER ICI Livebox LAN2</span></div>
+            <div class="port-box port-free"><span class="port-id">ether6</span><span class="port-speed">1G</span><span class="port-role">Libre</span></div>
+            <div class="port-box port-v60"><span class="port-id">ether7</span><span class="port-speed">1G LACP</span><span class="port-role">Gen8 bond (V60)</span></div>
+            <div class="port-box port-v60"><span class="port-id">ether8</span><span class="port-speed">1G LACP</span><span class="port-role">Gen8 bond (V60)</span></div>
+            <div class="port-box port-v60"><span class="port-id">ether9</span><span class="port-speed">1G</span><span class="port-role">gmktec (V60)</span></div>
+            <div class="port-box port-v30"><span class="port-id">ether10</span><span class="port-speed">1G PoE</span><span class="port-role">U6+ int (30/10,20,60)</span></div>
+            <div class="port-box port-v30"><span class="port-id">ether11</span><span class="port-speed">1G PoE</span><span class="port-role">U6+ ext (30/10,20,60)</span></div>
+            <div class="port-box port-cubes"><span class="port-id">ether12</span><span class="port-speed">1G PoE</span><span class="port-role">Cube Couble (T:40,45)</span></div>
+          </div>
+
+          <div style="font-size: 0.75rem; color: var(--muted); margin-bottom: 0.35rem; font-family: var(--mono);">Ports RJ45 PoE 1 Gbit/s — Rangée basse (ether13 à ether24) :</div>
+          <div class="crs-grid">
+            <div class="port-box port-cubes"><span class="port-id">ether13</span><span class="port-speed">1G PoE</span><span class="port-role">Cube Ferriol (T:50)</span></div>
+            <div class="port-box port-free"><span class="port-id">ether14</span><span class="port-speed">1G</span><span class="port-role">Libre (V60)</span></div>
+            <div class="port-box port-v60"><span class="port-id">ether15</span><span class="port-speed">1G</span><span class="port-role">nuc-3 k3s (V60)</span></div>
+            <div class="port-box port-free"><span class="port-id">ether16</span><span class="port-speed">1G</span><span class="port-role">Libre (V60)</span></div>
+            <div class="port-box port-free"><span class="port-id">ether17</span><span class="port-speed">1G</span><span class="port-role">Libre (V60)</span></div>
+            <div class="port-box port-v60"><span class="port-id">ether18</span><span class="port-speed">1G</span><span class="port-role">nuc-1 k3s (V60)</span></div>
+            <div class="port-box port-free"><span class="port-id">ether19</span><span class="port-speed">1G</span><span class="port-role">Libre (V60)</span></div>
+            <div class="port-box port-v60"><span class="port-id">ether20</span><span class="port-speed">1G / 10M WoL</span><span class="port-role">z640 GPU (V60)</span></div>
+            <div class="port-box port-free"><span class="port-id">ether21</span><span class="port-speed">1G</span><span class="port-role">Libre (V60)</span></div>
+            <div class="port-box port-v60"><span class="port-id">ether22</span><span class="port-speed">1G</span><span class="port-role">nuc-2 k3s (V60)</span></div>
+            <div class="port-box port-v60"><span class="port-id">ether23</span><span class="port-speed">1G PoE</span><span class="port-role">pi4-8go (V60)</span></div>
+            <div class="port-box port-v60"><span class="port-id">ether24</span><span class="port-speed">1G PoE</span><span class="port-role">pi4-4go (V60)</span></div>
+          </div>
+
+          <div style="font-size: 0.75rem; color: var(--muted); margin-bottom: 0.35rem; font-family: var(--mono);">Cages SFP+ 10 Gbit/s (sfp-sfpplus1 à sfp-sfpplus4) :</div>
+          <div class="ports-row">
+            <div class="port-box sfp port-trunk">
+              <span class="port-id">sfp-sfpplus1</span>
+              <span class="port-speed">DAC 10G</span>
+              <span class="port-role">Trunk → RB5009 sfp1</span>
+            </div>
+            <div class="port-box sfp port-free">
+              <span class="port-id">sfp-sfpplus2</span>
+              <span class="port-speed">SFP+ 10G</span>
+              <span class="port-role">Libre (futur DAC Gen8)</span>
+            </div>
+            <div class="port-box sfp port-free">
+              <span class="port-id">sfp-sfpplus3</span>
+              <span class="port-speed">SFP+ 10G</span>
+              <span class="port-role">Libre (futur PC / Z640)</span>
+            </div>
+            <div class="port-box sfp port-free">
+              <span class="port-id">sfp-sfpplus4</span>
+              <span class="port-speed">SFP+ 10G</span>
+              <span class="port-role">Libre (Scénario 1 : WAN 10G)</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="legend">
+          <div class="legend-item"><span class="legend-dot" style="background:#ef4444"></span> Ancien port VLAN 45 à débrancher (<code>RB5009 ether2</code>)</div>
+          <div class="legend-item"><span class="legend-dot" style="background:#22c55e"></span> Nouveau port VLAN 45 où rebrancher (<code>CRS328 ether5</code>)</div>
+          <div class="legend-item"><span class="legend-dot" style="background:#f59e0b"></span> WAN Livebox</div>
+          <div class="legend-item"><span class="legend-dot" style="background:#38bdf8"></span> Trunk DAC 10G</div>
+          <div class="legend-item"><span class="legend-dot" style="background:#818cf8"></span> VLAN 60 (Lab / k3s)</div>
+          <div class="legend-item"><span class="legend-dot" style="background:#c084fc"></span> Trunks Cubes 60 GHz (Couble / Ferriol)</div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <!-- CHECKLIST ORDRE D'OPÉRATION -->
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">Ordre exact des opérations (Checklist)</div>
+            <span id="check-progress" class="pill pill-blue">0 / 5 complété</span>
+          </div>
+
+          <div class="alert alert-ok" style="margin-top: 0;">
+            <div class="alert-title">Zéro coupure préparée dans Terraform</div>
+            Tant que le câble est encore sur <code>RB5009 ether2</code>, <code>ether2</code> et le trunk <code>sfp-sfpplus1</code> gardent le VLAN 45. Dès que tu appliques le tag Terraform puis déplaces le câble vers <code>CRS328 ether5</code>, le switch prend le relais instantanément en L2.
+          </div>
+
+          <ul class="checklist">
+            <li class="check-item" onclick="toggleCheck(this, 0)">
+              <input type="checkbox" />
+              <div class="check-content">
+                <h4>Étape 1 — Vérifier le plan CI (<code>plan-20261127-scenario0</code>)</h4>
+                <p>Le commit est déjà poussé sur <code>master</code> de <code>terraform-homelab</code> avec le tag <code>plan-20261127-scenario0</code>. Aucun tag <code>v1.2.x</code> n'a été posé.</p>
+              </div>
+            </li>
+            <li class="check-item" onclick="toggleCheck(this, 1)">
+              <input type="checkbox" />
+              <div class="check-content">
+                <h4>Étape 2 — Appliquer le Terraform (tag <code>v1.2.78</code>)</h4>
+                <p>Lancer : <code>git -C ~/git/homelab/terraform-homelab tag v1.2.78 && git -C ~/git/homelab/terraform-homelab push origin v1.2.78</code>. Applique <code>CRS328 ether5</code> (VLAN 45), <code>FastTrack</code> sur le RB5009, et bascule <code>Ferriol SLAVE</code> puis <code>MASTER</code> sur 64,8 GHz + backup 5 GHz.</p>
+              </div>
+            </li>
+            <li class="check-item" onclick="toggleCheck(this, 2)">
+              <input type="checkbox" />
+              <div class="check-content">
+                <h4>Étape 3 — Déplacer le câble Livebox LAN2 de <code>RB5009 ether2</code> vers <code>CRS328 ether5</code></h4>
+                <p>Débrancher la prise RJ45 sur <strong>port 2 (<code>ether2</code>) du RB5009</strong> (câble venant du 2<sup>e</sup> port LAN 1G de la Livebox) et la brancher sur le <strong>port 5 (<code>ether5</code>) du CRS328</strong> (juste à droite du <code>pi3-radio</code>).</p>
+              </div>
+            </li>
+            <li class="check-item" onclick="toggleCheck(this, 3)">
+              <input type="checkbox" />
+              <div class="check-content">
+                <h4>Étape 4 — Vérifier le lien sur <code>CRS328 ether5</code> et la connectivité Couble</h4>
+                <p>La LED de <code>CRS328 ether5</code> s'allume en 1G (sans PoE). Le trafic VLAN 45 va maintenant directement de <code>ether5</code> à <code>ether12</code> (Cube Couble MASTER) dans la puce switch du CRS328.</p>
+              </div>
+            </li>
+            <li class="check-item" onclick="toggleCheck(this, 4)">
+              <input type="checkbox" />
+              <div class="check-content">
+                <h4>Étape 5 — Aligner physiquement les Cubes 60 GHz de Ferriol (131 m)</h4>
+                <p>Maintenant que Ferriol est hors du pic d'absorption O₂ (passé de 58,32 GHz à 64,80 GHz) et protégé par son backup 5 GHz (<code>wlan1</code>), affiner le pointage physique pour viser un RSSI de <code>-55 à -60 dBm</code> (signal 75–90 %, MCS 9–11) au lieu de <code>-70 dBm / 45 %</code>.</p>
+              </div>
+            </li>
+          </ul>
+        </div>
+
+        <!-- DÉTAIL DES CHANGEMENTS TERRAFORM PRÉPARÉS -->
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">Ce que fait le commit Terraform préparé</div>
+            <span class="pill pill-purple">tag : plan-20261127-scenario0</span>
+          </div>
+
+          <table>
+            <thead>
+              <tr>
+                <th>Équipement</th>
+                <th>Ressource Terraform</th>
+                <th>Action & Justification technique</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Pont Ferriol</strong><br/><span style="color:var(--muted);font-size:0.78rem;">SLAVE (.50.3) puis MASTER (.50.2)</span></td>
+                <td><code>routeros_interface_w60g.radio</code><br/><code>routeros_interface_wireless.wlan1</code></td>
+                <td>
+                  • <strong>Fréquence <code>58320 → 64800</code> MHz</strong> : quitte le canal 1 (58,32 GHz, plein pic d'absorption de l'oxygène O₂ à ~15 dB/km) pour le canal 4 (<strong>64,80 GHz</strong>, hors pic O₂).<br/>
+                  <span style="color:var(--amber);font-size:0.8rem;">Note : RouterOS <code>w60g</code> (<code>region=eu</code>) et le schéma du provider Terraform acceptent uniquement <code>[58320, 60480, 62640, 64800, 66000]</code> (<code>66960</code> MHz étant un canal 802.11ay non accepté par <code>w60g</code>). Les faisceaux étroits et azimuts distincts évitent toute gêne avec Couble.</span><br/>
+                  • <strong>Secours 5 GHz (<code>wlan1</code>) réactivé</strong> (<code>disabled = false</code>) dans <code>bond50</code> (<code>active-backup</code>) : zéro coupure en cas d'orage.<br/>
+                  • <strong>Ordre critique garanti</strong> : <code>depends_on = [module.ferriol_slave]</code> applique le SLAVE chez le voisin avant le MASTER.
+                </td>
+              </tr>
+              <tr>
+                <td><strong>RB5009</strong><br/><span style="color:var(--muted);font-size:0.78rem;">192.168.30.1</span></td>
+                <td><code>routeros_ip_firewall_filter.fwd_fasttrack</code></td>
+                <td>
+                  • Ajoute <code>action = "fasttrack-connection"</code> (<code>established,related</code>, <code>hw_offload = true</code>) juste avant <code>FWD: established/related</code>.<br/>
+                  • <strong>Gain</strong> : charge CPU du RB5009 divisée par ~3 et plafond de routage/NAT relevé de ~2,5–3 Gbit/s à <strong>~5–7 Gbit/s</strong>.<br/>
+                  • <strong>Effet NetFlow</strong> : les paquets FastTrackés contournent Traffic-Flow (<code>ntopng</code> voit l'ouverture des connexions mais plus le volume complet).
+                </td>
+              </tr>
+              <tr>
+                <td><strong>CRS328</strong><br/><span style="color:var(--muted);font-size:0.78rem;">192.168.30.2</span></td>
+                <td><code>routeros_interface_bridge_port.ether5</code><br/><code>routeros_interface_bridge_vlan.bvlan45</code></td>
+                <td>
+                  • Configure <code>ether5</code> en accès untagged <strong>VLAN 45</strong> (<code>pvid = 45</code>, <code>hw = true</code>, <code>admit-only-untagged-and-priority-tagged</code>).<br/>
+                  • Ajoute <code>ether5</code> dans <code>untagged</code> de <code>bvlan45</code> tout en conservant <code>sfp-sfpplus1</code> tagué jusqu'au déplacement du câble.
+                </td>
+              </tr>
+            </tbody>
+          </table>
+
+          <div class="alert" style="margin-bottom: 0;">
+            <div class="alert-title">Nettoyage post-rebrassage (optionnel, après l'Étape 4)</div>
+            Une fois le câble déplacé sur <code>CRS328 ether5</code> et le Wi-Fi Calling de Couble validé, on pourra retirer <code>ether2_bypass</code> et <code>bvlan45</code> de <code>modules/mikrotik-router/main.tf</code> ainsi que <code>"sfp-sfpplus1"</code> de <code>bvlan45</code> sur le CRS328.
+          </div>
+        </div>
+      </div>
+
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- ONGLET 2 : SCÉNARIO 1 (8 GBIT/S) & REMPLACEMENT LIVEBOX             -->
+    <!-- =================================================================== -->
+    <section id="tab-s1" class="section">
+
+      <div class="card">
+        <div class="card-header">
+          <div class="card-title">
+            <span>Attention : Câble DAC SFP+ 10G vs Transceiver SFP+ RJ45 10GBASE-T</span>
+            <span class="pill pill-amber">Point matériel critique avant achat</span>
+          </div>
+        </div>
+
+        <div class="alert alert-warn" style="margin-top: 0;">
+          <div class="alert-title">La Livebox 7 n'a PAS de cage SFP+ : sa sortie 10 Gbit/s est un port RJ45 cuivre !</div>
+          Un <strong>câble DAC SFP+ 10G</strong> possède <strong>deux têtes SFP+ fixes</strong> aux deux extrémités. Il ne peut <strong>pas</strong> se brancher dans la Livebox 7. En revanche, un câble DAC SFP+ 10G est idéal (et très économe en énergie, &lt; 0,5 W) pour relier le CRS328 au <strong>Gen8</strong> (<code>sfp-sfpplus2</code>) ou au <strong>Z640 / PC</strong> (<code>sfp-sfpplus3</code>) équipés d'une carte PCIe SFP+ !
+        </div>
+
+        <div class="grid-3" style="margin-top: 1.25rem;">
+          <div class="chassis" style="margin-bottom:0;">
+            <div class="chassis-header">
+              <span class="chassis-model" style="color:var(--accent);">1. CÂBLE DAC SFP+ 10G</span>
+              <span class="pill pill-blue">~15–25 €</span>
+            </div>
+            <p style="font-size:0.86rem; color:var(--muted); margin-bottom:0.75rem;">
+              Câble cuivre passif terminé par <strong>2 connecteurs SFP+</strong>. Latence quasi nulle, chauffe nulle (&lt; 0,5 W).
+            </p>
+            <ul style="font-size:0.84rem; padding-left:1.1rem; color:#e2e8f0;">
+              <li><strong>Déjà en place</strong> : <code>RB5009 sfp1 ↔ CRS328 sfp1</code></li>
+              <li><strong>Usages Scénario 2</strong> :
+                <ul style="padding-left:1rem; margin-top:0.25rem; color:var(--muted);">
+                  <li><code>CRS328 sfp-sfpplus2 ↔ Gen8</code> (+ carte PCIe SFP+ Intel X520 / ConnectX-3)</li>
+                  <li><code>CRS328 sfp-sfpplus3 ↔ Z640 / PC</code></li>
+                </ul>
+              </li>
+              <li><strong style="color:var(--red);">Incompatible</strong> avec le port RJ45 10G de la Livebox.</li>
+            </ul>
+          </div>
+
+          <div class="chassis" style="margin-bottom:0;">
+            <div class="chassis-header">
+              <span class="chassis-model" style="color:var(--amber);">2. MODULE SFP+ RJ45 10GBASE-T</span>
+              <span class="pill pill-amber">~45–55 €</span>
+            </div>
+            <p style="font-size:0.86rem; color:var(--muted); margin-bottom:0.75rem;">
+              Transceiver qui s'insère dans une cage SFP+ (<code>CRS328 sfp-sfpplus4</code>) et offre une <strong>prise femelle RJ45 10G</strong>.
+            </p>
+            <ul style="font-size:0.84rem; padding-left:1.1rem; color:#e2e8f0;">
+              <li><strong>Usage Scénario 1 (avec Livebox)</strong> : permet de brancher un câble <strong>Cat 6A RJ45</strong> entre le port 10G RJ45 de la Livebox 7 et <code>CRS328 sfp-sfpplus4</code>.</li>
+              <li>Choisir un modèle <strong>basse consommation (&lt; 1,8–2 W, portée 80 m)</strong> ou MikroTik <code>S+RJ10</code>.</li>
+              <li>L'insérer dans <code>sfp-sfpplus4</code> du CRS328 (ventilé) plutôt que dans le RB5009.</li>
+            </ul>
+          </div>
+
+          <div class="chassis" style="margin-bottom:0;">
+            <div class="chassis-header">
+              <span class="chassis-model" style="color:var(--green);">3. ONU SFP+ XGS-PON (SANS LIVEBOX)</span>
+              <span class="pill pill-green">~110–140 €</span>
+            </div>
+            <p style="font-size:0.86rem; color:var(--muted); margin-bottom:0.75rem;">
+              Module optique GPON/XGS-PON (ex. <strong>WAS-110</strong> avec firmware communautaire <strong>8311</strong>) où la <strong>jarretière fibre Orange</strong> se branche directement !
+            </p>
+            <ul style="font-size:0.84rem; padding-left:1.1rem; color:#e2e8f0;">
+              <li><strong>Usage</strong> : remplace 100 % de la Livebox 7.</li>
+              <li>S'insère directement dans <code>CRS328 sfp-sfpplus4</code> (ou <code>RB5009 sfp-sfpplus1</code>).</li>
+              <li><strong>Plus aucun double NAT</strong> : le RB5009 porte directement l'IPv4 publique Orange et le <code>/56</code> IPv6 sur le VLAN 832.</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <!-- SCÉNARIO 1 : ROUTER-ON-A-STICK 10G -->
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">Scénario 1 — Débloquer les 8 Gbit/s en « Router-on-a-Stick 10G »</div>
+            <span class="pill pill-blue">Gain : 2,35 → 5 à 7 Gbit/s</span>
+          </div>
+
+          <p style="font-size:0.89rem; color:var(--muted); margin-bottom:0.9rem;">
+            Comme le RB5009 n'a qu'<strong>un seul port SFP+ 10G</strong> (<code>sfp-sfpplus1</code>) et que son port WAN actuel (<code>ether1</code>) plafonne physiquement à <strong>2,5 Gbit/s</strong>, l'astuce consiste à faire entrer le WAN 10G sur <strong><code>sfp-sfpplus4</code> du switch CRS328</strong> dans un VLAN dédié (<strong>VLAN 99 WAN</strong>, <code>hw=true</code>) qui monte au RB5009 par le câble DAC 10G existant :
+          </p>
+
+          <pre>
+[Livebox 7 Port 10G] ──(Cat 6A RJ45)──► [CRS328 sfp-sfpplus4] (untagged VLAN 99, L2 hw)
+                                                │
+                                     (DAC 10G sfp-sfpplus1)
+                                     Trunk : VLAN 99 (WAN) + VLANs 10,20,30,40,50,60
+                                                │
+                                                ▼
+                                     [RB5009 sfp-sfpplus1]
+                                     • interface vlan99 = WAN (DHCPv4 + DHCPv6-PD)
+                                     • FastTrack IPv4 actif (~5–7 Gbit/s routés)
+                                     • ether1 (2,5 Gbit/s) LIBÉRÉ pour le LAN !</pre>
+
+          <div class="alert alert-ok" style="margin-bottom:0;">
+            <div class="alert-title">Bonus gratuit du Scénario 1 : <code>RB5009 ether1</code> (2,5 Gbit/s) devient un port LAN !</div>
+            En déplaçant le WAN sur <code>vlan99</code> (10G), le port cuivre <strong>2,5 Gbit/s (<code>ether1</code>)</strong> du RB5009 est libéré et peut être rattaché à <code>br-lan</code> en VLAN 60 ou VLAN 10 pour offrir <strong>2,35 Gbit/s</strong> à un poste ou serveur 2,5GbE sans acheter de switch 2,5G.
+          </div>
+        </div>
+
+        <!-- RÉFLEXION : REMPLACER LA LIVEBOX -->
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">Pourquoi la Livebox pose problème & Comment la remplacer</div>
+            <span class="pill pill-purple">ONU SFP+ XGS-PON (8311)</span>
+          </div>
+
+          <h4 style="font-size:0.95rem; margin-bottom:0.35rem; color:#f8fafc;">1. Pourquoi le « mode bridge » n'existe pas sur Livebox 6 / 7</h4>
+          <p style="font-size:0.86rem; color:var(--muted); margin-bottom:0.85rem;">
+            Les Livebox grand public n'ont <strong>aucun mode bridge</strong> : elles imposent leur NAT IPv4 (le RB5009 est seulement en DMZ sur <code>192.168.1.15</code>, soit un double NAT), leur pare-feu IPv6 (« Personnalisé » à régler à la main pour laisser passer l'UDP de <code>rust-mesh</code>), et changent parfois le préfixe IPv6 délégué au redémarrage.
+          </p>
+
+          <h4 style="font-size:0.95rem; margin-bottom:0.35rem; color:#f8fafc;">2. Comment remplacer totalement la Livebox (SFP+ XGS-PON WAS-110)</h4>
+          <ul style="font-size:0.85rem; padding-left:1.15rem; color:#cbd5e1; margin-bottom:0.9rem;">
+            <li><strong>Matériel</strong> : module SFP+ ONU XGS-PON (type <strong>BFW Solutions WAS-110</strong> / Fibermall XGS-PON ONU stick) flashé avec le firmware communautaire <strong>8311</strong>.</li>
+            <li><strong>Clonage ONT</strong> : renseigner dans l'interface web 8311 du stick le numéro de série (<code>SMBS...</code> / Vendor ID), la version matérielle/logicielle et le mot de passe SLID/PLOAM de la Livebox 7.</li>
+            <li><strong>Côté MikroTik RB5009 (RouterOS v7)</strong> :
+              <ul style="padding-left:1rem; margin-top:0.2rem; color:var(--muted);">
+                <li>Créer le <strong>VLAN 832</strong> sur l'interface WAN SFP+ (avec priorité 802.1p <strong>CoS 6</strong> pour les requêtes DHCP/ARP via une règle <code>/interface/bridge/filter</code> ou switch rule).</li>
+                <li>Configurer les options DHCPv4 (options 60, 77, <strong>option 90 d'authentification <code>fti/...</code></strong>) et DHCPv6-PD (options 11, 15, 16, 17 sur le VLAN 832).</li>
+              </ul>
+            </li>
+          </ul>
+
+          <div class="alert alert-warn" style="margin-bottom:0;">
+            <div class="alert-title">Impact à anticiper sur le voisin Couble (VLAN 45) et le téléphone fixe</div>
+            Actuellement, le <strong>VLAN 45</strong> livre le LAN brut de la Livebox (<code>192.168.1.0/24</code>) au Huawei AX3 de Couble pour éviter le double NAT sur ses appels Wi-Fi (Wi-Fi Calling IPSec/UDP 4500).<br/>
+            <strong>Si tu retires la Livebox au profit d'un stick XGS-PON :</strong> le RB5009 n'aura <strong>plus aucun double NAT</strong> (il portera directement l'IP publique Orange !). Tu pourras donc basculer le Huawei AX3 de Couble sur le <strong>VLAN 40</strong> du RB5009 (simple NAT unique, Wi-Fi Calling 100 % fonctionnel) et <strong>supprimer complètement le VLAN 45</strong> ! <em>(Seule la téléphonie fixe RJ11 de la Livebox disparaît si tu l'utilises.)</em>
+          </div>
+        </div>
+      </div>
+
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- ONGLET 3 : ANATOMIE IPV6 & SÉCURITÉ                                 -->
+    <!-- =================================================================== -->
+    <section id="tab-ipv6" class="section">
+
+      <!-- RÈGLE D'OR : ZÉRO IP EN DUR -->
+      <div class="alert alert-warn" style="margin-top:0; margin-bottom:1.5rem;">
+        <div class="alert-title">Règle d'architecture fondamentale : zéro IP codée en dur sur les hôtes (IPv4 comme IPv6)</div>
+        Les adresses des machines du lab (<code>nuc-1</code>, <code>nuc-2</code>, <code>nuc-3</code>, <code>gen8</code>, <code>z640</code>, <code>pi4-*</code>) ne doivent <strong>jamais être écrites en dur</strong> dans les fichiers réseau des hôtes :
+        <ul style="padding-left:1.25rem; margin-top:0.35rem;">
+          <li><strong>En IPv4</strong> : les hôtes sont en <strong>DHCP</strong> (les réservations sont centralisées uniquement dans <code>modules/mikrotik-router/dhcp.tf</code> sur le RB5009, qui synchronise automatiquement le DNS <code>*.lan</code>).</li>
+          <li><strong>En IPv6</strong> : les hôtes reçoivent automatiquement leurs adresses (GUA Orange <em>et</em> ULA locale) par <strong>SLAAC</strong> (annonces de routeur RA du RB5009, <code>advertise = true</code>). Si le préfixe ou un bail change, tout suit dynamiquement.</li>
+        </ul>
+      </div>
+
+      <!-- ANATOMIE 1 : GUA ORANGE -->
+      <div class="card">
+        <div class="card-header">
+          <div class="card-title">
+            <span>1. Anatomie d'une adresse IPv6 publique Orange (GUA — 128 bits)</span>
+            <span class="pill pill-amber">Dynamique (DHCPv6-PD) · Jamais en dur</span>
+          </div>
+          <code>2a01:cb15:8055:5ff1:f64d:30ff:fe65:1864/64</code>
+        </div>
+
+        <p style="font-size:0.9rem; color:var(--muted);">
+          Exemple réel relevé sur <code>nuc-2</code>. Une adresse IPv6 fait <strong>128 bits</strong> (8 groupes de 16 bits en hexadécimal), coupée exactement en deux moitiés de <strong>64 bits</strong> : la partie <strong>Réseau (64 bits de gauche)</strong> et l'<strong>Identifiant d'interface (64 bits de droite)</strong>.
+        </p>
+
+        <div class="ipv6-bar">
+          <div class="ipv6-seg seg-isp" style="flex: 3.5;">
+            <span class="ipv6-bits">Bits 0 à 55 (56 bits) · Préfixe client Orange (/56)</span>
+            <span class="ipv6-hex">2a01:cb15:8055:5f<span style="opacity:0.45;">00</span></span>
+            <span class="ipv6-desc">
+              <strong>Attribué dynamiquement par Orange</strong> à la Livebox.<br/>
+              • <code>2a01:cb00::/24</code> = bloc Orange France (RIPE)<br/>
+              • <code>8055:5f</code> = préfixe <code>/56</code> de ta ligne fibre (a changé entre le 26/11 <code>858e:e6..</code> et le 27/11 <code>8055:5f..</code> !).
+            </span>
+          </div>
+          <div class="ipv6-seg seg-sub" style="flex: 1.5;">
+            <span class="ipv6-bits">Bits 56 à 63 (8 bits) · Sous-réseau (/64)</span>
+            <span class="ipv6-hex">f1</span>
+            <span class="ipv6-desc">
+              <strong>Sous-réseau délégué au RB5009</strong> en DHCPv6-PD (pool <code>livebox</code>) et attribué au <strong>VLAN 60 (lab)</strong>.<br/>
+              Forme le préfixe <code>2a01:cb15:8055:5ff1::/64</code>.
+            </span>
+          </div>
+          <div class="ipv6-seg seg-iid" style="flex: 4;">
+            <span class="ipv6-bits">Bits 64 à 127 (64 bits) · Interface ID (SLAAC EUI-64)</span>
+            <span class="ipv6-hex">:f64d:30ff:fe65:1864</span>
+            <span class="ipv6-desc">
+              <strong>Calculé automatiquement par le nœud (SLAAC)</strong> à partir de son adresse MAC <code>f4:4d:30:65:18:64</code> :<br/>
+              insertion de <code>ff:fe</code> au milieu et inversion du 7<sup>e</sup> bit (<code>f4 → f6</code>). Zéro configuration statique !
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <!-- ANATOMIE 2 : ULA HOMELAB -->
+      <div class="card">
+        <div class="card-header">
+          <div class="card-title">
+            <span>2. Anatomie du préfixe IPv6 ULA du Homelab (RFC 4193 — 128 bits)</span>
+            <span class="pill pill-purple">Stable en interne · Non routable sur Internet</span>
+          </div>
+          <code>fd13:8e97:ae60:0060::/64</code>
+        </div>
+
+        <p style="font-size:0.9rem; color:var(--muted);">
+          Pourquoi un second préfixe <code>fd13:...</code> en plus du préfixe Orange <code>2a01:...</code> ? Parce qu'Orange change le préfixe <code>2a01:...</code> sans préavis ! Les composants internes de Kubernetes (Pods, Services ClusterIP, VIP MetalLB Traefik) ont besoin d'un espace d'adressage IPv6 <strong>privé et immuable</strong> (équivalent IPv6 de <code>192.168.0.0/16</code>, défini par la <strong>RFC 4193</strong>).
+        </p>
+
+        <div class="ipv6-bar">
+          <div class="ipv6-seg seg-ula" style="flex: 1.2;">
+            <span class="ipv6-bits">Bits 0–7 (8 bits)</span>
+            <span class="ipv6-hex">fd</span>
+            <span class="ipv6-desc">
+              <strong>Marqueur ULA</strong> (<code>fc00::/7</code> avec bit <code>L=1</code> = préfixe local assigné). Équivalent IPv6 de <code>192.168.x.x</code> / <code>10.x.x.x</code>.
+            </span>
+          </div>
+          <div class="ipv6-seg seg-ula" style="flex: 2.5;">
+            <span class="ipv6-bits">Bits 8–47 (40 bits) · Global ID</span>
+            <span class="ipv6-hex">13:8e97:ae60</span>
+            <span class="ipv6-desc">
+              <strong>Identifiant unique du homelab</strong> (40 bits générés aléatoirement selon RFC 4193). Garantit aucun conflit en fédération <code>rust-mesh</code>.
+            </span>
+          </div>
+          <div class="ipv6-seg seg-sub" style="flex: 2.3;">
+            <span class="ipv6-bits">Bits 48–63 (16 bits) · Subnet ID</span>
+            <span class="ipv6-hex">:0060</span>
+            <span class="ipv6-desc">
+              <strong>Identifiant du sous-réseau</strong> :<br/>
+              • <code>:0060</code> (écrit <code>:60</code>) = <strong>VLAN 60 (Lab)</strong><br/>
+              • <code>:4200</code>..<code>:42ff</code> = <strong>Pods k3s</strong> (<code>/56</code>)<br/>
+              • <code>:4300</code> = <strong>Services k3s</strong> (<code>/112</code>)
+            </span>
+          </div>
+          <div class="ipv6-seg seg-iid" style="flex: 3;">
+            <span class="ipv6-bits">Bits 64–127 (64 bits) · Interface / VIP</span>
+            <span class="ipv6-hex">::1 / SLAAC / ::200</span>
+            <span class="ipv6-desc">
+              • <code>::1</code> = Passerelle RB5009 (annonce le <code>/64</code> en SLAAC)<br/>
+              • Hôtes VLAN 60 = adresse auto-configurée par SLAAC (EUI-64)<br/>
+              • <code>::200</code>..<code>::215</code> = VIP Services MetalLB (Traefik = <code>::200</code>)
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <!-- SÉCURITÉ : SUIS-JE VISIBLE D'INTERNET ? -->
+      <div class="card">
+        <div class="card-header">
+          <div class="card-title">
+            <span>3. « Mes machines ont une IPv6 publique 2a01:..., sont-elles accessibles depuis Internet ? »</span>
+            <span class="pill pill-green">NON · 100 % bloqué (ADR infra-0004)</span>
+          </div>
+        </div>
+
+        <div class="alert alert-ok" style="margin-top:0;">
+          <div class="alert-title">Avoir une adresse IPv6 publique (« routable ») ne signifie PAS être ouvert sur Internet !</div>
+          En IPv4, le NAT (Masquerade) cachait les machines derrière une seule IP publique par pénurie d'adresses, et jouait <em>par effet de bord</em> le rôle de pare-feu entrant. En IPv6, chaque machine du VLAN 60 a sa propre adresse publique <code>2a01:...</code> pour sortir sans NAT, mais <strong>le pare-feu Stateful (à états) du RB5009 bloque 100 % des connexions entrantes depuis Internet</strong>.
+        </div>
+
+        <div class="grid-2" style="margin-top:1.1rem;">
+          <div>
+            <h4 style="margin-bottom:0.6rem; color:#f8fafc;">Comparaison : Connexion initiée depuis Internet (Attaquant / Scanner)</h4>
+            <pre>
+[Internet : Scanner / Botnet]
+   │
+   │ Paquet SYN entrant vers 2a01:cb15:8055:5ff1:f64d:30ff:fe65:1864 (nuc-2)
+   ▼
+[RB5009 · Pare-feu IPv6 chain=forward (modules/mikrotik-router/ipv6.tf)]
+   ├─ 1. fwd_established (established,related) ?  ──► NON (nouvelle connexion)
+   ├─ 2. fwd_invalid (invalid) ?                  ──► NON
+   ├─ 3. fwd_icmp (icmpv6 PMTU/ping) ?            ──► NON (TCP/UDP)
+   ├─ 4. fwd_drop_ula_wan (src fc00::/7 -> WAN) ? ──► NON
+   ├─ 5. fwd_lab_out (in=vlan60 -> out=WAN) ?     ──► NON (vient du WAN !)
+   └─ 6. fwd_drop (action=drop)                   ──► 🛑 JETÉ (DROP SILENCIEUX)
+
+Résultat : AUCUN port TCP ou UDP n'est joignable depuis Internet.</pre>
+          </div>
+
+          <div>
+            <h4 style="margin-bottom:0.6rem; color:#f8fafc;">Comparaison : Connexion initiée depuis le Lab (ex. rust-mesh vers 4G)</h4>
+            <pre>
+[nuc-2 : pod rust-mesh] (2a01:cb15:8055:5ff1:...)
+   │
+   │ 1. Premier paquet UDP sortant vers le OnePlus en 4G (2a01:cb08:...)
+   ▼
+[RB5009 · Pare-feu IPv6 chain=forward]
+   ├─ Match règle #5 `fwd_lab_out` (in=vlan60, out=WAN) ──► ✅ ACCEPT
+   └─ Créé dans la table conntrack : état = ESTABLISHED (UDP Hole Punching)
+   │
+   ▼
+[OnePlus en 4G IPv6] répond vers 2a01:cb15:8055:5ff1:...
+   │
+   ▼
+[RB5009 · Pare-feu IPv6 chain=forward]
+   └─ Match règle #1 `fwd_established` (established,related) ──► ✅ ACCEPT
+      Lien direct chiffré WireGuard/rust-mesh établi sans relais !</pre>
+          </div>
+        </div>
+
+        <h4 style="margin: 1.1rem 0 0.6rem; color:#f8fafc;">Les 6 règles exactes de la chaîne <code>/ipv6 firewall filter forward</code> sur le RB5009 (<code>ipv6.tf</code>) :</h4>
+        <div class="fw-flow">
+          <div class="fw-rule">
+            <span><span class="fw-idx">#1</span> <strong>fwd_established</strong> · <code>connection-state=established,related,untracked</code></span>
+            <span class="pill pill-green">ACCEPT (réponses aux flux ouverts par le lab)</span>
+          </div>
+          <div class="fw-rule">
+            <span><span class="fw-idx">#2</span> <strong>fwd_invalid</strong> · <code>connection-state=invalid</code></span>
+            <span class="pill pill-red">DROP (paquets malformés / hors session)</span>
+          </div>
+          <div class="fw-rule">
+            <span><span class="fw-idx">#3</span> <strong>fwd_icmp</strong> · <code>protocol=icmpv6</code></span>
+            <span class="pill pill-blue">ACCEPT (découverte Path MTU indispensable en IPv6)</span>
+          </div>
+          <div class="fw-rule">
+            <span><span class="fw-idx">#4</span> <strong>fwd_drop_ula_wan</strong> · <code>src-address=fc00::/7 out-interface-list=WAN</code></span>
+            <span class="pill pill-red">DROP (aucune adresse interne ULA fd13:... ne sort sur le WAN)</span>
+          </div>
+          <div class="fw-rule">
+            <span><span class="fw-idx">#5</span> <strong>fwd_lab_out</strong> · <code>in-interface=vlan60 out-interface-list=WAN</code></span>
+            <span class="pill pill-green">ACCEPT (seul le VLAN 60 peut ouvrir des connexions sortantes IPv6)</span>
+          </div>
+          <div class="fw-rule">
+            <span><span class="fw-idx">#6</span> <strong>fwd_drop</strong> · <code>chain=forward (tout le reste)</code></span>
+            <span class="pill pill-red">DROP FINAL (bloque 100 % des connexions entrantes WAN → Lab)</span>
+          </div>
+        </div>
+      </div>
+
+    </section>
+
+  </main>
+
+  <script>
+    function showTab(tabId, btn) {
+      document.querySelectorAll('.section').forEach(s => s.classList.remove('active'));
+      document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
+      document.getElementById(tabId).classList.add('active');
+      btn.classList.add('active');
+    }
+
+    function setWiringView(mode) {
+      const btnBefore = document.getElementById('btn-before');
+      const btnAfter = document.getElementById('btn-after');
+      const lbLan2 = document.getElementById('lb-lan2');
+      const lbLan2Role = document.getElementById('lb-lan2-role');
+      const rbEther2 = document.getElementById('rb-ether2');
+      const rbEther2Role = document.getElementById('rb-ether2-role');
+      const crsEther5 = document.getElementById('crs-ether5');
+      const crsEther5Role = document.getElementById('crs-ether5-role');
+
+      if (mode === 'before') {
+        btnBefore.classList.add('active');
+        btnAfter.classList.remove('active');
+
+        lbLan2.className = 'port-box port-v45-old';
+        lbLan2Role.textContent = '→ RB5009 ether2 (VLAN 45)';
+
+        rbEther2.className = 'port-box port-v45-old';
+        rbEther2Role.textContent = 'DÉBRANCHER ← Livebox LAN2';
+
+        crsEther5.className = 'port-box port-v45-new';
+        crsEther5Role.textContent = 'Prêt en VLAN 45 (attend câble)';
+      } else {
+        btnBefore.classList.remove('active');
+        btnAfter.classList.add('active');
+
+        lbLan2.className = 'port-box port-v45-new';
+        lbLan2Role.textContent = '→ CRS328 ether5 (VLAN 45 L2 direct)';
+
+        rbEther2.className = 'port-box port-free';
+        rbEther2Role.textContent = 'Libre (câble retiré)';
+
+        crsEther5.className = 'port-box port-v45-new';
+        crsEther5Role.textContent = 'BRANCHÉ ← Livebox LAN2 (→ ether12)';
+      }
+    }
+
+    function toggleCheck(li, idx) {
+      const cb = li.querySelector('input[type="checkbox"]');
+      if (event.target !== cb) {
+        cb.checked = !cb.checked;
+      }
+      li.classList.toggle('done', cb.checked);
+      saveChecks();
+    }
+
+    function saveChecks() {
+      const items = document.querySelectorAll('.checklist .check-item input[type="checkbox"]');
+      const states = Array.from(items).map(i => i.checked);
+      const doneCount = states.filter(Boolean).length;
+      document.getElementById('check-progress').textContent = `${doneCount} / ${states.length} complété`;
+      try {
+        localStorage.setItem('homelab_s0_checks', JSON.stringify(states));
+      } catch (e) {}
+    }
+
+    function loadChecks() {
+      try {
+        const raw = localStorage.getItem('homelab_s0_checks');
+        if (!raw) return;
+        const states = JSON.parse(raw);
+        const items = document.querySelectorAll('.checklist .check-item');
+        items.forEach((li, idx) => {
+          const cb = li.querySelector('input[type="checkbox"]');
+          if (states[idx]) {
+            cb.checked = true;
+            li.classList.add('done');
+          }
+        });
+        saveChecks();
+      } catch (e) {}
+    }
+
+    loadChecks();
+  </script>
+</body>
+</html>

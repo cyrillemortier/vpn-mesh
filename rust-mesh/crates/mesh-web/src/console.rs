@@ -101,6 +101,7 @@ async fn overview(State(st): State<ConsoleState>, ConnectInfo(peer): ConnectInfo
             return generic_error(StatusCode::INTERNAL_SERVER_ERROR);
         }
     };
+    let mid = p.mesh_uuid.replace('-', "").parse::<mesh_core::MeshId>().ok();
     let nodes: Vec<_> = nodes
         .iter()
         .map(|n| {
@@ -108,7 +109,16 @@ async fn overview(State(st): State<ConsoleState>, ConnectInfo(peer): ConnectInfo
             let peer = status.as_ref().and_then(|s| s.peers.iter().find(|q| q.node_id == id));
             let is_self = status.as_ref().is_some_and(|s| s.node_id == id);
             let exit_v6 = status.as_ref().and_then(|s| s.exit_nodes.iter().find(|x| x.node_id == id).map(|x| x.v6));
-            json!({ "node_id": id, "name": n.name, "mesh_ip": n.mesh_ip, "serial": n.serial, "expires_at": n.expires_at,
+            let ip6 = mid
+                .map(|m| mesh_core::ipv6::mesh_ip6(&m, n.mesh_ip).to_string())
+                .or_else(|| peer.and_then(|q| q.mesh_ip6.map(|a| a.to_string())));
+            let routes: Vec<String> = if !n.routes.is_empty() {
+                n.routes.iter().map(ToString::to_string).collect()
+            } else {
+                peer.map(|q| q.routes.clone()).unwrap_or_default()
+            };
+            json!({ "node_id": id, "name": n.name, "mesh_ip": n.mesh_ip, "mesh_ip6": ip6, "routes": routes,
+                    "serial": n.serial, "expires_at": n.expires_at,
                     "revoked": n.revoked, "owner": n.owner, "roles": n.roles, "is_self": is_self,
                     "online": is_self || peer.is_some_and(|q| !q.offline && q.last_handshake_secs.is_some_and(|s| s < 180)),
                     "path": peer.map(|q| q.path.clone()), "rtt_ms": peer.and_then(|q| q.rtt_ms),
@@ -121,10 +131,11 @@ async fn overview(State(st): State<ConsoleState>, ConnectInfo(peer): ConnectInfo
         })
         .collect();
     let codes: Vec<_> = p.store.list(None, now()).iter().map(|e| code_json(&p, e)).collect();
+    let dns_suffix = format!("{}.mesh", p.mesh_name);
     json_resp(
         StatusCode::OK,
         json!({ "login_required": p.login_required(), "mesh": { "name": p.mesh_name, "uuid": p.mesh_uuid, "fingerprint": p.fingerprint,
-                          "public_url": p.public_url, "private_url": p.cfg.private_url },
+                          "dns_suffix": dns_suffix, "public_url": p.public_url, "private_url": p.cfg.private_url },
                 "status": status, "nodes": nodes, "codes": codes }),
     )
 }
@@ -202,6 +213,29 @@ async fn set_role(State(st): State<ConsoleState>, ConnectInfo(peer): ConnectInfo
     match tokio::task::spawn_blocking(move || mesh_node::set_role(&dir, &node, &c.role, c.grant)).await {
         Ok(Ok(rec)) => {
             info!(node = %rec.name, roles = ?rec.roles, "console : rôles modifiés");
+            json_resp(StatusCode::OK, json!({ "ok": true, "roles": rec.roles }))
+        }
+        Ok(Err(e)) => refuse(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+        Err(_) => generic_error(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+#[derive(Deserialize)]
+struct TagChange {
+    tag: String,
+    grant: bool,
+}
+
+async fn set_tag(State(st): State<ConsoleState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap, Path(node): Path<String>, body: Bytes) -> Response {
+    let p = match guard(&st, peer, &h, true) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Ok(c) = serde_json::from_slice::<TagChange>(&body) else { return generic_error(StatusCode::BAD_REQUEST) };
+    let dir = p.cfg.state_dir.clone();
+    match tokio::task::spawn_blocking(move || mesh_node::set_tag(&dir, &node, &c.tag, !c.grant)).await {
+        Ok(Ok(rec)) => {
+            info!(node = %rec.name, roles = ?rec.roles, "console : étiquette modifiée");
             json_resp(StatusCode::OK, json!({ "ok": true, "roles": rec.roles }))
         }
         Ok(Err(e)) => refuse(StatusCode::BAD_REQUEST, &format!("{e:#}")),
@@ -385,6 +419,7 @@ pub fn console_router(portal: LocalPortal) -> Router {
         .route("/api/console/codes", post(create_code))
         .route("/api/console/codes/{id}", delete(revoke_code))
         .route("/api/console/nodes/{node}/role", post(set_role))
+        .route("/api/console/nodes/{node}/tag", post(set_tag))
         .route("/api/console/nodes/{node}/revoke", post(revoke_node))
         .route("/api/console/login/start", post(login_start))
         .route("/api/console/login/{id}", get(login_status))
@@ -494,10 +529,16 @@ mod tests {
         assert_eq!(v["codes"].as_array().unwrap().len(), 1);
         let (c, _) = call(&e, "DELETE", &format!("/api/console/codes/{id}"), W, "").await;
         assert_eq!(c, 200);
-        // rôles : invite et exit seulement
+        // rôles : invite et exit seulement ; étiquettes tag:<nom> via /tag
         let (c, v) = call(&e, "POST", &format!("/api/console/nodes/{tel}/role"), W, r#"{"role":"invite","grant":true}"#).await;
         assert_eq!(c, 200, "{v}");
         assert!(v["roles"].as_array().unwrap().iter().any(|r| r == "invite"));
+        let (c, v) = call(&e, "POST", &format!("/api/console/nodes/{tel}/tag"), W, r#"{"tag":"homelab","grant":true}"#).await;
+        assert_eq!(c, 200, "{v}");
+        assert!(v["roles"].as_array().unwrap().iter().any(|r| r == "tag:homelab"));
+        let (c, v) = call(&e, "POST", &format!("/api/console/nodes/{tel}/tag"), W, r#"{"tag":"tag:homelab","grant":false}"#).await;
+        assert_eq!(c, 200, "{v}");
+        assert!(!v["roles"].as_array().unwrap().iter().any(|r| r == "tag:homelab"));
         let (c, _) = call(&e, "POST", &format!("/api/console/nodes/{tel}/role"), W, r#"{"role":"authority","grant":true}"#).await;
         assert_eq!(c, 400);
         // l'autorité ne se révoque pas depuis la console ; un membre oui

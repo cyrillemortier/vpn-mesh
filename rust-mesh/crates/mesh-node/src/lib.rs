@@ -1762,6 +1762,7 @@ pub fn set_role(dir: &Path, target: &str, role: &str, grant: bool) -> Result<Nod
             revoked: false,
             owner: cert.owner.clone(),
             roles: cert.roles.clone(),
+            routes: cert.routes.clone(),
         });
     }
     let reply = authority::submit(dir, authority::AuthCmd::SetRole { target: target.to_string(), role, grant, now: mesh_core::now_secs() })
@@ -1770,7 +1771,8 @@ pub fn set_role(dir: &Path, target: &str, role: &str, grant: bool) -> Result<Nod
         bail!("{e}");
     }
     let r: RoleInfo = serde_json::from_slice(&reply.ext).map_err(|e| anyhow!("réponse illisible : {e}"))?;
-    Ok(NodeRecord { name: r.name, node_id: r.node_id, mesh_ip: r.mesh_ip, serial: r.serial, expires_at: r.expires_at, revoked: false, owner: r.owner, roles: r.roles })
+    let routes = load_ipam(dir).ok().and_then(|i| i.nodes.get(&r.node_id.to_string()).map(|n| n.routes.clone())).unwrap_or_default();
+    Ok(NodeRecord { name: r.name, node_id: r.node_id, mesh_ip: r.mesh_ip, serial: r.serial, expires_at: r.expires_at, revoked: false, owner: r.owner, roles: r.roles, routes })
 }
 
 fn edit_roles(roles: &mut Vec<String>, role: &str, grant: bool) {
@@ -2428,6 +2430,7 @@ pub struct NodeRecord {
     pub revoked: bool,
     pub owner: Option<String>,
     pub roles: Vec<String>,
+    pub routes: Vec<Ipv4Net>,
 }
 
 /// Certificats émis par l'autorité (`mesh nodes`).
@@ -2449,6 +2452,7 @@ pub fn list_nodes(dir: &Path) -> Result<Vec<NodeRecord>> {
                 revoked: crl.is_revoked(&node_id),
                 owner: r.owner.clone(),
                 roles: r.roles.clone(),
+                routes: r.routes.clone(),
             })
         })
         .collect();

@@ -206,14 +206,26 @@ pub fn from_wire(a: SocketAddr) -> SocketAddr {
 
 /// Adresses locales sortantes (sans envoi), port remplacé par `port` : l'IPv4 de la route par défaut, puis
 /// l'IPv6 **globale** de la route IPv6 (Contrats v22 ; ni lien local, ni ULA, ni adresse du mesh).
+/// Les sockets de sonde sont protégés (`protect_fd` : `VpnService.protect` sous Android, `SO_MARK` sous Linux)
+/// pour toujours interroger l'interface physique sous-jacente (4G, Wi-Fi, Ethernet) et non le tunnel `tun0`/`mesh0`.
 pub fn local_endpoints(port: u16) -> Vec<SocketAddr> {
     let probe4 = || -> std::io::Result<IpAddr> {
         let s = std::net::UdpSocket::bind("0.0.0.0:0")?;
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let _ = protect_fd(s.as_raw_fd());
+        }
         s.connect("192.0.2.1:9")?;
         Ok(s.local_addr()?.ip())
     };
     let probe6 = || -> std::io::Result<IpAddr> {
         let s = std::net::UdpSocket::bind("[::]:0")?;
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let _ = protect_fd(s.as_raw_fd());
+        }
         s.connect("[2001:4860:4860::8888]:9")?;
         Ok(s.local_addr()?.ip())
     };

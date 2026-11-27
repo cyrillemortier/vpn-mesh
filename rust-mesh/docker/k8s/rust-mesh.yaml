@@ -128,6 +128,20 @@ spec:
         - podSelector:
             matchLabels:
               app: rust-mesh
+        # En hostNetwork, la source vue par un pod encore dans l'overlay Flannel lors d'un rolling update
+        # est l'IP VTEP flannel.1 du nœud (10.42.x.0/32, jamais attribuée à un pod ordinaire) ou l'IP LAN du nœud.
+        - ipBlock:
+            cidr: 10.42.0.0/32
+        - ipBlock:
+            cidr: 10.42.1.0/32
+        - ipBlock:
+            cidr: 10.42.2.0/32
+        - ipBlock:
+            cidr: 10.42.3.0/32
+        - ipBlock:
+            cidr: 192.168.60.20/30
+        - ipBlock:
+            cidr: 192.168.60.24/32
       ports:
         - port: 8083
           protocol: TCP
@@ -192,9 +206,13 @@ spec:
         rust-mesh.mortier.live/portail: "true"
     spec:
       serviceAccountName: rust-mesh
-      # Cluster k3s en double pile IPv4/IPv6 (2026-11-27, flannel-ipv6-masq) : les pods reçoivent IPv4 + IPv6 ULA
-      # et sortent en IPv6 vers les appareils 4G par masquerade sur le préfixe public Orange du nœud ; hostNetwork n'est
-      # plus nécessaire et la NetworkPolicy `rust-mesh-admission` protège à nouveau les ports 8083/8084.
+      # hostNetwork indispensable pour le perçage direct IPv6 vers les appareils 4G (Contrats v22) :
+      # le réseau de pods Flannel utilise un préfixe ULA (fd13:8e97:ae60:4200::/56) avec MASQUERADE --random-fully,
+      # ce qui masque l'adresse IPv6 publique GUA SLAAC du nœud (2a01:...) à probe6() et réécrit le port source 51820.
+      # En hostNetwork (1 pod par nœud grâce à podAntiAffinity), chaque pod découvre et annonce directement la GUA
+      # SLAAC 2a01:... du nœud sur [::]:51820 dans Hello.local_endpoints, permettant la bascule relais WSS -> IPv6 direct.
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
       enableServiceLinks: false
       nodeSelector:
         kubernetes.io/arch: amd64
@@ -207,7 +225,7 @@ spec:
                   app: rust-mesh
       containers:
         - name: rust-mesh
-          image: harbor.nuc.mortier.live/homelab/rust-mesh:0.10.0
+          image: harbor.nuc.mortier.live/homelab/rust-mesh:0.10.1
           imagePullPolicy: IfNotPresent
           env:
             - name: MESH_NODE_NAME
