@@ -1,11 +1,11 @@
 # Suivi d'avancement — rust-mesh
 
-**Page unique de l'avancement et du reste à faire.** Mise à jour : 25 novembre 2026.
+**Page unique de l'avancement et du reste à faire.** Mise à jour : 27 novembre 2026.
 
 | Pour… | Voir |
 | --- | --- |
 | Ce qui a changé, version par version | [CHANGELOG.md](CHANGELOG.md) |
-| Les décisions d'architecture | ADR [infra-0037](https://archi.priv.mortier.live/) (rust-mesh), infra-0038 (portail et relais par le tunnel), infra-0039 (réplicas, FROST, nom public par mesh), infra-0040 (fédération, Keycloak optionnel) |
+| Les décisions d'architecture | ADR [infra-0037](https://archi.priv.mortier.live/) (rust-mesh), infra-0038 (portail et relais par le tunnel), infra-0039 (réplicas, FROST, nom public par mesh), infra-0040 (fédération, Keycloak optionnel), infra-0041 (cluster k3s double pile IPv4/IPv6 ULA) |
 | Les protocoles et formats (v1 à v37) | [rust-mesh/docs/CONTRACTS.md](rust-mesh/docs/CONTRACTS.md) |
 | Le journal technique (choix, tests, mesures) | [rust-mesh/PROGRESS.md](rust-mesh/PROGRESS.md) |
 | Toute la documentation | [rust-mesh/docs/README.md](rust-mesh/docs/README.md) |
@@ -16,13 +16,11 @@ Légende : ✅ fait et testé en vrai · 🟢 fait, testé seulement en automati
 
 ## 1. Où on en est
 
-**Dernière version publiée : 0.10.0** (27/11/2026) : **FROST 2 sur 3 branché à l'autorité** (`mesh frost dkg`, `backup-share`, `mesh recover --with-shares`), **sortie IPv6 NAT66** et fédération IPv6, **étiquettes `tag:<nom>`**, **data plane Linux multi-cœurs**, **reprise de téléchargement**, **optimisations Android** (faible latence en veille, OIDC device flow, interrupteur IPv6, diagnostic NAT) ; **console d'administration accessible seulement depuis le réseau local** (`https://c02c4085-008d-0acd-ca8b-0150872b88e0.priv.mortier.live/`) : inviter un appareil par QR, voir la carte et les nœuds en ligne, accorder `invite` / `exit`, révoquer ; nom public par mesh `<uuid>.mortier.live` en service ; rôles par défaut du réseau (`MESH_DEFAULT_ROLES=member,invite`) ; un pod relancé garde ses rôles `exit` / `invite` ; Android relance le VPN après redémarrage ou mise à jour. Avant : quorum Raft de 3 votants en mémoire dans k3s, admission des pods par jeton Kubernetes, ancre publique du mesh, mise à jour un pod à la fois.
-
-**Incident 2026-11-26 (déploiement 0.9.0)** : le StatefulSet a été recréé (les 3 répliques arrêtées en même temps) ; l'état de l'autorité n'existant qu'en mémoire, le quorum et la clé d'autorité ont été perdus (pod 0 en `recovery`, comportement v15 attendu). Ancre supprimée volontairement (accord du propriétaire) : mesh `homelab` refondé, UUID `c02c4085-008d-0acd-ca8b-0150872b88e0`, même plage `10.73.0.0/16` ; tous les appareils sont à réenrôler ; alias `mesh.*` supprimés. Également observé : le pod 0 en 0.9.0 est passé en `recovery` alors que les pods 1 et 2 (0.7.0) tournaient encore (pod 0 hors du quorum depuis 0.7.0 ?) — à analyser. Rend FROST (L1, parts de secours) prioritaire.
+**Dernière version publiée : 0.10.0** (27/11/2026, dépôt renommé **`admin/vpn-mesh`** sur Gitea pour cohérence avec GitHub `cyrillemortier/vpn-mesh`) : **déployée en k3s double pile IPv4/IPv6 sans `hostNetwork`**, **FROST 2 sur 3 branché à l'autorité** (`mesh frost dkg`, `backup-share`, `mesh recover --with-shares`), **sortie IPv6 NAT66** et fédération IPv6, **étiquettes `tag:<nom>`**, **data plane Linux multi-cœurs**, **reprise de téléchargement**, **optimisations Android** (faible latence en veille, OIDC device flow, interrupteur IPv6, diagnostic NAT) ; **console d'administration accessible seulement depuis le réseau local** (`https://6448624b-50fc-321b-3906-490dfca8a7b2.priv.mortier.live/`) : inviter un appareil par QR, voir la carte et les nœuds en ligne, accorder `invite` / `exit`, révoquer ; nom public par mesh `https://6448624b-50fc-321b-3906-490dfca8a7b2.mortier.live` en service ; rôles par défaut du réseau (`MESH_DEFAULT_ROLES=member,invite`) ; un pod relancé garde ses rôles `exit` / `invite` ; Android relance le VPN après redémarrage ou mise à jour.
 
 | Où | Version | État |
 | --- | --- | --- |
-| k3s : StatefulSet `rust-mesh-0/1/2` (3 votants Raft en mémoire, `rust-mesh-0` nœud de sortie) | **0.6.2** (mise à jour progressive, mesh conservé) | ✅ en service, console sur le port 8084 (IP du pod, ouverte à Traefik seul), VIP `192.168.60.207–209` ; anciens volumes `state-rust-mesh-membre-0/1` supprimés le 25/11 |
+| k3s : StatefulSet `rust-mesh-0/1/2` (3 votants Raft en mémoire sans `hostNetwork`, `rust-mesh-0` nœud de sortie double pile IPv4 + NAT66 IPv6) | **0.10.0** | ✅ en service, console sur le port 8084 (`6448624b-50fc-321b-3906-490dfca8a7b2.priv.mortier.live`), VIP MetalLB double pile `192.168.60.207–209` / `fd13:8e97:ae60:60::207–209` (`externalTrafficPolicy: Cluster`), DNS partagé `priv.mortier.live=192.168.60.201` |
 | PC `latitude7330` (Linux, systemd) | 0.5.x | ✅ `10.73.0.4` |
 | Tablette Core-T4 (Android) | **0.6.x** (relance automatique du VPN après mise à jour validée le 25/11) | ✅ `10.73.0.5`, rôles `member, invite` |
 | OnePlus LE2113 (Android) | **0.5.5** | ✅ `10.73.0.6`, réenrôlé le 25/11, rôles `member, invite` |
@@ -177,5 +175,5 @@ xychart-beta
 | 0.9.0 | 26/11 | création de réseau depuis Android, capacités (fichiers, SSH, écran), fédération de meshes F1–F7 (multi-mesh Linux, accords signés, confiance croisée, sorties partagées, flux, Keycloak optionnel, migration, relais entre meshes) |
 | 0.9.1 | 26/11 | Android : installation du module de scanner QR avant le scan, aide en cas d'échec |
 | 0.9.2 | 26/11 | routes du pod reprises à chaque nouvelle identité (accès LAN et DNS partagé), compilation Android sans avertissement |
-| 0.7 | à venir | FROST branché à l'autorité, parts de secours, rotation de la clé du mesh |
-| 0.8+ | à venir | capacités (fichiers, SSH, écran), fédération |
+| 0.9.3 | 27/11 | sortie IPv6 NAT66 + fédération IPv6, FROST 2 sur 3 branché à l'autorité (`mesh frost dkg\|backup-share\|status`, `mesh recover --with-shares`), étiquettes `tag:<nom>`, data plane multi-cœurs Linux, reprise de téléchargement HTTP 206, optimisations Android (`WifiLock`, OIDC device flow, interrupteur IPv6, diagnostic NAT) |
+| 0.10.0 | 27/11 | déploiement k3s double pile IPv4/IPv6 sans `hostNetwork` (VIP MetalLB `.207–209` / `fd13:8e97:ae60:60::207–209`), renommage du dépôt Gitea `admin/vpn-mesh` (cohérent avec GitHub `cyrillemortier/vpn-mesh`) |
