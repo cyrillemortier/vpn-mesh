@@ -72,12 +72,16 @@ pub enum Request {
         allow_lan: Option<bool>,
     },
     /// Offre (ou retire l'offre) d'une sortie Internet sur ce nœud (rôle `exit` requis). `dns` : résolveur annoncé,
-    /// chaîne vide pour l'effacer, absent pour ne pas y toucher.
+    /// chaîne vide pour l'effacer, absent pour ne pas y toucher. `v6` : offre aussi l'IPv6 (NAT66, Contrats v36).
     ExitOffer {
         on: bool,
         #[serde(default)]
         dns: Option<String>,
+        #[serde(default)]
+        v6: Option<bool>,
     },
+    /// Active ou coupe l'IPv6 dans le mesh sur cet appareil (Contrats v21/v36). Persistant ; redémarre le moteur s'il tourne.
+    Ipv6 { on: bool },
     /// Active ou coupe le DNS du mesh sur cet appareil (Contrats v20). `suffix` : suffixe imposé, chaîne vide pour l'effacer,
     /// absent pour ne pas y toucher. Le démon redémarre le moteur s'il tourne.
     Dns {
@@ -126,7 +130,7 @@ pub enum Request {
         #[serde(default)]
         allow: Option<Vec<String>>,
     },
-    /// Autorité : accorde (ou retire) un rôle (`exit`, `dns`, `invite`) à un nœud ; effectif à son prochain renouvellement.
+    /// Autorité : accorde (ou retire) un rôle (`exit`, `dns`, `invite`, `authority` ou `tag:<nom>`) à un nœud ; effectif à son prochain renouvellement.
     Grant {
         target: String,
         role: String,
@@ -190,6 +194,9 @@ pub struct MeshInfo {
     pub state: String,
     #[serde(default)]
     pub status: Option<DaemonStatus>,
+    /// État d'une migration F7 en cours ou exécutée sur ce mesh (Contrats v35/v37), si présent.
+    #[serde(default)]
+    pub migration: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

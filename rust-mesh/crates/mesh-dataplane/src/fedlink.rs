@@ -230,6 +230,13 @@ pub fn is_public_v4(ip: Ipv4Addr) -> bool {
         || (o[0] == 192 && o[1] == 0 && o[2] == 0))
 }
 
+/// Adresse IPv6 publique : globale unicast (`2000::/3`), hors documentation (`2001:db8::/32`), ni bouclage, ni non
+/// spécifiée, ni multicast, ni lien-local, ni ULA (Contrats v36).
+pub fn is_public_v6(ip: Ipv6Addr) -> bool {
+    let s = ip.segments();
+    (s[0] & 0xe000) == 0x2000 && !(s[0] == 0x2001 && s[1] == 0x0db8)
+}
+
 /// Filtre appliqué par CE nœud aux paquets reçus d'un pair étranger (une instance par pair, partagée avec les threads de données).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Policy {
@@ -280,7 +287,13 @@ impl Policy {
                 let mut b = [0u8; 16];
                 b.copy_from_slice(&pkt[24..40]);
                 let d = Ipv6Addr::from(b);
-                !(self.own_ip6 == Some(d) && self.local_ok)
+                if self.own_ip6 == Some(d) {
+                    return !self.local_ok;
+                }
+                if self.own_ula.is_some_and(|u| u.contains(&d)) {
+                    return true; // un autre nœud du mesh local : jamais joignable par le voisin
+                }
+                !(self.exit_ok && self.own_ip6.is_some() && is_public_v6(d))
             }
             _ => true,
         }
@@ -422,14 +435,21 @@ mod tests {
         p
     }
 
+    fn pkt6(dst: &str) -> Vec<u8> {
+        let mut p = vec![0u8; 40];
+        p[0] = 0x60;
+        p[24..40].copy_from_slice(&dst.parse::<Ipv6Addr>().unwrap().octets());
+        p
+    }
+
     #[test]
     fn filtre_des_destinations() {
         let own = cert(1, "moi", "10.70.0.2", &["web"]);
         let mut p = Policy {
             own_ip4: own.mesh_ip,
-            own_ip6: None,
+            own_ip6: Some("fd00:1::a46:2".parse().unwrap()),
             own_space: "10.70.0.0/16".parse().unwrap(),
-            own_ula: None,
+            own_ula: Some("fd00:1::/48".parse().unwrap()),
             local_ok: true,
             exit_ok: false,
             subnets: vec!["192.168.1.0/24".parse().unwrap()],
@@ -439,12 +459,19 @@ mod tests {
         assert!(!p.denies(&pkt4("192.168.1.9")), "sous-réseau exporté");
         assert!(p.denies(&pkt4("192.168.2.9")), "sous-réseau non exporté");
         assert!(p.denies(&pkt4("8.8.8.8")), "pas une sortie");
+        assert!(!p.denies(&pkt6("fd00:1::a46:2")), "ce nœud en IPv6, exporté");
+        assert!(p.denies(&pkt6("fd00:1::a46:3")), "un autre nœud du mesh local en IPv6");
+        assert!(p.denies(&pkt6("2606:4700:4700::1111")), "pas une sortie IPv6");
         p.exit_ok = true;
         assert!(!p.denies(&pkt4("8.8.8.8")), "sortie exportée : destination publique");
         assert!(p.denies(&pkt4("192.168.2.9")), "sortie : jamais le réseau interne");
         assert!(p.denies(&pkt4("10.70.0.3")), "sortie : jamais le mesh local");
+        assert!(!p.denies(&pkt6("2606:4700:4700::1111")), "sortie exportée : destination publique IPv6");
+        assert!(p.denies(&pkt6("fd00:1::a46:3")), "sortie : jamais le mesh local en IPv6");
+        assert!(p.denies(&pkt6("fd00:9::1")), "sortie : jamais une ULA");
         p.local_ok = false;
         assert!(p.denies(&pkt4("10.70.0.2")), "nœud non exporté (sortie seule)");
+        assert!(p.denies(&pkt6("fd00:1::a46:2")), "nœud non exporté en IPv6 (sortie seule)");
         assert!(p.denies(&[0x45, 0, 0]), "paquet tronqué");
     }
 
@@ -455,6 +482,12 @@ mod tests {
         }
         for ip in ["10.1.1.1", "172.16.0.1", "192.168.0.1", "127.0.0.1", "169.254.1.1", "100.64.0.1", "224.0.0.1", "0.0.0.0", "255.255.255.255", "240.0.0.1"] {
             assert!(!is_public_v4(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["2606:4700:4700::1111", "2a01:e0a::1"] {
+            assert!(is_public_v6(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["fd00::1", "fe80::1", "::1", "::", "2001:db8::1", "ff02::1"] {
+            assert!(!is_public_v6(ip.parse().unwrap()), "{ip}");
         }
     }
 

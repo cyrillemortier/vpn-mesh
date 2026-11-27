@@ -115,13 +115,21 @@ pub fn same_owner(a: (&Option<String>, &Option<String>), b: (&Option<String>, &O
     }
 }
 
-/// Politique d'accès : soi-même, même propriétaire, ou nom de nœud présent dans `allow` (`*` = tout membre).
+/// Politique d'accès : soi-même, même propriétaire, ou nom de nœud / étiquette `tag:<nom>` présent dans `allow` (`*` = tout membre).
 pub fn authorize(st: &Status, caller: &Caller, allow: &[String]) -> bool {
     caller.is_self
         || same_owner((&st.owner, &st.owner_sub), (&caller.owner, &caller.owner_sub))
         || allow.iter().any(|a| {
             let a = a.trim();
-            a == "*" || a.eq_ignore_ascii_case(&caller.name)
+            a == "*"
+                || a.eq_ignore_ascii_case(&caller.name)
+                || (a.len() > 4
+                    && a.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("tag:"))
+                    && st.peers.iter().any(|p| {
+                        p.mesh.is_none()
+                            && p.name.eq_ignore_ascii_case(&caller.name)
+                            && p.roles.iter().any(|r| r.eq_ignore_ascii_case(a))
+                    }))
         })
 }
 
@@ -754,6 +762,22 @@ mod tests {
     }
 
     #[test]
+    fn politique_d_acces_etiquette_tag() {
+        let mut st = statut();
+        // `ami` (127.0.0.3, propriétaire bob) porte l'étiquette `tag:famille`
+        st.peers[1].roles = vec!["tag:famille".into()];
+        let ami = identify(&st, "127.0.0.3".parse().unwrap()).unwrap();
+        let anonyme = identify(&st, "127.0.0.4".parse().unwrap()).unwrap();
+        assert!(authorize(&st, &ami, &["tag:famille".into()]));
+        assert!(authorize(&st, &ami, &["TAG:FAMILLE".into()]), "insensible à la casse");
+        assert!(!authorize(&st, &ami, &["tag:autre".into()]));
+        assert!(!authorize(&st, &anonyme, &["tag:famille".into()]));
+        // un pair étranger (fédéré) n'est jamais autorisé via un tag local
+        st.peers[1].mesh = Some("autre-mesh".into());
+        assert!(!authorize(&st, &ami, &["tag:famille".into()]));
+    }
+
+    #[test]
     fn serveur_n_ecoute_que_sur_l_ip_mesh() {
         let v4: Ipv4Addr = "10.73.0.5".parse().unwrap();
         let v6: Ipv6Addr = "fd12::5".parse().unwrap();
@@ -1042,5 +1066,38 @@ mod tests {
         assert!(res.7.unwrap_err().contains("dossier"));
         assert!(res.8.unwrap_err().contains("refusé"), "suppression refusée sans files_write");
         assert!(!res.9, "pas de .part client résiduel");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reprise_de_telechargement_part() {
+        use crate::files_client as c;
+        let racine = tmp("reprise");
+        std::fs::write(racine.join("film.bin"), b"0123456789ABCDEF").unwrap();
+        let (addr, _tx) = serveur(cfg(&racine)).await;
+        let local = tmp("reprise-local");
+        let (n, contenu, vus, part_existe, n416, contenu416) = run(move || {
+            let dest = local.join("film.bin");
+            let part = local.join("film.bin.part");
+            // Première moitié déjà présente dans `.part`
+            std::fs::write(&part, b"01234567").unwrap();
+            let mut vus = Vec::new();
+            let n = c::get(addr, "/film.bin", &dest, &mut |d, t| vus.push((d, t))).unwrap();
+            let contenu = std::fs::read(&dest).unwrap();
+            let part_existe = part.exists();
+            // Cas 416 : `.part` plus grand que le fichier distant -> repris depuis 0 automatiquement
+            let dest2 = local.join("film2.bin");
+            std::fs::write(local.join("film2.bin.part"), [b'X'; 32]).unwrap();
+            let n416 = c::get(addr, "/film.bin", &dest2, &mut |_, _| {}).unwrap();
+            let contenu416 = std::fs::read(&dest2).unwrap();
+            (n, contenu, vus, part_existe, n416, contenu416)
+        })
+        .await;
+        assert_eq!(n, 16);
+        assert_eq!(contenu, b"0123456789ABCDEF");
+        assert_eq!(vus.first().copied(), Some((8, Some(16))), "reprise à l'offset 8");
+        assert_eq!(vus.last().copied(), Some((16, Some(16))));
+        assert!(!part_existe);
+        assert_eq!(n416, 16);
+        assert_eq!(contenu416, b"0123456789ABCDEF");
     }
 }

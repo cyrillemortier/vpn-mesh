@@ -121,8 +121,11 @@ impl Fleet {
 
     pub(crate) async fn infos(&self) -> Vec<mesh_ipc::MeshInfo> {
         let mut v = Vec::new();
-        for (_, d) in self.entries() {
-            if let Some(i) = d.mesh_info().await {
+        for (entry, d) in self.entries() {
+            if let Some(mut i) = d.mesh_info().await {
+                if i.migration.is_none() {
+                    i.migration = mesh_node::migration_summary(&entry.dir);
+                }
                 v.push(i);
             }
         }
@@ -587,7 +590,7 @@ mod tests {
         // une sortie est déjà choisie sur « maison » : « bureau » est refusé, avec le nom du mesh
         let r = f.clone().handle(Request::OnMesh { mesh: "bureau".into(), req: Box::new(Request::ExitUse { target: "tokyo".into() }) }).await;
         let e = r.error.unwrap_or_default();
-        if mesh_platform::exit_supported() {
+        if mesh_platform::exit_client_supported() {
             assert!(!r.ok && e.contains("déjà active") && e.contains("maison"), "{e}");
         }
         // retirer la sortie reste permis, et le garde ne bloque pas le mesh qui la porte
@@ -716,9 +719,13 @@ mod tests {
     #[tokio::test]
     async fn migration_sans_quitter_garde_les_deux_et_note_l_etat() {
         let (_st, f, dir, a, _) = migration_setup(false, None).await;
+        assert_eq!(f.infos().await[0].migration.as_deref(), Some("vers maison (pending)"));
         let d = f.pick(None).unwrap();
         f.migrate_one(d, fake_join(&f, a), dir.clone()).await;
         assert_eq!(f.entries().len(), 2);
+        let infos = f.infos().await;
+        let atelier = infos.iter().find(|m| m.name == "atelier").unwrap();
+        assert_eq!(atelier.migration.as_deref(), Some("vers maison (joined)"));
         let l = mesh_node::migration::local_state(&dir).unwrap();
         assert_eq!((l.state.as_str(), l.serial), ("joined", 1));
         // l'ordre n'est plus rejoué

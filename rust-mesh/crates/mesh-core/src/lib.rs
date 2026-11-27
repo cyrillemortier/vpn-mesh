@@ -395,6 +395,28 @@ pub fn roles_allow_dns(roles: &[String]) -> bool {
     roles.iter().any(|r| r == ROLE_DNS)
 }
 
+/// Préfixe des étiquettes (`tag:<nom>`) stockées dans `roles` (Contrats v37).
+pub const TAG_PREFIX: &str = "tag:";
+
+/// Vrai si `role` est une étiquette (`tag:<nom>`).
+pub fn is_tag(role: &str) -> bool {
+    role.starts_with(TAG_PREFIX) && role.len() > TAG_PREFIX.len()
+}
+
+/// Normalise une étiquette (`"serveur"` ou `"tag:Serveur_1"` -> `Some("tag:serveur_1")`) :
+/// trim, minuscule, retire le préfixe `tag:` éventuel, vérifie que le nom fait `1..=32` caractères parmi `[a-z0-9_-]`.
+pub fn normalize_tag(raw: &str) -> Option<String> {
+    let s = raw.trim().to_ascii_lowercase();
+    let nom = s.strip_prefix(TAG_PREFIX).unwrap_or(&s);
+    if !(1..=32).contains(&nom.len()) {
+        return None;
+    }
+    if !nom.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-') {
+        return None;
+    }
+    Some(format!("{TAG_PREFIX}{nom}"))
+}
+
 impl MemberCert {
     pub fn is_expired(&self, now: u64) -> bool {
         self.expires_at.is_some_and(|exp| now >= exp)
@@ -413,6 +435,16 @@ impl MemberCert {
     /// Droit d'annoncer des DNS partagés (rôle `dns`, explicite, Contrats v25).
     pub fn can_dns(&self) -> bool {
         roles_allow_dns(&self.roles)
+    }
+
+    /// Étiquettes (`tag:<nom>`) portées par ce certificat (Contrats v37).
+    pub fn tags(&self) -> impl Iterator<Item = &str> {
+        self.roles.iter().map(String::as_str).filter(|r| is_tag(r))
+    }
+
+    /// Vrai si ce certificat porte l'étiquette `tag` (avec ou sans préfixe `tag:`, insensible à la casse).
+    pub fn has_tag(&self, tag: &str) -> bool {
+        normalize_tag(tag).is_some_and(|norm| self.roles.iter().any(|r| r == &norm))
     }
 }
 
@@ -737,5 +769,38 @@ mod tests {
         let back: NodeId = decode_token("x1.", &t).unwrap();
         assert_eq!(back, id);
         assert!(decode_token::<NodeId>("y1.", &t).is_err());
+    }
+
+    #[test]
+    fn etiquettes_normalisation_et_certificat() {
+        assert_eq!(normalize_tag("serveur").as_deref(), Some("tag:serveur"));
+        assert_eq!(normalize_tag(" tag:Serveur_1-a ").as_deref(), Some("tag:serveur_1-a"));
+        assert_eq!(normalize_tag("TAG:Prod_01").as_deref(), Some("tag:prod_01"));
+        assert_eq!(normalize_tag(""), None);
+        assert_eq!(normalize_tag("tag:"), None);
+        assert_eq!(normalize_tag("tag:tag:x"), None);
+        assert_eq!(normalize_tag("a b"), None);
+        assert_eq!(normalize_tag(&"a".repeat(33)), None);
+        assert!(is_tag("tag:serveur") && !is_tag("tag:") && !is_tag("member"));
+
+        let cert = MemberCert {
+            version: 1,
+            mesh_id: MeshId([1; 16]),
+            node_id: NodeId([2; 16]),
+            name: "n".into(),
+            identity_key: Key32([3; 32]),
+            wg_key: Key32([4; 32]),
+            mesh_ip: Ipv4Addr::new(10, 73, 0, 2),
+            routes: vec![],
+            roles: vec!["member".into(), "tag:serveur".into(), "tag:prod_1".into()],
+            serial: 1,
+            issued_at: 0,
+            expires_at: None,
+            owner: None,
+            owner_sub: None,
+        };
+        assert_eq!(cert.tags().collect::<Vec<_>>(), vec!["tag:serveur", "tag:prod_1"]);
+        assert!(cert.has_tag("serveur") && cert.has_tag("TAG:Serveur") && cert.has_tag("tag:prod_1"));
+        assert!(!cert.has_tag("member") && !cert.has_tag("autre"));
     }
 }

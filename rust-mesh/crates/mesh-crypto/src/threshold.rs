@@ -151,6 +151,26 @@ pub fn with_backup(public: &PublicKeyPackage, backup: &KeyPackage) -> PublicKeyP
     PublicKeyPackage::new(shares, *public.verifying_key(), public.min_signers())
 }
 
+/// Sérialise une part de clé FROST (`KeyPackage`).
+pub fn encode_key_package(k: &KeyPackage) -> Res<Vec<u8>> {
+    k.serialize().map_err(e)
+}
+
+/// Désérialise une part de clé FROST (`KeyPackage`).
+pub fn decode_key_package(b: &[u8]) -> Res<KeyPackage> {
+    KeyPackage::deserialize(b).map_err(e)
+}
+
+/// Sérialise le paquet public du groupe FROST (`PublicKeyPackage`).
+pub fn encode_public_package(p: &PublicKeyPackage) -> Res<Vec<u8>> {
+    p.serialize().map_err(e)
+}
+
+/// Désérialise le paquet public du groupe FROST (`PublicKeyPackage`).
+pub fn decode_public_package(b: &[u8]) -> Res<PublicKeyPackage> {
+    PublicKeyPackage::deserialize(b).map_err(e)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

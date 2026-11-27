@@ -49,19 +49,24 @@ pub fn config_json(
 /// DNS par défaut d'une sortie qui n'en annonce pas : joints à travers le tunnel (jamais le résolveur du réseau local).
 pub const DEFAULT_EXIT_DNS: [&str; 2] = ["1.1.1.1", "9.9.9.9"];
 
-/// Bloc `exit` du JSON de configuration (Contrats v12) : ce que `VpnService.Builder` doit faire quand une sortie est
-/// choisie. `include` : routes à ajouter ; `exclude` : réseaux locaux à sortir du tunnel (`excludeRoute`, Android 13+) ;
-/// `complement` : routes équivalentes pour Android < 13 (tout 0.0.0.0/0 SAUF `exclude`). `keep` : réseaux qui doivent
-/// rester dans le tunnel même s'ils sont locaux (espace du mesh). IPv6 n'est pas porté : `blockV6` demande une route
-/// `::/0` dans le tunnel pour qu'il ne sorte pas en clair.
+/// Bloc `exit` du JSON de configuration (Contrats v12/v36) : ce que `VpnService.Builder` doit faire quand une sortie est
+/// choisie. `include` / `includeV6` : routes à ajouter ; `exclude` / `excludeV6` : réseaux locaux à sortir du tunnel
+/// (`excludeRoute`, Android 13+) ; `complement` : routes IPv4 équivalentes pour Android < 13 (tout 0.0.0.0/0 SAUF `exclude`).
+/// `keep` / `keep6` : réseaux qui doivent rester dans le tunnel même s'ils sont locaux (espace du mesh).
 pub fn exit_json(sel: &mesh_dataplane::ExitSelection, keep: &[ipnet::Ipv4Net]) -> Option<serde_json::Value> {
+    exit_json_with_v6(sel, keep, &[])
+}
+
+pub fn exit_json_with_v6(sel: &mesh_dataplane::ExitSelection, keep: &[ipnet::Ipv4Net], keep6: &[ipnet::Ipv6Net]) -> Option<serde_json::Value> {
     use mesh_dataplane::exit;
     if !sel.wanted() {
         return None;
     }
     let exclude = exit::lan_exclusions(sel.allow_lan, keep);
+    let exclude6 = exit::lan_exclusions6(sel.allow_lan, keep6);
     let complement = if exclude.is_empty() { Vec::new() } else { exit::complement(&exclude) };
     let strs = |v: &[ipnet::Ipv4Net]| v.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    let strs6 = |v: &[ipnet::Ipv6Net]| v.iter().map(|n| n.to_string()).collect::<Vec<_>>();
     Some(serde_json::json!({
         "selected": sel.node.map(|n| n.to_string()).unwrap_or_else(|| if sel.all { "*".to_string() } else { sel.names.join(",") }),
         "mode": sel.mode.as_str(),
@@ -69,6 +74,8 @@ pub fn exit_json(sel: &mesh_dataplane::ExitSelection, keep: &[ipnet::Ipv4Net]) -
         "killSwitch": sel.kill_switch,
         "include": [exit::default_net().to_string()],
         "exclude": strs(&exclude),
+        "includeV6": [exit::default_net6().to_string()],
+        "excludeV6": strs6(&exclude6),
         "complement": strs(&complement),
         "dns": DEFAULT_EXIT_DNS,
         "blockV6": true,
@@ -120,7 +127,7 @@ fn op_config(dir: &Path) -> anyhow::Result<String> {
         &[space.to_string()],
         node.config.listen_port,
     ))?;
-    if let Some(x) = exit_json(&node.exit_selection(), &[space]) {
+    if let Some(x) = exit_json_with_v6(&node.exit_selection(), &[space], &[mesh_core::ipv6::mesh_prefix(&node.mesh.mesh_id)]) {
         v["exit"] = x;
     }
     v["meshDns"] = mesh_dns_json(&node.dns_config());
@@ -240,21 +247,68 @@ fn op_join_invite(dir: &Path, invite: &str, name: &str) -> String {
     .to_string()
 }
 
+/// Prompt du device flow OIDC (Keycloak) lors d'une adhésion en cours (Contrats v34 / L4).
+static JOIN_PROMPT: Mutex<Option<mesh_node::DevicePrompt>> = Mutex::new(None);
+/// Drapeau d'annulation du device flow OIDC partagé avec `JoinHooks.cancel`.
+static JOIN_CANCEL: Mutex<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> = Mutex::new(None);
+
 /// Adhésion par lien d'enrôlement `https://hôte/j/<code>#ak=…` (Contrats v5) : HTTPS, sans UDP.
 fn op_join_url(dir: &Path, url: &str, name: &str) -> String {
     logcat::init();
     let _ = std::fs::create_dir_all(dir);
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    *JOIN_PROMPT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *JOIN_CANCEL.lock().unwrap_or_else(|e| e.into_inner()) = Some(cancel.clone());
+    let hooks = mesh_node::JoinHooks {
+        on_prompt: std::sync::Arc::new(|p| {
+            *JOIN_PROMPT.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.clone());
+        }),
+        cancel,
+    };
     let res: anyhow::Result<(String, String)> = (|| {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-        let cert = rt.block_on(mesh_node::join_with_url(dir, url, name, DEFAULT_PORT, &[]))?;
+        let cert = rt.block_on(mesh_node::join_with_url_hooks(dir, url, name, DEFAULT_PORT, &[], hooks))?;
         let mesh = mesh_node::load(dir).map(|n| n.mesh.name).unwrap_or_default();
         Ok((cert.mesh_ip.to_string(), mesh))
     })();
+    *JOIN_PROMPT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *JOIN_CANCEL.lock().unwrap_or_else(|e| e.into_inner()) = None;
     match res {
         Ok((ip, mesh)) => serde_json::json!({ "ok": true, "meshIp": ip, "meshName": mesh }),
         Err(e) => serde_json::json!({ "ok": false, "error": format!("{e:#}") }),
     }
     .to_string()
+}
+
+/// État du prompt OIDC (device flow Keycloak) pendant `op_join_url`.
+pub fn op_join_prompt() -> String {
+    match JOIN_PROMPT.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        Some(p) => serde_json::json!({
+            "pending": true,
+            "verificationUri": p.verification_uri,
+            "verificationUriComplete": p.verification_uri_complete,
+            "userCode": p.user_code,
+            "expiresIn": p.expires_in,
+        }),
+        None => serde_json::json!({ "pending": false }),
+    }
+    .to_string()
+}
+
+/// Annule l'attente du device flow OIDC en cours et efface le prompt.
+pub fn op_join_cancel() {
+    if let Some(c) = JOIN_CANCEL.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        c.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    *JOIN_PROMPT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Active ou coupe l'IPv6 dans le mesh (`node.toml` `ipv6`, Contrats v21/v36), effectif au redémarrage du VPN.
+pub fn op_set_ipv6(dir: &Path, on: bool) -> String {
+    match mesh_node::set_ipv6(dir, on) {
+        Ok(()) => serde_json::json!({ "ok": true, "ipv6": on }).to_string(),
+        Err(e) => serde_json::json!({ "ok": false, "error": format!("{e:#}") }).to_string(),
+    }
 }
 
 fn op_request(dir: &Path, name: &str) -> String {
@@ -1032,6 +1086,41 @@ mod jni_glue {
     }
 
     #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_rustmesh_vpn_MeshBridge_nativeJoinPrompt<'l>(
+        mut env: EnvUnowned<'l>,
+        _c: JClass<'l>,
+    ) -> JString<'l> {
+        env.with_env(|env| -> JResult<_> { JString::from_str(env, op_join_prompt()) })
+            .resolve::<ThrowRuntimeExAndDefault>()
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_rustmesh_vpn_MeshBridge_nativeJoinCancel<'l>(
+        mut env: EnvUnowned<'l>,
+        _c: JClass<'l>,
+    ) {
+        env.with_env(|_env| -> JResult<_> {
+            op_join_cancel();
+            Ok(())
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_rustmesh_vpn_MeshBridge_nativeSetIpv6<'l>(
+        mut env: EnvUnowned<'l>,
+        _c: JClass<'l>,
+        state_dir: JString<'l>,
+        on: bool,
+    ) -> JString<'l> {
+        env.with_env(|env| -> JResult<_> {
+            let dir = dir_of(env, &state_dir)?;
+            JString::from_str(env, op_set_ipv6(&dir, on))
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+    }
+
+    #[unsafe(no_mangle)]
     pub extern "system" fn Java_com_rustmesh_vpn_MeshBridge_nativeIdentity<'l>(
         mut env: EnvUnowned<'l>,
         _c: JClass<'l>,
@@ -1403,7 +1492,15 @@ mod tests {
         // sans allow_lan : tout dans le tunnel, rien à exclure ni à compléter
         let v = exit_json(&mesh_dataplane::ExitSelection { allow_lan: false, ..sel.clone() }, &[space]).unwrap();
         assert!(v["exclude"].as_array().unwrap().is_empty() && v["complement"].as_array().unwrap().is_empty());
+        assert!(v["excludeV6"].as_array().unwrap().is_empty());
         assert_eq!(v["dns"][0], "1.1.1.1");
+        // Contrats v36 : includeV6: ["::/0"] et excludeV6 exclut fe80::/10 et scinde fc00::/7 autour du /48 ULA du mesh
+        let ula = mesh_core::ipv6::mesh_prefix(&mesh_core::MeshId([4; 16]));
+        let v = exit_json_with_v6(&sel, &[space], &[ula]).unwrap();
+        assert_eq!(v["includeV6"][0], "::/0");
+        let ex6: Vec<ipnet::Ipv6Net> = v["excludeV6"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().parse().unwrap()).collect();
+        assert!(ex6.contains(&"fe80::/10".parse().unwrap()));
+        assert!(!ex6.contains(&"fc00::/7".parse().unwrap()) && !ex6.iter().any(|n| n.contains(&ula.addr())), "fc00::/7 scindé autour du /48 ULA");
     }
 
     #[test]
@@ -1547,4 +1644,42 @@ mod tests {
         assert_eq!(j(op_files("list", "pas-une-ip", "/", ""))["ok"], false);
         assert_eq!(files_progress(), "0/0");
     }
+
+    #[test]
+    fn prompt_oidc_et_annulation() {
+        op_join_cancel();
+        assert_eq!(j(op_join_prompt())["pending"], false);
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        *JOIN_CANCEL.lock().unwrap_or_else(|e| e.into_inner()) = Some(cancel.clone());
+        *JOIN_PROMPT.lock().unwrap_or_else(|e| e.into_inner()) = Some(mesh_node::DevicePrompt {
+            verification_uri: "https://auth.example.org/device".into(),
+            verification_uri_complete: Some("https://auth.example.org/device?user_code=ABCD-EFGH".into()),
+            user_code: "ABCD-EFGH".into(),
+            expires_in: 600,
+        });
+        let p = j(op_join_prompt());
+        assert_eq!(p["pending"], true);
+        assert_eq!(p["userCode"], "ABCD-EFGH");
+        assert_eq!(p["verificationUri"], "https://auth.example.org/device");
+        assert_eq!(p["verificationUriComplete"], "https://auth.example.org/device?user_code=ABCD-EFGH");
+        assert_eq!(p["expiresIn"], 600);
+        op_join_cancel();
+        assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(j(op_join_prompt())["pending"], false);
+    }
+
+    #[test]
+    fn interrupteur_ipv6_android() {
+        let dir = tmp();
+        assert_eq!(j(op_set_ipv6(&dir, false))["ok"], false, "nœud non configuré");
+        assert_eq!(j(op_mesh_admin(&dir, "create", "maison", "Tablette", ""))["ok"], true);
+        assert!(j(op_config(&dir).unwrap()).get("ipv6").is_some(), "IPv6 actif par défaut");
+        let r = j(op_set_ipv6(&dir, false));
+        assert_eq!((r["ok"].as_bool(), r["ipv6"].as_bool()), (Some(true), Some(false)));
+        assert!(j(op_config(&dir).unwrap()).get("ipv6").is_none(), "IPv6 coupé dans node.toml");
+        let r = j(op_set_ipv6(&dir, true));
+        assert_eq!((r["ok"].as_bool(), r["ipv6"].as_bool()), (Some(true), Some(true)));
+        assert!(j(op_config(&dir).unwrap()).get("ipv6").is_some(), "IPv6 réactivé");
+    }
 }
+

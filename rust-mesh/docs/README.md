@@ -4,7 +4,7 @@ Point d'entrée de tous les documents du dossier `docs/`. **L'avancement et le r
 
 | Document | Rôle | Statut | Mise à jour |
 | --- | --- | --- | --- |
-| [CONTRACTS.md](CONTRACTS.md) | Contrats d'API et de protocole entre crates, v1 à v35 (formats, messages, variables d'environnement, limites). Référence pour écrire du code | **à jour**, cumulatif | 0.6.2 |
+| [CONTRACTS.md](CONTRACTS.md) | Contrats d'API et de protocole entre crates, v1 à v37 (formats, messages, variables d'environnement, limites). Référence pour écrire du code | **à jour**, cumulatif | 0.9.3 |
 | [note-de-cadrage.md](note-de-cadrage.md) | Vision, principes, architecture cible, critères du MVP | **document d'origine** (23/11) ; les écarts décidés depuis sont listés en tête | 1.2 + écarts |
 | [pki-interne.md](pki-interne.md) | Proposition de PKI interne du homelab (step-ca, racine hors ligne) | **proposition**, corrigée : machines seulement, HTTPS des navigateurs public | 25/11 |
 | [benchmark-debit.md](benchmark-debit.md) | Banc de débit rust-mesh contre WireGuard noyau, méthode et résultats | **à jour** (3,4 Gbit/s sous Linux) | 23/11 |

@@ -1,7 +1,7 @@
 //! Android : VpnService configure les routes ; tout est no-op.
 use std::path::PathBuf;
 
-use ipnet::Ipv4Net;
+use ipnet::{Ipv4Net, Ipv6Net};
 
 use crate::ForwardingGuard;
 
@@ -18,6 +18,12 @@ pub fn add_route(_: &str, _: u32, _: Ipv4Net) -> bool {
     true
 }
 pub fn del_route(_: &str, _: u32, _: Ipv4Net) -> bool {
+    true
+}
+pub fn add_route6(_: &str, _: u32, _: Ipv6Net) -> bool {
+    true
+}
+pub fn del_route6(_: &str, _: u32, _: Ipv6Net) -> bool {
     true
 }
 pub fn enable_subnet_router(_: &str, _: Ipv4Net, _: &[Ipv4Net], _: bool) -> anyhow::Result<ForwardingGuard> {

@@ -48,11 +48,15 @@ impl PacketIo for TestIo {
 #[derive(Default)]
 struct Sink {
     routes: std::sync::Mutex<Vec<Ipv4Net>>,
+    routes6: std::sync::Mutex<Vec<Ipv6Net>>,
     exits: std::sync::Mutex<Vec<ExitRouting>>,
 }
 impl RouteSink for Sink {
     fn set_routes(&self, r: &[Ipv4Net]) {
         *self.routes.lock().unwrap() = r.to_vec();
+    }
+    fn set_routes6(&self, r: &[Ipv6Net]) {
+        *self.routes6.lock().unwrap() = r.to_vec();
     }
     fn set_exit(&self, r: &ExitRouting) {
         self.exits.lock().unwrap().push(r.clone());
@@ -361,8 +365,9 @@ fn pair_etranger_accepte_sous_accord_puis_paquets_de_bout_en_bout() {
     let p = &s.peers[0];
     assert_eq!((p.name.as_str(), p.mesh.as_deref(), p.state.as_str()), ("n2b@B", Some("B"), "connected"), "{p:?}");
     assert_eq!(p.mesh_uuid.as_deref(), Some(w.mb.params.mesh_id.uuid().as_str()));
-    // la plage du voisin est routée par la TUN
+    // la plage du voisin est routée par la TUN (IPv4 et sous-réseau ULA /64 IPv6)
     assert!(w.a.sink.routes.lock().unwrap().contains(&"10.71.0.0/16".parse().unwrap()));
+    assert!(w.a.sink.routes6.lock().unwrap().contains(&mesh_core::ipv6::mesh_subnet(&w.mb.mref().ula_prefix)));
     // paquets dans les deux sens
     let (ia, ib) = (ip("10.70.0.2"), ip("10.71.0.2"));
     assert!(send(&mut w.a, &mut w.b, &ipv4(ia, ib)));

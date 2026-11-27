@@ -150,11 +150,32 @@ enum Cmd {
     Grant {
         /// node_id (complet ou préfixe d'au moins 4 caractères) ou nom du nœud
         target: String,
-        /// Rôle : `exit`, `dns`, `invite` ou `authority`
+        /// Rôle : `exit`, `dns`, `invite`, `authority` ou `tag:<nom>`
         role: String,
         /// Retire le rôle au lieu de l'accorder
         #[arg(long)]
         remove: bool,
+    },
+    /// Pose ou retire une étiquette (`tag:<nom>`) sur un nœud (autorité, via le démon, Contrats v37)
+    Tag {
+        /// node_id (complet ou préfixe d'au moins 4 caractères) ou nom du nœud
+        target: String,
+        /// Étiquette (`serveur` ou `tag:serveur`, 1..=32 caractères parmi [a-z0-9_-])
+        tag: String,
+        /// Retire l'étiquette au lieu de la poser
+        #[arg(long)]
+        remove: bool,
+    },
+    /// Signature à seuil FROST 2-sur-3 de l'autorité et parts de secours (Contrats v13/v37)
+    Frost {
+        #[command(subcommand)]
+        cmd: FrostCmd,
+    },
+    /// Récupère l'autorité d'un mesh après perte totale du quorum à partir du dernier context.toml et de 2 parts de secours
+    Recover {
+        /// Deux fichiers de parts FROST (ex. `--with-shares part4.toml part5.toml`)
+        #[arg(long, required = true, num_args = 2)]
+        with_shares: Vec<PathBuf>,
     },
     /// Redemande tout de suite le certificat de ce nœud à l'autorité (prise en compte d'un rôle accordé)
     Renew,
@@ -205,6 +226,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: DnsCmd,
     },
+    /// IPv6 dans le mesh (adresse ULA /64, résolveur DNS, sortie NAT66, Contrats v21/v36)
+    Ipv6 {
+        #[command(subcommand)]
+        cmd: Ipv6Cmd,
+    },
     /// Liste les certificats émis par l'autorité (via le démon)
     Nodes {
         #[arg(long)]
@@ -225,6 +251,29 @@ enum Cmd {
         /// Nœud à décrire (nom ou préfixe du node_id, depuis le registre d'une réplique d'autorité) ; sans argument, ce nœud
         node: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum FrostCmd {
+    /// Génère un jeu de 3 parts votantes FROST 2-sur-3 (`voter-1.toml`, `voter-2.toml`, `voter-3.toml`)
+    Dkg {
+        /// Dossier de sortie pour `voter-1.toml`, `voter-2.toml`, `voter-3.toml` (défaut : répertoire d'état)
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+    },
+    /// Émet une part de secours (`id >= 4`) par partage réparable (RTS) à partir de deux parts existantes, sans reconstituer la clé
+    BackupShare {
+        #[arg(long)]
+        share1: PathBuf,
+        #[arg(long)]
+        share2: PathBuf,
+        #[arg(long)]
+        id: u16,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Affiche si l'autorité locale fonctionne par clé unique ou par seuil FROST (`authority/frost-public.toml`)
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -363,6 +412,25 @@ enum ExitCmd {
         /// Résolveur DNS annoncé aux clients (vide : aucun)
         #[arg(long)]
         dns: Option<String>,
+        /// Active l'offre de sortie IPv6 (NAT66, défaut si IPv6 est actif)
+        #[arg(long, conflicts_with = "no_v6")]
+        v6: bool,
+        /// Désactive l'offre de sortie IPv6 (IPv4 seul)
+        #[arg(long)]
+        no_v6: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum Ipv6Cmd {
+    /// Active l'IPv6 dans le mesh sur cet appareil (persisté, redémarre le moteur)
+    On,
+    /// Coupe l'IPv6 dans le mesh sur cet appareil (persisté, redémarre le moteur)
+    Off,
+    /// Affiche l'état IPv6 du nœud (adresse ULA, DNS IPv6, sortie IPv6, pairs avec IPv6)
+    Status {
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -546,6 +614,17 @@ fn run(cli: Cli) -> Result<()> {
             eprintln!("Effectif au prochain renouvellement du certificat : `mesh renew` sur ce nœud pour le hâter.");
             Ok(())
         }
+        Cmd::Tag { target, tag, remove } => {
+            let norm = mesh_core::normalize_tag(&tag)
+                .ok_or_else(|| anyhow::anyhow!("étiquette invalide : « {tag} » (1..=32 caractères parmi [a-z0-9_-])"))?;
+            let r = ipc(&ep, Request::Grant { target: target.clone(), role: norm.clone(), remove })?;
+            let roles = r.nodes.and_then(|n| n.into_iter().next()).map(|n| n.roles.join(", ")).unwrap_or_default();
+            eprintln!("Étiquette « {norm} » {} pour « {target} » (rôles : {roles}).", if remove { "retirée" } else { "posée" });
+            eprintln!("Effective au prochain renouvellement du certificat : `mesh renew` sur ce nœud pour le hâter.");
+            Ok(())
+        }
+        Cmd::Frost { cmd } => frost_cmd(&mesh_state_dir(&dir)?, cmd),
+        Cmd::Recover { with_shares } => recover_cmd(&mesh_state_dir(&dir)?, &with_shares),
         Cmd::Renew => {
             ipc(&ep, Request::Renew)?;
             eprintln!("Renouvellement demandé (suivre les journaux du démon ; `mesh show` affiche les rôles).");
@@ -564,6 +643,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Files { cmd } => files_cmd(&ep, cmd),
         Cmd::Exit { cmd } => exit_cmd(&ep, cmd),
         Cmd::Dns { cmd } => dns_cmd(&ep, cmd),
+        Cmd::Ipv6 { cmd } => ipv6_cmd(&ep, cmd),
         Cmd::Nodes { json } => nodes(&ep, json),
         Cmd::Show { node: None } => show(&mesh_state_dir(&dir)?),
         Cmd::Show { node: Some(t) } => show_node(&mesh_state_dir(&dir)?, &t),
@@ -571,6 +651,72 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Ready => ready(&ep),
         Cmd::Daemon => daemon(dir, ep),
     }
+}
+
+fn frost_cmd(state_dir: &std::path::Path, cmd: FrostCmd) -> Result<()> {
+    match cmd {
+        FrostCmd::Dkg { out_dir } => {
+            let bundles = mesh_node::frost::init_frost_quorum(state_dir)?;
+            let out = out_dir.unwrap_or_else(|| state_dir.to_path_buf());
+            std::fs::create_dir_all(&out).with_context(|| format!("création de {}", out.display()))?;
+            for b in &bundles {
+                let p = out.join(format!("voter-{}.toml", b.share_id));
+                b.save(&p)?;
+                println!("{}", p.display());
+            }
+            let gk = bundles[0].group_key()?;
+            eprintln!(
+                "Quorum FROST 2-sur-3 initialisé (clé de groupe : {}, 3 parts écrites dans {}).",
+                mesh_core::authority_fingerprint(&gk),
+                out.display()
+            );
+            Ok(())
+        }
+        FrostCmd::BackupShare { share1, share2, id, out } => {
+            let s1 = mesh_node::frost::FrostShareBundle::load(&share1)?;
+            let s2 = mesh_node::frost::FrostShareBundle::load(&share2)?;
+            let backup = mesh_node::frost::issue_backup_share(&s1, &s2, id)?;
+            backup.save(&out)?;
+            eprintln!("Part de secours FROST #{} émise (RTS, sans reconstitution de la clé) -> {}", backup.share_id, out.display());
+            println!("{}", out.display());
+            Ok(())
+        }
+        FrostCmd::Status => {
+            if let Some(pub_b) = mesh_node::frost::FrostPublicBundle::load(state_dir) {
+                let has_share = state_dir.join(mesh_node::frost::FROST_SHARE_FILE).exists();
+                println!(
+                    "Autorité : seuil FROST {}-sur-{} (clé de groupe : {}, part locale : {})",
+                    pub_b.min_signers,
+                    pub_b.max_signers,
+                    mesh_core::authority_fingerprint(&pub_b.group_key),
+                    if has_share { "présente" } else { "absente" }
+                );
+            } else if mesh_node::is_authority(state_dir) {
+                println!("Autorité : clé unique");
+            } else {
+                println!("Autorité : non (appareil membre)");
+            }
+            Ok(())
+        }
+    }
+}
+
+fn recover_cmd(state_dir: &std::path::Path, shares: &[PathBuf]) -> Result<()> {
+    if shares.len() < 2 {
+        bail!("deux fichiers de parts de secours sont requis (--with-shares <part1.toml> <part2.toml>)");
+    }
+    let s1 = mesh_node::frost::FrostShareBundle::load(&shares[0])?;
+    let s2 = mesh_node::frost::FrostShareBundle::load(&shares[1])?;
+    let signed = mesh_node::frost::recover_with_shares(state_dir, &s1, &s2)?;
+    let ctx = signed.decode_unverified().map_err(|e| anyhow::anyhow!("contexte récupéré illisible : {e}"))?;
+    println!(
+        "Autorité récupérée par seuil FROST (parts #{} et #{}) : {} membre(s) restauré(s), contexte signé v{}.",
+        s1.share_id,
+        s2.share_id,
+        ctx.members.len(),
+        ctx.version
+    );
+    Ok(())
 }
 
 /// `mesh invite --qr` : crée un code par l'API d'invitation de l'autorité (par le mesh ; en local si nous le sommes)
@@ -771,6 +917,23 @@ fn federation_ls(ep: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
+/// Formate une ligne de `mesh meshes` (avec `[migration : …]` si une migration F7 est présente).
+fn format_mesh_line(m: &mesh_ipc::MeshInfo) -> String {
+    let state = match &m.migration {
+        Some(mig) => format!("{} [migration : {mig}]", m.state),
+        None => m.state.clone(),
+    };
+    format!(
+        "{:<20} {:<36} {:<18} {:<15} {:<8} {}",
+        m.name,
+        m.uuid,
+        m.range,
+        m.mesh_ip.map(|i| i.to_string()).unwrap_or_else(|| "-".into()),
+        m.interface.as_deref().unwrap_or("-"),
+        state
+    )
+}
+
 /// `mesh meshes` : meshes rejoints (nom, uuid, plage, IP, état).
 fn meshes_cmd(ep: &str, json: bool) -> Result<()> {
     let r = ipc_all(ep, Request::Meshes)?;
@@ -778,7 +941,7 @@ fn meshes_cmd(ep: &str, json: bool) -> Result<()> {
     if json {
         let v: Vec<_> = list
             .iter()
-            .map(|m| serde_json::json!({"name": m.name, "uuid": m.uuid, "range": m.range, "mesh_ip": m.mesh_ip, "interface": m.interface, "state": m.state}))
+            .map(|m| serde_json::json!({"name": m.name, "uuid": m.uuid, "range": m.range, "mesh_ip": m.mesh_ip, "interface": m.interface, "state": m.state, "migration": m.migration}))
             .collect();
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
@@ -789,15 +952,7 @@ fn meshes_cmd(ep: &str, json: bool) -> Result<()> {
     }
     println!("{:<20} {:<36} {:<18} {:<15} {:<8} ÉTAT", "NOM", "UUID", "PLAGE", "IP", "IFACE");
     for m in &list {
-        println!(
-            "{:<20} {:<36} {:<18} {:<15} {:<8} {}",
-            m.name,
-            m.uuid,
-            m.range,
-            m.mesh_ip.map(|i| i.to_string()).unwrap_or_else(|| "-".into()),
-            m.interface.as_deref().unwrap_or("-"),
-            m.state
-        );
+        println!("{}", format_mesh_line(m));
     }
     Ok(())
 }
@@ -906,6 +1061,67 @@ fn format_share_list(st: &mesh_dataplane::Status) -> String {
     out
 }
 
+fn ipv6_cmd(ep: &str, cmd: Ipv6Cmd) -> Result<()> {
+    match cmd {
+        Ipv6Cmd::On => {
+            ipc(ep, Request::Ipv6 { on: true })?;
+            eprintln!("IPv6 du mesh activé sur cet appareil.");
+            Ok(())
+        }
+        Ipv6Cmd::Off => {
+            ipc(ep, Request::Ipv6 { on: false })?;
+            eprintln!("IPv6 du mesh désactivé sur cet appareil.");
+            Ok(())
+        }
+        Ipv6Cmd::Status { json } => {
+            let st = ipc(ep, Request::Status)?.status.context("réponse sans statut")?.mesh.context("le mesh n'est pas démarré (`mesh up`)")?;
+            let peers_v6 = st.peers.iter().filter(|p| p.mesh_ip6.is_some()).count();
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "enabled": st.mesh_ip6.is_some(),
+                        "mesh_ip6": st.mesh_ip6,
+                        "dns_ip6": st.dns_ip6,
+                        "exit_route_v6": st.exit_route_v6,
+                        "exit_offering_v6": st.exit_offering_v6,
+                        "peers_v6": peers_v6,
+                    }))?
+                );
+            } else {
+                print!("{}", format_ipv6_status(&st));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Texte de `mesh ipv6 status` (Contrats v36).
+fn format_ipv6_status(st: &mesh_dataplane::Status) -> String {
+    let mut out = match st.mesh_ip6 {
+        Some(ip6) => format!("IPv6 du mesh : activé\nAdresse ULA  : {ip6}\n"),
+        None => "IPv6 du mesh : désactivé (`mesh ipv6 on`)\n".to_string(),
+    };
+    if let Some(dns6) = st.dns_ip6 {
+        out.push_str(&format!("Résolveur    : {dns6}\n"));
+    }
+    if st.exit_route_on {
+        out.push_str(&format!(
+            "Sortie IPv6  : {}\n",
+            if st.exit_route_v6 { "par le tunnel (NAT66)" } else { "bloquée (sortie IPv4 seule)" }
+        ));
+    }
+    if st.exit_offering {
+        out.push_str(&format!(
+            "Offre IPv6   : {}\n",
+            if st.exit_offering_v6 { "active (NAT66)" } else { "désactivée (`mesh exit offer on --v6`)" }
+        ));
+    }
+    let peers_v6 = st.peers.iter().filter(|p| p.mesh_ip6.is_some()).count();
+    out.push_str(&format!("Pairs IPv6   : {peers_v6} / {}\n", st.peers.len()));
+    out
+}
+
 fn exit_cmd(ep: &str, cmd: ExitCmd) -> Result<()> {
     match cmd {
         ExitCmd::List { json } => {
@@ -939,7 +1155,7 @@ fn exit_cmd(ep: &str, cmd: ExitCmd) -> Result<()> {
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "exit_mode": st.exit_mode, "exit_set": st.exit_set, "exit_all": st.exit_all, "exit_elected": st.exit_elected,
-                        "exit_selected": st.exit_selected, "exit_route_on": st.exit_route_on, "exit_nodes": st.exit_nodes,
+                        "exit_selected": st.exit_selected, "exit_route_on": st.exit_route_on, "exit_route_v6": st.exit_route_v6, "exit_nodes": st.exit_nodes,
                     }))?
                 );
                 return Ok(());
@@ -956,13 +1172,13 @@ fn exit_cmd(ep: &str, cmd: ExitCmd) -> Result<()> {
             ipc(ep, Request::ExitOptions { kill_switch, allow_lan })?;
             Ok(())
         }
-        ExitCmd::Offer { state, dns } => {
+        ExitCmd::Offer { state, dns, v6, no_v6 } => {
             let on = match state.as_str() {
                 "on" => true,
                 "off" => false,
                 s => bail!("`on` ou `off` attendu, pas « {s} »"),
             };
-            ipc(ep, Request::ExitOffer { on, dns })?;
+            ipc(ep, Request::ExitOffer { on, dns, v6: (v6 || no_v6).then_some(v6) })?;
             eprintln!("{}", if on { "Ce nœud offre une sortie Internet (NAT + ip_forward, annonce dans le Hello)." } else { "Ce nœud n'offre plus de sortie Internet." });
             Ok(())
         }
@@ -997,7 +1213,12 @@ fn format_exit_status(st: &mesh_dataplane::Status) -> String {
             let _ = writeln!(out, "Sortie élue : aucune");
         }
     }
-    let _ = writeln!(out, "Route par défaut : {}", if st.exit_route_on { "par le tunnel" } else { "directe" });
+    let route = match (st.exit_route_on, st.exit_route_v6) {
+        (true, true) => "par le tunnel (IPv4 + IPv6)",
+        (true, false) => "par le tunnel",
+        (false, _) => "directe",
+    };
+    let _ = writeln!(out, "Route par défaut : {route}");
     if !st.exit_nodes.is_empty() {
         let _ = writeln!(out, "\n  {:<16} {:<11} {:>8}", "NOM", "ÉTAT", "RTT");
         for n in &st.exit_nodes {
@@ -1028,7 +1249,8 @@ fn format_exit_list(st: &mesh_dataplane::Status) -> String {
         let rtt = n.rtt_ms.map(|r| format!("{r} ms")).unwrap_or_else(|| "-".into());
         let hs = n.last_handshake_secs.map(human_age).unwrap_or_else(|| "jamais".into());
         let dns = n.dns.map(|d| d.to_string()).unwrap_or_else(|| "-".into());
-        let _ = writeln!(out, "{} {:<16} {:<15} {:<11} {:<9} {:>8} {:<16} {dns}", if n.selected { "*" } else { " " }, n.name, ip, if n.online { "en ligne" } else { "hors ligne" }, path, rtt, hs);
+        let v6 = if n.v6 { "  IPv4+IPv6" } else { "" };
+        let _ = writeln!(out, "{} {:<16} {:<15} {:<11} {:<9} {:>8} {:<16} {dns}{v6}", if n.selected { "*" } else { " " }, n.name, ip, if n.online { "en ligne" } else { "hors ligne" }, path, rtt, hs);
     }
     if st.exit_selected.is_some() {
         let _ = writeln!(out, "\nSortie active : {} ; kill switch : {} ; réseau local : {}", if st.exit_route_on { "oui" } else { "non (repli direct)" }, if st.exit_kill_switch { "oui" } else { "non" }, if st.exit_allow_lan { "hors tunnel" } else { "dans le tunnel" });
@@ -1661,7 +1883,7 @@ fn print_status(ds: mesh_ipc::DaemonStatus) -> Result<()> {
         println!("Sortie : choisie mais inconnue (hors ligne ?)");
     }
     if st.exit_offering {
-        println!("Offre une sortie Internet");
+        println!("{}", if st.exit_offering_v6 { "Offre une sortie Internet (IPv4 + IPv6)" } else { "Offre une sortie Internet" });
     }
     if !st.capabilities.is_empty() {
         println!("Capacités offertes : {}", st.capabilities.join(", "));
@@ -2023,6 +2245,22 @@ mod tests {
     }
 
     #[test]
+    fn cli_ipv6_et_exit_offer_v6() {
+        assert!(matches!(Cli::try_parse_from(["mesh", "ipv6", "on"]).unwrap().cmd, Cmd::Ipv6 { cmd: Ipv6Cmd::On }));
+        assert!(matches!(Cli::try_parse_from(["mesh", "ipv6", "off"]).unwrap().cmd, Cmd::Ipv6 { cmd: Ipv6Cmd::Off }));
+        assert!(matches!(Cli::try_parse_from(["mesh", "ipv6", "status"]).unwrap().cmd, Cmd::Ipv6 { cmd: Ipv6Cmd::Status { json: false } }));
+        match Cli::try_parse_from(["mesh", "exit", "offer", "on", "--no-v6"]).unwrap().cmd {
+            Cmd::Exit { cmd: ExitCmd::Offer { state, v6, no_v6, .. } } => assert_eq!((state.as_str(), v6, no_v6), ("on", false, true)),
+            _ => panic!("exit offer attendu"),
+        }
+        match Cli::try_parse_from(["mesh", "exit", "offer", "on", "--v6"]).unwrap().cmd {
+            Cmd::Exit { cmd: ExitCmd::Offer { state, v6, no_v6, .. } } => assert_eq!((state.as_str(), v6, no_v6), ("on", true, false)),
+            _ => panic!("exit offer attendu"),
+        }
+        assert!(Cli::try_parse_from(["mesh", "exit", "offer", "on", "--v6", "--no-v6"]).is_err());
+    }
+
+    #[test]
     fn statut_dns() {
         let mut st = mesh_dataplane::Status { node_name: "Latitude7330".into(), ..Default::default() };
         assert!(format_dns_status(&st).contains("désactivé"));
@@ -2108,5 +2346,34 @@ mod federation_tests {
         let one = Response { ok: true, meshes: Some(vec![info("maison")]), ..Default::default() };
         assert!(reject_ambiguous(&one).is_ok());
         assert!(reject_ambiguous(&Response::ok()).is_ok());
+    }
+
+    #[test]
+    fn cli_tag_frost_recover_et_migration_meshes() {
+        let mut m = info("atelier");
+        assert!(!format_mesh_line(&m).contains("[migration :"));
+        m.migration = Some("vers maison (joined)".into());
+        assert!(format_mesh_line(&m).contains("running [migration : vers maison (joined)]"));
+
+        match Cli::try_parse_from(["mesh", "tag", "portable", "Serveur_1", "--remove"]).unwrap().cmd {
+            Cmd::Tag { target, tag, remove } => assert_eq!((target.as_str(), tag.as_str(), remove), ("portable", "Serveur_1", true)),
+            _ => panic!("Cmd::Tag attendu"),
+        }
+        assert!(matches!(
+            Cli::try_parse_from(["mesh", "frost", "dkg", "--out-dir", "/tmp"]).unwrap().cmd,
+            Cmd::Frost { cmd: FrostCmd::Dkg { out_dir: Some(_) } }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["mesh", "frost", "backup-share", "--share1", "a.toml", "--share2", "b.toml", "--id", "4", "--out", "c.toml"]).unwrap().cmd,
+            Cmd::Frost { cmd: FrostCmd::BackupShare { id: 4, .. } }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["mesh", "frost", "status"]).unwrap().cmd,
+            Cmd::Frost { cmd: FrostCmd::Status }
+        ));
+        match Cli::try_parse_from(["mesh", "recover", "--with-shares", "p4.toml", "p5.toml"]).unwrap().cmd {
+            Cmd::Recover { with_shares } => assert_eq!(with_shares.len(), 2),
+            _ => panic!("Cmd::Recover attendu"),
+        }
     }
 }

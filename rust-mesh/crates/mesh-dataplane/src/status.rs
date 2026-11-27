@@ -55,6 +55,9 @@ pub struct Status {
     /// Ce nœud offre une sortie Internet (rôle `exit` + opt-in local, Contrats v12).
     #[serde(default)]
     pub exit_offering: bool,
+    /// Ce nœud offre aussi la sortie Internet en IPv6 (NAT66, Contrats v36).
+    #[serde(default)]
+    pub exit_offering_v6: bool,
     /// Capacités offertes par CE nœud (Contrats v28), propriétaire de son certificat.
     #[serde(default)]
     pub capabilities: Vec<String>,
@@ -92,6 +95,9 @@ pub struct Status {
     /// La route par défaut du système passe par le tunnel (sortie joignable, ou kill switch).
     #[serde(default)]
     pub exit_route_on: bool,
+    /// La route par défaut IPv6 passe actuellement par le tunnel vers une sortie IPv6.
+    #[serde(default)]
+    pub exit_route_v6: bool,
     #[serde(default)]
     pub exit_kill_switch: bool,
     #[serde(default)]
@@ -148,6 +154,9 @@ pub struct ExitNodeStatus {
     pub rtt_ms: Option<u32>,
     pub last_handshake_secs: Option<u64>,
     pub dns: Option<std::net::IpAddr>,
+    /// La sortie annonce relayer aussi l'IPv6 vers Internet (NAT66, Contrats v36).
+    #[serde(default)]
+    pub v6: bool,
     /// Dans le choix de ce client (nom retenu, ou toutes les sorties).
     pub selected: bool,
     /// Porte actuellement la route par défaut (élue, ou en ligne en répartition).

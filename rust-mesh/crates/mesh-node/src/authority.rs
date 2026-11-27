@@ -95,6 +95,13 @@ pub enum AuthCmd {
     MigrationSet { order: Option<mesh_core::federation::MigrationOrder>, now: u64 },
     /// Rapport d'état d'un nœud pendant la migration, signé par le nœud (Contrats v35).
     MigrationReport { signed: Box<mesh_core::federation::SignedMigrationReport>, now: u64 },
+    /// Commande dont les signatures d'autorité (certificat, liste de révocation, contexte) ont été calculées par seuil
+    /// AVANT la proposition Raft (Contrats v13/v37) : chaque réplique applique la commande de façon déterministe sans
+    /// détenir la clé d'autorité complète.
+    PreSigned {
+        cmd: Box<AuthCmd>,
+        sigs: Vec<(Vec<u8>, mesh_core::Sig64)>,
+    },
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -185,13 +192,16 @@ pub fn has_backend(dir: &Path) -> bool {
 pub fn submit(dir: &Path, cmd: AuthCmd) -> Result<AuthReply, String> {
     let backend = BACKENDS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&canon(dir)).cloned());
     match backend {
-        Some(b) => b.submit(cmd),
+        Some(b) => {
+            let cmd = super::frost::presign_if_needed(dir, cmd)?;
+            b.submit(cmd)
+        }
         None => Ok(apply_cmd(dir, cmd)),
     }
 }
 
 /// Fichiers d'état de l'autorité, répliqués (instantané Raft, import).
-const STATE_FILES: [&str; 8] = [
+const STATE_FILES: [&str; 9] = [
     IPAM_FILE,
     REVOCATIONS_FILE,
     INVITES_FILE,
@@ -200,15 +210,21 @@ const STATE_FILES: [&str; 8] = [
     super::context::CONTEXT_FILE,
     super::context::CONTEXT_INFO_FILE,
     super::federation::FEDERATION_FILE,
+    super::frost::FROST_PUBLIC_FILE,
 ];
 
 /// Applique une commande à l'état local. Déterministe ; une erreur métier (nœud révoqué, invitation épuisée…) donne
 /// une réponse `error` sans modifier l'état.
 pub fn apply_cmd(dir: &Path, cmd: AuthCmd) -> AuthReply {
     let _g = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (cmd, presigned) = match cmd {
+        AuthCmd::PreSigned { cmd, sigs } => (*cmd, Some(sigs)),
+        other => (other, None),
+    };
+    let _presigned = presigned.map(super::frost::install_presigned);
     let now = match &cmd {
         AuthCmd::Admit { now, .. } | AuthCmd::Revoke { now, .. } | AuthCmd::Renew { now, .. } | AuthCmd::SetRole { now, .. } | AuthCmd::SetContext { now, .. } | AuthCmd::PruneRevoked { now, .. } | AuthCmd::FedAdd { now, .. } | AuthCmd::FedRevoke { now, .. } | AuthCmd::MigrationSet { now, .. } | AuthCmd::MigrationReport { now, .. } => Some(*now),
-        AuthCmd::Files { .. } | AuthCmd::Ext { .. } => None,
+        AuthCmd::Files { .. } | AuthCmd::Ext { .. } | AuthCmd::PreSigned { .. } => None,
     };
     let reply = apply_inner(dir, cmd);
     // Le contexte du mesh suit chaque changement d'état (Contrats v13) ; une erreur ici n'invalide pas la commande.
@@ -223,6 +239,10 @@ pub fn apply_cmd(dir: &Path, cmd: AuthCmd) -> AuthReply {
 
 fn apply_inner(dir: &Path, cmd: AuthCmd) -> AuthReply {
     match cmd {
+        AuthCmd::PreSigned { cmd, sigs } => {
+            let _presigned = super::frost::install_presigned(sigs);
+            apply_inner(dir, *cmd)
+        }
         AuthCmd::SetContext { voters, entry_points, now: _ } => {
             let info = super::context::ContextInfo { voters, entry_points };
             match super::write_toml(&dir.join(super::context::CONTEXT_INFO_FILE), &info) {

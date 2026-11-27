@@ -371,6 +371,7 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
             interface: e.interface.or_else(mesh_platform::default_interface_name),
             state: st.state.clone(),
             status: Some(st),
+            migration: mesh_node::migration_summary(&self.dir),
         })
     }
 
@@ -440,7 +441,12 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
         if exit_offer.is_some() && !mesh_platform::exit_supported() {
             warn!("offre de sortie ignorée : non prise en charge sur cet OS (Linux seulement)");
         }
-        let exit_offer = exit_offer.filter(|_| mesh_platform::exit_supported());
+        let mut exit_offer = exit_offer.filter(|_| mesh_platform::exit_supported());
+        if !ipv6_ok
+            && let Some(o) = exit_offer.as_mut()
+        {
+            o.v6 = false;
+        }
         let fwd = if cert.routes.is_empty() && exit_offer.is_none() {
             None
         } else {
@@ -449,7 +455,7 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
         let mut cfg = node.engine_config(Some(mesh_node::status_file(&self.dir)));
         cfg.ipv6 = ipv6_ok;
         cfg.exit_offer = exit_offer.clone();
-        if cfg.exit.node.is_some() && !mesh_platform::exit_supported() {
+        if cfg.exit.node.is_some() && !mesh_platform::exit_client_supported() {
             warn!("sortie Internet choisie mais non prise en charge sur cet OS : ignorée");
             cfg.exit.node = None;
         }
@@ -1062,8 +1068,8 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
                     Ok(Response::ok())
                 }
                 Request::ExitUse { target } => {
-                    if !mesh_platform::exit_supported() {
-                        bail!("choisir une sortie Internet n'est pas pris en charge sur cet OS (Linux et Android seulement)");
+                    if !mesh_platform::exit_client_supported() {
+                        bail!("choisir une sortie Internet n'est pas pris en charge sur cet OS");
                     }
                     let off = matches!(target.trim().to_ascii_lowercase().as_str(), "off" | "none" | "aucune");
                     if !off && let Some(g) = &self.exit_guard && let Some(other) = g(&self.dir, false) {
@@ -1090,7 +1096,7 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
                     self.send_cmd(mesh_dataplane::EngineCmd::SetExit(sel)).await;
                     Ok(Response::ok())
                 }
-                Request::ExitOffer { on, dns } => {
+                Request::ExitOffer { on, dns, v6 } => {
                     if on {
                         if !mesh_platform::exit_supported() {
                             bail!("offrir une sortie Internet n'est pas pris en charge sur cet OS (Linux seulement)");
@@ -1106,7 +1112,18 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
                         Some(s) => Some(Some(s.parse::<std::net::IpAddr>().map_err(|_| anyhow::anyhow!("adresse DNS invalide : {s}"))?)),
                     };
                     mesh_node::set_exit_offer(&self.dir, on, dns)?;
+                    if let Some(v6) = v6 {
+                        mesh_node::set_exit_offer_v6(&self.dir, v6)?;
+                    }
                     // Le NAT et ip_forward sont posés au démarrage du moteur : on le redémarre s'il tourne.
+                    if self.is_running().await {
+                        self.stop().await;
+                        self.start().await?;
+                    }
+                    Ok(Response::ok())
+                }
+                Request::Ipv6 { on } => {
+                    mesh_node::set_ipv6(&self.dir, on)?;
                     if self.is_running().await {
                         self.stop().await;
                         self.start().await?;
@@ -1181,6 +1198,12 @@ fn shared_portal(&self, mesh_ip: Option<std::net::Ipv4Addr>) -> Option<Arc<mesh_
                     Ok(Response::ok())
                 }
                 Request::Grant { target, role, remove } => {
+                    let role = if mesh_core::is_tag(&role) {
+                        mesh_core::normalize_tag(&role)
+                            .ok_or_else(|| anyhow::anyhow!("étiquette invalide : « {role} » (1..=32 caractères parmi [a-z0-9_-])"))?
+                    } else {
+                        role
+                    };
                     let rec = mesh_node::set_role(&self.dir, &target, &role, !remove)?;
                     info!(node = %rec.node_id.short(), %role, remove, "rôle modifié");
                     // Auto-attribution : le certificat local vient d'être ré-émis, le moteur le recharge tout de suite.

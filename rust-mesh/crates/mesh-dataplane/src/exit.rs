@@ -4,10 +4,10 @@
 //! - décision « le trafic Internet passe-t-il par la route système du tunnel ? » (kill switch, repli direct) ;
 //! - calcul des exclusions du réseau local (`allow_lan`) et du complémentaire pour Android < 13.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
-use ipnet::Ipv4Net;
+use ipnet::{Ipv4Net, Ipv6Net};
 use mesh_core::{MemberCert, NodeId};
 use mesh_proto::ExitOffer;
 
@@ -207,18 +207,21 @@ pub fn pick_flow(hash: u64, ids: impl Iterator<Item = NodeId>) -> Option<NodeId>
 pub struct ExitRouting {
     /// Route par défaut du système via l'interface du mesh.
     pub default_route: bool,
+    /// La sortie (ou au moins une sortie active) porte aussi l'IPv6 vers Internet (NAT66, Contrats v36) ;
+    /// faux : l'IPv6 Internet reste bloqué (`unreachable` sous Linux) quand `default_route` est vrai.
+    pub v6: bool,
     /// Résolveur DNS à utiliser à travers le tunnel (annoncé par la sortie).
     pub dns: Option<IpAddr>,
     pub allow_lan: bool,
 }
 
-/// Garde de rôle : l'offre n'est retenue que si le certificat vérifié a le rôle `exit` et si elle relaie l'IPv4.
+/// Garde de rôle : l'offre n'est retenue que si le certificat vérifié a le rôle `exit` et si elle relaie l'IPv4 ;
+/// l'IPv6 est retenu si la sortie l'offre (Contrats v36).
 pub fn accept_offer(cert: &MemberCert, offer: Option<&ExitOffer>) -> Option<ExitOffer> {
     let o = offer?;
     (cert.can_exit() && o.v4).then(|| ExitOffer {
         v4: true,
-        // Le plan de données ne porte pas IPv6 : on n'en tient pas compte.
-        v6: false,
+        v6: o.v6,
         dns: o.dns.filter(|ip| !ip.is_unspecified() && !ip.is_multicast()),
     })
 }
@@ -298,6 +301,47 @@ pub fn default_net() -> Ipv4Net {
     Ipv4Net::new(Ipv4Addr::UNSPECIFIED, 0).expect("0.0.0.0/0")
 }
 
+/// `::/0`.
+pub fn default_net6() -> Ipv6Net {
+    Ipv6Net::new(Ipv6Addr::UNSPECIFIED, 0).expect("::/0")
+}
+
+/// Réseaux IPv6 qui restent hors du tunnel avec `allow_lan` : lien local, ULA, multicast.
+pub fn lan_ranges6() -> Vec<Ipv6Net> {
+    ["fe80::/10", "fc00::/7", "ff00::/8"]
+        .iter()
+        .filter_map(|s| s.parse().ok())
+        .collect()
+}
+
+/// Exclusions IPv6 du tunnel pour une sortie : les réseaux locaux si `allow_lan`, MOINS `keep` (ex. les préfixes ULA du
+/// mesh local et des meshes voisins fédérés).
+pub fn lan_exclusions6(allow_lan: bool, keep: &[Ipv6Net]) -> Vec<Ipv6Net> {
+    if !allow_lan {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for r in lan_ranges6() {
+        out.extend(subtract6(r, keep));
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn subtract6(net: Ipv6Net, holes: &[Ipv6Net]) -> Vec<Ipv6Net> {
+    if holes.iter().any(|h| h.contains(&net)) {
+        return Vec::new();
+    }
+    if !holes.iter().any(|h| net.contains(h)) {
+        return vec![net];
+    }
+    let Ok(mut halves) = net.subnets(net.prefix_len() + 1).map(|it| it.collect::<Vec<_>>()) else {
+        return vec![net];
+    };
+    halves.drain(..).flat_map(|h| subtract6(h, holes)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,8 +380,10 @@ mod tests {
         assert!(accept_offer(&cert(&["member"]), Some(&o)).is_none(), "sans rôle exit, l'annonce est ignorée");
         assert!(accept_offer(&cert(&["admin", "authority", "invite"]), Some(&o)).is_none());
         let ok = accept_offer(&cert(&["member", "exit"]), Some(&o)).unwrap();
-        assert!(ok.v4 && !ok.v6, "IPv6 jamais retenu");
+        assert!(ok.v4 && ok.v6, "IPv6 retenu s'il est offert");
         assert_eq!(ok.dns, Some("1.1.1.1".parse().unwrap()));
+        let v4_only = accept_offer(&cert(&["exit"]), Some(&ExitOffer { v4: true, v6: false, dns: None })).unwrap();
+        assert!(v4_only.v4 && !v4_only.v6, "IPv6 faux conservé");
         assert!(accept_offer(&cert(&["exit"]), None).is_none());
         assert!(accept_offer(&cert(&["exit"]), Some(&ExitOffer { v4: false, v6: false, dns: None })).is_none());
         assert_eq!(accept_offer(&cert(&["exit"]), Some(&offer(Some("0.0.0.0")))).unwrap().dns, None, "DNS invalide écarté");
@@ -377,6 +423,17 @@ mod tests {
         let ex = lan_exclusions(true, &[net("192.168.60.0/24")]);
         assert!(ex.iter().any(|n| n.contains(&"192.168.1.1".parse::<Ipv4Addr>().unwrap())));
         assert!(ex.iter().all(|n| !n.contains(&"192.168.60.7".parse::<Ipv4Addr>().unwrap())));
+    }
+
+    #[test]
+    fn exclusions_ipv6_du_reseau_local() {
+        assert!(lan_exclusions6(false, &[]).is_empty());
+        let ula: Ipv6Net = "fd12:3456:789a::/48".parse().unwrap();
+        let ex = lan_exclusions6(true, &[ula]);
+        assert!(!ex.contains(&"fc00::/7".parse::<Ipv6Net>().unwrap()), "fc00::/7 scindé autour du /48 ULA du mesh");
+        assert!(ex.iter().all(|n| !n.contains(&"fd12:3456:789a::1".parse::<Ipv6Addr>().unwrap())));
+        assert!(ex.iter().any(|n| n.contains(&"fd99::1".parse::<Ipv6Addr>().unwrap())));
+        assert!(ex.iter().any(|n| n.contains(&"fe80::1".parse::<Ipv6Addr>().unwrap())));
     }
 
     #[test]

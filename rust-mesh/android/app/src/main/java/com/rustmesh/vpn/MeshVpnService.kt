@@ -23,6 +23,7 @@ import java.net.InetAddress
 /** Service VPN au premier plan : établit le TUN et lance le moteur Rust. */
 class MeshVpnService : VpnService() {
     private var tun: ParcelFileDescriptor? = null
+    private var wifiLock: android.net.wifi.WifiManager.WifiLock? = null
     private val main = Handler(Looper.getMainLooper())
 
     /** Nombre de relevés consécutifs en désaccord avec la configuration appliquée (évite de reconstruire sur un battement). */
@@ -125,6 +126,21 @@ class MeshVpnService : VpnService() {
         }
         lastError = null
         running = true
+        if (Settings.wifiLowLatency(this)) {
+            runCatching {
+                val wm = applicationContext.getSystemService(android.net.wifi.WifiManager::class.java)
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm?.createWifiLock(mode, "rust-mesh:vpn")?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }.onFailure { Log.w(TAG, "WifiLock indisponible : ${it.message}") }
+        }
         TrafficMonitor.start(this)
         main.removeCallbacks(exitWatch)
         if (exit != null) main.postDelayed(exitWatch, EXIT_POLL_MS)
@@ -132,10 +148,10 @@ class MeshVpnService : VpnService() {
     }
 
     /**
-     * Sortie Internet : 0.0.0.0/0 dans le tunnel. Réseau local hors tunnel (`allowLan`) : `excludeRoute` dès Android 13,
-     * sinon routes complémentaires calculées côté Rust. `::/0` est capturé aussi : le plan de données ne porte pas
-     * IPv6, il est donc bloqué au lieu de sortir en clair. DNS : celui annoncé par la sortie, sinon un défaut joint
-     * à travers le tunnel.
+     * Sortie Internet : 0.0.0.0/0 et ::/0 dans le tunnel. Réseau local hors tunnel (`allowLan`) : `excludeRoute` dès Android 13,
+     * sinon routes complémentaires calculées côté Rust. `::/0` est capturé : le moteur Rust achemine les paquets IPv6 vers la sortie
+     * si elle supporte `v6` (NAT66, Contrats v36), ou les jette si elle est IPv4 seule. DNS : celui annoncé par la sortie, sinon un
+     * défaut joint à travers le tunnel.
      */
     private fun addExitRoutes(builder: Builder, exit: JSONObject, addDns: Boolean = true) {
         val exclude = strings(exit.optJSONArray("exclude"))
@@ -153,7 +169,18 @@ class MeshVpnService : VpnService() {
                 builder.addRoute(net, len)
             }
         }
-        if (exit.optBoolean("blockV6", true)) builder.addRoute("::", 0)
+        if (exit.optBoolean("blockV6", true)) {
+            builder.addRoute("::", 0)
+            val excludeV6 = strings(exit.optJSONArray("excludeV6"))
+            if (Build.VERSION.SDK_INT >= 33 && excludeV6.isNotEmpty()) {
+                for (e in excludeV6) {
+                    runCatching {
+                        val (net, len) = e.split("/").let { it[0] to it[1].toInt() }
+                        builder.excludeRoute(IpPrefix(InetAddress.getByName(net), len))
+                    }
+                }
+            }
+        }
         // Avec le DNS du mesh, le moteur relaie lui-même vers la DNS de la sortie (par le tunnel) : un seul serveur déclaré.
         if (addDns) {
             val dns = exitDns?.let { listOf(it) } ?: strings(exit.optJSONArray("dns"))
@@ -215,6 +242,8 @@ class MeshVpnService : VpnService() {
         main.removeCallbacks(exitWatch)
         TrafficMonitor.stop() // dernier relevé avant l'arrêt du moteur
         MeshBridge.nativeStop()
+        wifiLock?.let { runCatching { if (it.isHeld) it.release() } }
+        wifiLock = null
         tun?.let { runCatching { it.close() } } // fd déjà détaché : sans effet
         tun = null
         running = false

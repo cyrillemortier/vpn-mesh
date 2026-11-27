@@ -1566,3 +1566,78 @@ Septième étape de la fédération ([infra-0040](https://archi.priv.mortier.liv
 - Android reste mono-mesh (v31) : pas d'exécution de l'ordre ni de notification « Votre réseau migre vers X » ; limite assumée. macOS et Windows : même code, non essayés.
 - Un nœud antérieur à la v35 ignore l'ordre ; un contexte sans ordre se décode comme avant. Pas d'affichage de l'état de migration dans `mesh meshes` (journal du démon et `migration.toml` seulement).
 - Tests : `mesh-crypto` (`verify_migration_order` : échéance, accord absent, révoqué, pas encore valide, empreinte différente, lien sans empreinte, autre clé d'autorité, accord falsifié, mesh lui-même, échéance trop lointaine ; rapports : falsifié, autre clé, autre nœud, mauvaise autorité) ; `mesh-node::migration` (ordre diffusé dans le contexte et vérifié par un nœud, lancement refusé sans accord ou avec une autre empreinte, numéros non réutilisables, refus après révocation ou échéance, `allow_migration`, serveur et autorité, état remonté, rejeu, falsification, nœud révoqué) ; `mesh-daemon::fleet` (rejoint puis quitte, rejoint sans quitter, refus par configuration, adhésion échouée : l'ancien mesh est gardé ; adhésion simulée, sans moteur) ; `mesh-web` (campagne : bornes, usage par appareil, console de A et de B, rapports signés au portail public, refus 403).
+
+# Contrats v36 : IPv6 vers Internet par le nœud de sortie (NAT66), fédération IPv6 et client de sortie Windows/macOS
+
+Lève les limites de la v12 et de la v21 (`L9 suite`) : un nœud de sortie Internet relaie aussi le trafic IPv6 de ses clients (NAT66), y compris en répartition de charge et à travers un accord de fédération ; les préfixes ULA `/64` des meshes voisins fédérés sont routés dans le système ; les clients Windows et macOS peuvent choisir une sortie Internet ; la CLI offre `mesh ipv6 on|off|status`. Aucun changement de format incompatible : `ExitOffer.v6` existait dès la v12 (`serde(default)`), et les nouveaux champs de statut et d'IPC sont `serde(default)`.
+
+## A. Offre et annonce de sortie IPv6 (NAT66)
+
+- **Offre locale** (`mesh_node::LoadedNode::exit_offer`) : quand l'offre de sortie est activée (`exit_offer` / `MESH_EXIT_NODE=on`), `ExitOffer.v6` vaut désormais `true` par défaut dès que l'IPv6 du nœud est actif (`ipv6 = true` dans `node.toml`). Désactivable par `exit_v6 = false` dans `node.toml`, `MESH_EXIT_IPV6=on|off` (prioritaire), ou `mesh exit offer on --no-v6` (`--v6` pour réactiver ; IPC `Request::ExitOffer { on, dns, v6 }`). Si l'IPv6 de l'interface échoue au démarrage du démon (`!ipv6_ok`), le démon force `exit_offer.v6 = false`.
+- **Réception** (`mesh_dataplane::exit::accept_offer`) : retient `v6: o.v6` lorsque le certificat vérifié du pair porte le rôle `exit` et `o.v4` est vrai.
+- **NAT66 côté sortie (Linux)** (`mesh_platform::linux::enable_subnet_router`) : en mode `exit = true`, active en sus `/proc/sys/net/ipv6/conf/all/forwarding = 1` (tolérant si IPv6 absent ou `/proc/sys` en lecture seule : avertissement sans faire échouer l'IPv4 ; restauré au `Drop` de `ForwardingGuard`). La table nftables `table inet rust_mesh` (`iifname "<if>" oifname != "<if>" masquerade`) étant de famille `inet`, la règle unique assure à la fois le NAT44 et le NAT66 (masquerade de l'adresse ULA du client par l'IPv6 sortante du nœud de sortie).
+
+## B. Table de routage IPv6, répartition de flux et anti-usurpation
+
+- **Moteur (`RouteTable` et `DataTable`)** :
+  - Priorité 1 : adresse `/128` exacte d'un pair du mesh ou d'un pair fédéré (`v6: HashMap<Ipv6Addr, _>`).
+  - Garde ULA et adresses locales : toute destination appartenant au préfixe ULA `/48` du mesh local ou d'un mesh voisin fédéré (`v6_local`), ou non publique (`!fedlink::is_public_v6`), qui ne correspond pas à un pair `/128` connu est **abandonnée** (`None`), jamais envoyée vers la sortie Internet.
+  - Route par défaut `::/0` (`v6_default`) : portée par les sorties actives (`exit_active`) qui annoncent `v6: true` lorsque l'IPv6 local est actif. Avec plusieurs sorties IPv6 actives (`ExitMode::Balance`), `lookup6_flow` / `DataTable::lookup6_flow` (chemin rapide Linux compris) départage par le hachage 5-uplet IPv6 (`exit::flow_hash` + `exit::pick_flow`).
+- **Anti-usurpation IPv6 au retour (`WriteToTunnelV6`)** :
+  - Pair ordinaire (ou sortie IPv4 seule) : seule source admise `sip == peer_ip6`.
+  - Sortie IPv6 active (`v6_exit = true`) : accepte en outre les sources publiques (`fedlink::is_public_v6(sip)`) hors des préfixes ULA `v6_local` (une sortie ne peut jamais usurper l'adresse ULA d'un autre nœud du mesh).
+
+## C. Fédération IPv6 : sorties partagées et routes ULA des voisins
+
+- **Filtre de sortie partagée (`fedlink::Policy::denies`, `is_public_v6`)** : `is_public_v6` n'accepte que `2000::/3` hors documentation `2001:db8::/32`. Sur un nœud exportant ses sorties (`exit_ok` et `own_ip6.is_some()`), un paquet IPv6 d'un pair étranger vers une destination `is_public_v6` est autorisé ; toute destination dans `own_ula` autre que `own_ip6` (ou non publique) reste refusée. Un DNS IPv6 public annoncé par une sortie partagée est conservé.
+- **Routes système des meshes voisins (`RouteSink::set_routes6`)** : dès qu'au moins un pair étranger d'un mesh voisin est accepté et que l'IPv6 est actif, le moteur publie le sous-réseau `/64` ULA du voisin (`mesh_core::ipv6::mesh_subnet(&l.peer.ula_prefix)`) via `RouteSink::set_routes6` (`ip -6 route` dans la table 5274 sous Linux, `netsh interface ipv6` sous Windows, `route -n add -inet6` sous macOS), retiré à la coupure de l'accord ou à l'arrêt.
+
+## D. Routes système de sortie IPv6 et client de sortie Windows/macOS
+
+- **`ExitRouting.v6`** : vrai quand `default_route` est actif, l'IPv6 local est actif et au moins une sortie de `exit_active` annonce `v6: true`.
+- **Linux (`exit_route_cmds`, `exit_apply`)** : dans la table `5274`, pose `ip -6 route replace default dev <if> table 5274` si `v6` est vrai, ou `ip -6 route replace unreachable default table 5274` si `v6` est faux (bloque l'IPv6 Internet pour éviter toute fuite en clair quand la sortie est IPv4 seule ou en kill switch sans sortie IPv6). Bascule proprement lors d'un changement `prev.v6 != new.v6`.
+- **Android (`exit_json_with_v6`, `MeshVpnService.kt`)** : `exit` inclut `includeV6: ["::/0"]` et `excludeV6` (`exit::lan_exclusions6` : `fe80::/10`, `ff00::/8`, et `fc00::/7` scindé autour du `/48` ULA du mesh quand `allow_lan` est vrai, appliqué par `excludeRoute` sur Android 13+).
+- **Client de sortie Windows et macOS (`mesh_platform::exit_client_supported`, `ipv6::client_exit_cmds`)** : `mesh exit use` est désormais autorisé sous Windows et macOS (offrir une sortie reste réservé à Linux). Les routes par défaut recouvrent la passerelle sans la supprimer : `0.0.0.0/1` et `128.0.0.0/1` en IPv4, et `::/1` + `8000::/1` en IPv6 quand `v6` est vrai (`netsh interface ipv4/ipv6` avec `metric=0` sous Windows, `route -n add/delete -net/-inet6` sous macOS).
+
+## E. CLI `mesh ipv6` et affichage
+
+- **CLI** : `mesh ipv6 on|off|status [--json]` (IPC `Request::Ipv6 { on }`, persiste `ipv6` dans `node.toml` et redémarre le moteur) ; `mesh exit offer on|off [--dns IP] [--v6|--no-v6]`.
+- **Statut** : `Status.exit_offering_v6`, `Status.exit_route_v6`, `ExitNodeStatus.v6` (et `StatusDto` de `/api/status`) ; affichés dans `mesh status`, `mesh exit list`, `mesh exit status`, la page de statut, la console et Android.
+- **Tests** : `mesh-dataplane` (`exit::tests::exclusions_ipv6_du_reseau_local`, `routing::tests::sortie_ipv6_par_defaut_et_repartition_par_flux`, `fedlink::tests`, `state::tests::exit_ipv6_route_et_retour_internet`), `mesh-platform` (`linux::tests`, `ipv6::tests::commandes_route6_par_os`, `commandes_sortie_cliente_par_os`), `mesh-node` (`set_ipv6`, `set_exit_offer_v6`), `mesh-agent` (`cli_ipv6_et_exit_offer_v6`), `mesh-android` (`exit_json_with_v6`).
+
+# Contrats v37 : FROST 2 sur 3 branché à l'autorité, récupération par parts de secours, étiquettes par appareil, data plane multi-cœurs et optimisations Android
+
+Lève les limites de la v13 (`L1`), de la v16 (`N10`), de la v28 (`L2 F1`), de la v35 (`L3 F7`) et complète les optimisations Linux (`P1.3`) et Android (`N7`, `L4 S2`).
+
+## A. FROST 2 sur 3 branché à la signature de l'autorité et récupération (`L1`)
+
+- **Signature avant proposition Raft (`AuthCmd::PreSigned`, `mesh_node::frost`)** :
+  - Toute écriture d'autorité (`issue_cert`, `revoke_core`, `admit_core`, `renew_core`, `rebuild_context`, `prune_core`, `k8s::replace_by_name`) passe désormais par `frost::sign_*_with` -> `frost::sign_authority`.
+  - Lorsqu'un backend répliqué Raft et un signataire FROST (`set_frost_signer`, `authority/frost-share.toml`) sont actifs sans clé d'autorité complète sur disque, `authority::submit` pré-calcule sur le leader les signatures à seuil 2 sur 3 (`presign_cmd`) et propose `AuthCmd::PreSigned { cmd, sigs }` au journal Raft.
+  - À l'application (`apply_cmd`), chaque réplique vérifie les signatures pré-calculées contre `mesh.authority_key` et produit de façon déterministe exactement les mêmes `SignedCert`, `SignedRevocationList` et `SignedContext` sans détenir `authority/authority.key`.
+  - **Isolation des parts** : `authority/frost-public.toml` (`FrostPublicBundle`) figure dans `STATE_FILES` (instantané Raft), mais `authority/frost-share.toml` (`FrostShareBundle`, mode `0600`) n'y figure **jamais** : aucune réplique ni aucun instantané ne contient la clé d'autorité complète.
+- **DKG, parts de secours (RTS) et récupération après perte totale du quorum** :
+  - `mesh frost dkg [--out-dir <dossier>]` (`frost::init_frost_quorum`) : exécute un DKG 2 sur 3, écrit `authority/frost-public.toml` et les 3 parts de votants (`1..=3`), et supprime `authority/authority.key`.
+  - `mesh frost backup-share --share1 <f1> --share2 <f2> --id <4..> --out <fichier>` (`frost::issue_backup_share`) : émet une part de secours par partage réparable (`backup_deltas` → `backup_sigma` → `backup_share` + `with_backup`) sans jamais reconstituer la clé privée.
+  - `mesh frost status` : affiche le mode de signature de l'autorité (`frost` 2 sur 3 ou clé unique).
+  - `mesh recover --with-shares <part1.toml> <part2.toml>` (`frost::recover_with_shares`) : après perte totale des répliques en mémoire, reconstruit `authority/ipam.toml`, `revocations.toml`, `authority/federation.toml` et `authority/ctxinfo.toml` à partir du dernier `context.toml` signé porté par un appareil membre, vérifie que la clé de groupe des deux parts de secours correspond à `mesh.authority_key`, et signe un nouveau `SignedContext` de version `v + 1` avec les deux parts de secours seules — **aucun appareil déjà enrôlé n'a besoin de se réenrôler**.
+
+## B. Étiquettes (`tag:<nom>`) par appareil (`N10`)
+
+- **Format et stockage** (`mesh_core::{TAG_PREFIX, is_tag, normalize_tag}`, `MemberCert::{tags, has_tag}`) : portées dans `roles: Vec<String>` sous la forme `tag:<nom>` (`1..=32` caractères `[a-z0-9_-]`, normalisées en minuscules ; 100 % rétrocompatible avec CBOR, `ContextMember` et `Exports`).
+- **Attribution et héritage** : `mesh tag <nœud> <tag> [--remove]` (`mesh_node::set_tag`, répliqué par `AuthCmd::SetRole`, pris en compte au renouvellement du certificat) ; lors du remplacement d'un pod Kubernetes relancé (`k8s::replace_by_name`), ses étiquettes `tag:*` sont héritées comme ses rôles.
+- **Filtrage des capacités et fédération** : `services::peer_allowed` (SSH v29, écran v30), `mesh_web::files` (`files_allow` v28, pairs du mesh local uniquement) et `Exports::covers_node` (fédération v32/v33) acceptent toute entrée `tag:<nom>` (insensible à la casse).
+
+## C. Data plane Linux multi-cœurs (`P1.3`), reprise de téléchargement (`L2 F1`) et migration dans `mesh meshes` (`L3 F7`)
+
+- **Data plane Linux multi-cœurs (`mesh_dataplane::pump::linux`)** : `worker_count()` (`RUST_MESH_WORKERS` borné à `1..=16`, sinon parallélisme disponible borné à `1..=4`). Un lot mono-pair conserve le chemin direct zéro-copie dans `SendBatch` (aucun surcoût de latence) ; un lot visant au moins 2 pairs distincts avec `workers > 1` est partitionné par pair (`partition_by_peer`, ordre par pair préservé) et chiffré en parallèle par `CryptoPool` (`mesh-tx-w1..`).
+- **Reprise de téléchargement (`mesh_web::files_client::get_with_resume`)** : si `<dest>.part` existe (`offset > 0`), `get` envoie `Range: bytes=<offset>-`, reprend en mode `append` sur HTTP `206 Partial Content` (ou repart de 0 sur `200` / `416`), et conserve `<dest>.part` en cas de coupure après écriture (`done > 0`).
+- **État de migration dans `mesh meshes`** : `MeshInfo.migration` (`mesh_node::migration_summary`) remonte `"vers <mesh> (<état>)"` et `mesh meshes` affiche `[migration : …]`.
+
+## D. Android : faible latence en veille (`N7`), device flow OIDC (`L4 S2`), interrupteur IPv6 et diagnostic NAT
+
+- **Veille Wi-Fi (`N7`)** : `MeshVpnService` acquiert un `WifiLock` `WIFI_MODE_FULL_LOW_LATENCY` (API 29+, repli `WIFI_MODE_FULL_HIGH_PERF`) tant que le VPN tourne lorsque l'option « Wi-Fi faible latence en veille » (`Settings.wifiLowLatency`, défaut `true`) est activée.
+- **Device flow OIDC (`L4 S2`)** : `op_join_url` utilise `join_with_url_hooks` et expose `nativeJoinPrompt()` / `nativeJoinCancel()` ; `MainActivity` ouvre la fenêtre « Connexion Keycloak requise » (code utilisateur, bouton d'ouverture du navigateur, annulation).
+- **IPv6 et NAT** : interrupteur « IPv6 dans le mesh » dans les Paramètres (`nativeSetIpv6`) et affichage de `nat_type` / `public_endpoints` sur la carte principale.
+
+
