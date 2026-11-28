@@ -287,11 +287,45 @@ pub fn enable_subnet_router(
     let guard = ForwardingGuard { prev_ip_forward: prev, prev_ip6_forward };
     // en cas d'erreur nft, le guard est droppé et restaure ip_forward
     nft_apply(&nft_script(ifname, mesh_cidr, routes, exit))?;
+    // Docker et certains CNI positionnent la policy iptables FORWARD à DROP dans `table ip filter` / `table ip6 filter` :
+    // un `accept` dans `table inet rust_mesh` ne suffit pas si une autre table filtre le même hook avec DROP.
+    ensure_iptables_forward(ifname, true);
     Ok(guard)
+}
+
+fn ensure_iptables_forward(ifname: &str, add: bool) {
+    for bin in ["iptables", "ip6tables"] {
+        for dir in ["-i", "-o"] {
+            if add {
+                let present = Command::new(bin)
+                    .args(["-C", "FORWARD", dir, ifname, "-j", "ACCEPT"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if !present {
+                    let _ = Command::new(bin)
+                        .args(["-I", "FORWARD", "1", dir, ifname, "-j", "ACCEPT"])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            } else {
+                let _ = Command::new(bin)
+                    .args(["-D", "FORWARD", dir, ifname, "-j", "ACCEPT"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+    }
 }
 
 pub fn drop_guard(g: &mut ForwardingGuard) {
     let _ = run_cmd("nft", &["delete", "table", "inet", "rust_mesh"]);
+    if let Some(ifname) = interface_name() {
+        ensure_iptables_forward(&ifname, false);
+    }
     if let Some(prev) = g.prev_ip_forward.take()
         && let Err(e) = std::fs::write(IP_FORWARD, prev)
     {

@@ -2375,7 +2375,13 @@ impl State {
         let mut entries = Vec::new();
         for p in self.peers.values() {
             for n in &p.allowed {
-                entries.push((*n, p.node_id));
+                let skip_down = n.prefix_len() > 0
+                    && n.prefix_len() < 32
+                    && !p.up
+                    && self.peers.values().any(|q| q.up && q.allowed.contains(n));
+                if !skip_down {
+                    entries.push((*n, p.node_id));
+                }
             }
         }
         // Contrats v29/v30 : qui peut joindre les services protégés de ce nœud (SSH, écran) ; recalculé à chaque changement de pair ou de certificat.
@@ -2660,6 +2666,7 @@ impl State {
         let now = Instant::now();
         self.wg_rl.reset_count();
         self.relay_fallback(now);
+        let mut up_changed = false;
         for p in self.peers.values_mut() {
             let timer = p.shared.tunn().update_timers(out);
             match timer {
@@ -2690,12 +2697,16 @@ impl State {
             let c = p.is_connected(now);
             if c != p.up {
                 p.up = c;
+                up_changed = true;
                 if c {
                     info!(peer = %p.node_id.short(), name = %p.cert.name, "pair connecté");
                 } else {
                     info!(peer = %p.node_id.short(), name = %p.cert.name, "pair déconnecté");
                 }
             }
+        }
+        if up_changed {
+            self.refresh_routes();
         }
         if self.fed_recheck_at.is_some_and(|t| mesh_core::now_secs() >= t) {
             self.fed_refresh();

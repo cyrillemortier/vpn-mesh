@@ -10,6 +10,15 @@ Versions [semver](https://semver.org/lang/fr/) : un tag `vX.Y.Z` publie la relea
 
 ## Non publié
 
+## 0.10.4 — 2026-11-28
+
+- **Android : bandeau supérieur réservé à la barre d'état (`MainActivity.kt`, `FilesActivity.kt`)** :
+  - Avec `targetSdk = 35` (mode edge-to-edge imposé par Android 15+), la barre d'état système (batterie, 4G/réseau, heure, poinçon caméra) se superposait au bandeau supérieur et aux boutons `Connecter` / `Déconnecter` et `⚙`.
+  - Ajout d'une bande dédiée (`statusBarSpacer`, `statusBarHeight()` minimum `36 dp`, ajustée dynamiquement par `setOnApplyWindowInsetsListener` sur `WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout()`) et du mode d'icônes sombres `APPEARANCE_LIGHT_STATUS_BARS` en haut de l'écran, ainsi que d'une marge de barre de navigation en bas.
+- **Accès 4G → réseau interne (`*.priv.mortier.live`, `*.nuc.mortier.live`, `*.lab.mortier.live`, `192.168.60.0/24`) et routage multi-répliques** :
+  - `mesh_platform::linux::enable_subnet_router` insère désormais `iptables`/`ip6tables -I FORWARD 1 -i/-o <ifname> -j ACCEPT` (retirés dans `drop_guard`) en complément de `table inet rust_mesh` : sur un hôte où Docker positionne la politique `iptables FORWARD` à `DROP` (comme `gen8` qui héberge `rust-mesh-1`), le trafic relayé par le nœud de sortie ou le routeur de sous-réseau n'est plus jeté par `table ip filter`.
+  - `mesh_daemon` attribue `MESH_INIT_ROUTES` (`192.168.60.0/24`) à toutes les répliques de `MESH_RAFT_PEERS` (`rust-mesh-0`, `rust-mesh-1`, `rust-mesh-2`) lors de l'admission Kubernetes par jeton (`K8sPolicy.pod_routes`), et `State::refresh_routes` / `State::on_timer` basculent automatiquement une route de sous-réseau partagée sur les pairs connectés (`p.up`).
+
 ## 0.10.3 — 2026-11-28
 
 - **Correction de la collision `SO_MARK` (`0x5274` → `0x1274`) avec `KUBE-MARK-MASQ` (`0x4000`) dans Kubernetes** :

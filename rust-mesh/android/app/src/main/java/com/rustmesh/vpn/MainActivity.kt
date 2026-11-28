@@ -18,6 +18,8 @@ import android.text.InputType
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
+import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
@@ -105,6 +107,13 @@ class MainActivity : Activity() {
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
     private fun dpF(v: Float) = v * resources.displayMetrics.density
 
+    /** Hauteur minimale de la barre d'état système Android (batterie, réseau, heure, poinçon caméra). */
+    private fun statusBarHeight(): Int {
+        val id = resources.getIdentifier("status_bar_height", "dimen", "android")
+        val h = if (id > 0) resources.getDimensionPixelSize(id) else 0
+        return maxOf(h, dp(36))
+    }
+
     /** Logo Tailscale à 9 points (grille 3×3). */
     private inner class TailscaleDotsView : View(this) {
         private val darkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor(COL_TEXT) }
@@ -134,6 +143,12 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.statusBarColor = Color.parseColor(COL_SURFACE)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.insetsController?.setSystemBarsAppearance(
+                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS,
+                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+            )
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             @Suppress("DEPRECATION")
             window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
@@ -144,12 +159,18 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.parseColor(COL_BG))
         }
 
+        // Bande réservée à la barre d'état Android (évite tout chevauchement avec Batterie / 4G / Heure en edge-to-edge SDK 35)
+        val statusBarSpacer = View(this).apply {
+            setBackgroundColor(Color.parseColor(COL_SURFACE))
+        }
+        pageRoot.addView(statusBarSpacer, LinearLayout.LayoutParams(-1, statusBarHeight()))
+
         // ------------------------------------------------------------------ 1. Barre supérieure style Tailscale
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(Color.parseColor(COL_SURFACE))
-            setPadding(dp(16), dp(12), dp(16), dp(12))
+            setPadding(dp(16), dp(10), dp(16), dp(12))
         }
         topBar.addView(TailscaleDotsView(), LinearLayout.LayoutParams(dp(18), dp(18)).apply { rightMargin = dp(10) })
 
@@ -502,7 +523,31 @@ class MainActivity : Activity() {
             addView(contentRoot)
         }, LinearLayout.LayoutParams(-1, 0, 1f))
 
+        pageRoot.setOnApplyWindowInsetsListener { _, insets ->
+            val topInset = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                insets.getInsets(WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout()).top
+            } else {
+                @Suppress("DEPRECATION")
+                insets.systemWindowInsetTop
+            }
+            val bottomInset = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                insets.getInsets(WindowInsets.Type.navigationBars()).bottom
+            } else {
+                @Suppress("DEPRECATION")
+                insets.systemWindowInsetBottom
+            }
+            val desiredTop = maxOf(topInset, statusBarHeight())
+            val lp = statusBarSpacer.layoutParams
+            if (lp != null && lp.height != desiredTop) {
+                lp.height = desiredTop
+                statusBarSpacer.layoutParams = lp
+            }
+            contentRoot.setPadding(dp(16), dp(18), dp(16), maxOf(bottomInset, dp(16)) + dp(20))
+            insets
+        }
+
         setContentView(pageRoot)
+        pageRoot.requestApplyInsets()
         switchTab(TAB_MACHINES)
 
         if (Build.VERSION.SDK_INT >= 33) {
