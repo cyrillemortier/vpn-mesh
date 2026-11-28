@@ -132,6 +132,11 @@ struct AndroidRoutes {
 
 impl mesh_dataplane::RouteSink for AndroidRoutes {
     fn set_routes(&self, routes: &[ipnet::Ipv4Net]) {
+        if routes.is_empty() {
+            // `State::shutdown` appelle `set_routes(&[])` lors de `stopMesh()` juste avant que `startMesh()`
+            // ne relise `peer_routes_of` pour reconstruire le `VpnService` : ne pas effacer les routes apprises.
+            return;
+        }
         let mut v: Vec<ipnet::Ipv4Net> = routes.to_vec();
         v.sort();
         v.dedup();
@@ -1770,6 +1775,8 @@ mod tests {
         mesh_node::join(&b, &tok).unwrap();
         let sink = AndroidRoutes { dir: b.clone() };
         sink.set_routes(&["192.168.60.0/24".parse().unwrap()]);
+        // State::shutdown appelle set_routes(&[]) lors de stopMesh() juste avant startMesh() : les routes apprises doivent survivre
+        sink.set_routes(&[]);
         // Sans sortie : 192.168.60.0/24 est ajoutée aux routes du VpnService
         let cfg = j(op_config(&b).unwrap());
         let rts: Vec<String> = cfg["routes"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();
