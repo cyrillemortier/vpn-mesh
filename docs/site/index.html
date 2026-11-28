@@ -1,0 +1,1049 @@
+<!DOCTYPE html>
+<html lang="fr" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>vpn-mesh (rust-mesh) — VPN Mesh Pair-à-Pair en Rust, Raft &amp; FROST 2/3</title>
+  <meta name="description" content="VPN mesh pair-à-pair auto-hébergé écrit en Rust : WireGuard userspace (boringtun), autorité répliquée Raft en mémoire + signatures à seuil FROST 2-sur-3, perçage direct IPv6 en 4G et relais WSS sans aucun port ouvert." />
+  <style>
+    :root {
+      --bg: #F9F9F8;
+      --bg-surface: #FFFFFF;
+      --bg-subtle: #F2F1EE;
+      --bg-code: #18181B;
+      --text: #1F1E1D;
+      --text-muted: #6F6D6A;
+      --border: #E4E2DD;
+      --primary: #3B5CCC;
+      --primary-hover: #2E4BB5;
+      --primary-soft: rgba(59, 92, 204, 0.1);
+      --green: #15B077;
+      --green-soft: rgba(21, 176, 119, 0.12);
+      --amber: #D97706;
+      --amber-soft: rgba(217, 119, 6, 0.12);
+      --purple: #7C3AED;
+      --purple-soft: rgba(124, 58, 237, 0.12);
+      --shadow: 0 2px 8px rgba(24, 24, 27, 0.05), 0 1px 2px rgba(24, 24, 27, 0.04);
+      --radius: 12px;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      --font-mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    [data-theme="dark"] {
+      --bg: #0F1115;
+      --bg-surface: #171A21;
+      --bg-subtle: #1F232D;
+      --bg-code: #0B0D11;
+      --text: #F3F4F6;
+      --text-muted: #9CA3AF;
+      --border: #2A2F3D;
+      --primary: #5B7CFA;
+      --primary-hover: #748FFC;
+      --primary-soft: rgba(91, 124, 250, 0.16);
+      --green: #20C997;
+      --green-soft: rgba(32, 201, 151, 0.15);
+      --amber: #F59E0B;
+      --amber-soft: rgba(245, 158, 11, 0.15);
+      --purple: #A78BFA;
+      --purple-soft: rgba(167, 139, 250, 0.15);
+      --shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html {
+      scroll-behavior: smooth;
+    }
+
+    body {
+      font-family: var(--font-sans);
+      background-color: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+      transition: background-color 0.2s ease, color 0.2s ease;
+    }
+
+    a {
+      color: var(--primary);
+      text-decoration: none;
+    }
+
+    a:hover {
+      text-decoration: underline;
+    }
+
+    /* Navigation supérieure façon Tailscale Admin Console */
+    header.navbar {
+      position: sticky;
+      top: 0;
+      z-index: 100;
+      background: var(--bg-surface);
+      border-bottom: 1px solid var(--border);
+      backdrop-filter: blur(10px);
+    }
+
+    .nav-container {
+      max-width: 1200px;
+      margin: 0 auto;
+      padding: 0.85rem 1.5rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+      font-weight: 700;
+      font-size: 1.1rem;
+      color: var(--text);
+      text-decoration: none;
+    }
+
+    .brand:hover {
+      text-decoration: none;
+    }
+
+    .dots-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 5px);
+      gap: 3px;
+    }
+
+    .dots-grid span {
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      background-color: var(--primary);
+      display: block;
+    }
+
+    .dots-grid span:nth-child(2),
+    .dots-grid span:nth-child(4),
+    .dots-grid span:nth-child(9) {
+      opacity: 0.35;
+    }
+
+    .badge-status {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      font-size: 0.78rem;
+      font-weight: 600;
+      padding: 0.2rem 0.6rem;
+      border-radius: 999px;
+      background: var(--green-soft);
+      color: var(--green);
+    }
+
+    .badge-status::before {
+      content: "";
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--green);
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 1.25rem;
+      font-size: 0.92rem;
+      font-weight: 500;
+      flex-wrap: wrap;
+    }
+
+    .nav-links a {
+      color: var(--text-muted);
+      transition: color 0.15s ease;
+    }
+
+    .nav-links a:hover {
+      color: var(--text);
+      text-decoration: none;
+    }
+
+    .nav-actions {
+      display: flex;
+      align-items: center;
+      gap: 0.6rem;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      font-size: 0.88rem;
+      font-weight: 600;
+      padding: 0.5rem 0.95rem;
+      border-radius: 8px;
+      border: 1px solid transparent;
+      cursor: pointer;
+      transition: all 0.15s ease;
+      text-decoration: none;
+    }
+
+    .btn:hover {
+      text-decoration: none;
+    }
+
+    .btn-primary {
+      background: var(--primary);
+      color: #FFFFFF;
+    }
+
+    .btn-primary:hover {
+      background: var(--primary-hover);
+    }
+
+    .btn-outline {
+      background: var(--bg-surface);
+      color: var(--text);
+      border-color: var(--border);
+    }
+
+    .btn-outline:hover {
+      background: var(--bg-subtle);
+    }
+
+    .theme-btn {
+      background: var(--bg-subtle);
+      color: var(--text);
+      border: 1px solid var(--border);
+      padding: 0.45rem 0.7rem;
+      border-radius: 8px;
+      cursor: pointer;
+      font-size: 0.85rem;
+      font-weight: 600;
+    }
+
+    main {
+      max-width: 1200px;
+      margin: 0 auto;
+      padding: 2.5rem 1.5rem 4rem;
+    }
+
+    /* Hero section */
+    .hero {
+      padding: 2rem 0 2.75rem;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .hero-eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+      font-size: 0.82rem;
+      font-weight: 600;
+      padding: 0.3rem 0.75rem;
+      border-radius: 999px;
+      background: var(--primary-soft);
+      color: var(--primary);
+      margin-bottom: 1rem;
+    }
+
+    .hero h1 {
+      font-size: clamp(2rem, 4vw, 3.1rem);
+      line-height: 1.15;
+      letter-spacing: -0.025em;
+      margin-bottom: 1rem;
+      max-width: 880px;
+    }
+
+    .hero p.lead {
+      font-size: 1.12rem;
+      color: var(--text-muted);
+      max-width: 820px;
+      margin-bottom: 1.75rem;
+    }
+
+    .hero-cta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.85rem;
+      margin-bottom: 2.25rem;
+    }
+
+    /* Metrics row */
+    .metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 1rem;
+    }
+
+    .metric-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1.15rem 1.25rem;
+      box-shadow: var(--shadow);
+    }
+
+    .metric-value {
+      font-size: 1.65rem;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      color: var(--text);
+      display: flex;
+      align-items: baseline;
+      gap: 0.4rem;
+    }
+
+    .metric-label {
+      font-size: 0.85rem;
+      color: var(--text-muted);
+      margin-top: 0.25rem;
+    }
+
+    /* Section headers */
+    section {
+      padding-top: 3.25rem;
+    }
+
+    .section-header {
+      margin-bottom: 1.5rem;
+    }
+
+    .section-tag {
+      font-size: 0.78rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--primary);
+      margin-bottom: 0.35rem;
+    }
+
+    .section-header h2 {
+      font-size: 1.75rem;
+      letter-spacing: -0.02em;
+      margin-bottom: 0.4rem;
+    }
+
+    .section-header p {
+      color: var(--text-muted);
+      max-width: 760px;
+    }
+
+    /* Téléchargements directs */
+    .downloads-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 1.1rem;
+    }
+
+    .dl-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1.35rem;
+      box-shadow: var(--shadow);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 1rem;
+    }
+
+    .dl-card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+    }
+
+    .dl-os {
+      font-size: 1.1rem;
+      font-weight: 700;
+    }
+
+    .pill {
+      font-size: 0.74rem;
+      font-weight: 600;
+      padding: 0.18rem 0.55rem;
+      border-radius: 6px;
+      background: var(--bg-subtle);
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+    }
+
+    .pill-green {
+      background: var(--green-soft);
+      color: var(--green);
+    }
+
+    .pill-blue {
+      background: var(--primary-soft);
+      color: var(--primary);
+    }
+
+    .pill-purple {
+      background: var(--purple-soft);
+      color: var(--purple);
+    }
+
+    .pill-amber {
+      background: var(--amber-soft);
+      color: var(--amber);
+    }
+
+    .dl-desc {
+      font-size: 0.9rem;
+      color: var(--text-muted);
+    }
+
+    .dl-links {
+      display: flex;
+      flex-direction: column;
+      gap: 0.5rem;
+    }
+
+    .dl-links .btn {
+      justify-content: space-between;
+      width: 100%;
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+    }
+
+    /* Aperçu Console style Tailscale */
+    .console-preview {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      overflow: hidden;
+      margin-top: 1.5rem;
+    }
+
+    .console-topbar {
+      padding: 0.9rem 1.25rem;
+      background: var(--bg-subtle);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+    }
+
+    .console-title {
+      display: flex;
+      align-items: center;
+      gap: 0.65rem;
+      font-weight: 700;
+      font-size: 0.95rem;
+    }
+
+    .console-table-wrap {
+      overflow-x: auto;
+    }
+
+    table.machines-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.88rem;
+      text-align: left;
+    }
+
+    table.machines-table th {
+      padding: 0.75rem 1.25rem;
+      font-size: 0.73rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+      border-bottom: 1px solid var(--border);
+      background: var(--bg-surface);
+    }
+
+    table.machines-table td {
+      padding: 0.9rem 1.25rem;
+      border-bottom: 1px solid var(--border);
+      vertical-align: middle;
+    }
+
+    table.machines-table tr:last-child td {
+      border-bottom: none;
+    }
+
+    .machine-name {
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+
+    .dot-online {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--green);
+      display: inline-block;
+    }
+
+    .tag-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.35rem;
+      margin-top: 0.3rem;
+    }
+
+    .mono-addr {
+      font-family: var(--font-mono);
+      font-size: 0.82rem;
+    }
+
+    /* Architecture cards */
+    .arch-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(330px, 1fr));
+      gap: 1.25rem;
+    }
+
+    .arch-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1.5rem;
+      box-shadow: var(--shadow);
+    }
+
+    .arch-card h3 {
+      font-size: 1.15rem;
+      margin-bottom: 0.6rem;
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+
+    .arch-card p {
+      font-size: 0.92rem;
+      color: var(--text-muted);
+      margin-bottom: 0.85rem;
+    }
+
+    .arch-card ul {
+      padding-left: 1.15rem;
+      font-size: 0.88rem;
+      color: var(--text-muted);
+    }
+
+    .arch-card li {
+      margin-bottom: 0.35rem;
+    }
+
+    .arch-card code {
+      font-family: var(--font-mono);
+      font-size: 0.82em;
+      background: var(--bg-subtle);
+      padding: 0.12rem 0.38rem;
+      border-radius: 4px;
+      color: var(--text);
+    }
+
+    /* Schéma d'architecture */
+    .diagram-box {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1.5rem;
+      box-shadow: var(--shadow);
+      margin-bottom: 1.5rem;
+      overflow-x: auto;
+    }
+
+    pre.code-block {
+      background: var(--bg-code);
+      color: #E4E4E7;
+      font-family: var(--font-mono);
+      font-size: 0.84rem;
+      padding: 1.25rem;
+      border-radius: 10px;
+      overflow-x: auto;
+      line-height: 1.55;
+      border: 1px solid var(--border);
+    }
+
+    .code-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+      gap: 1.25rem;
+    }
+
+    .code-card h3 {
+      font-size: 1rem;
+      margin-bottom: 0.5rem;
+    }
+
+    footer {
+      margin-top: 4rem;
+      padding-top: 2rem;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 1rem;
+      font-size: 0.88rem;
+      color: var(--text-muted);
+    }
+
+    @media (max-width: 720px) {
+      .nav-links {
+        display: none;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header class="navbar">
+    <div class="nav-container">
+      <a href="#" class="brand">
+        <div class="dots-grid" aria-hidden="true">
+          <span></span><span></span><span></span>
+          <span></span><span></span><span></span>
+          <span></span><span></span><span></span>
+        </div>
+        <span>vpn-mesh <small style="font-weight:500;color:var(--text-muted)">/ rust-mesh</small></span>
+        <span class="badge-status" id="release-badge">v0.10.4</span>
+      </a>
+
+      <nav class="nav-links">
+        <a href="#telechargements">Téléchargements</a>
+        <a href="#architecture">Architecture</a>
+        <a href="#raft-frost">Raft &amp; FROST 2/3</a>
+        <a href="#console">Console &amp; Android</a>
+        <a href="#federation">Fédération</a>
+        <a href="#demarrage">Démarrage rapide</a>
+      </nav>
+
+      <div class="nav-actions">
+        <button class="theme-btn" id="theme-toggle" type="button" aria-label="Basculer le thème clair ou sombre">
+          🌙 / ☀️
+        </button>
+        <a class="btn btn-outline" href="https://github.com/cyrillemortier/vpn-mesh" target="_blank" rel="noopener">
+          GitHub
+        </a>
+        <a class="btn btn-primary" href="https://github.com/cyrillemortier/vpn-mesh/releases/latest" target="_blank" rel="noopener">
+          Dernière Release ▾
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- Hero -->
+    <div class="hero">
+      <div class="hero-eyebrow">
+        <span>Rust Edition 2024 · WireGuard Userspace · Zéro Port Ouvert</span>
+      </div>
+      <h1>VPN mesh pair-à-pair auto-hébergé, à autorité Raft en mémoire et signatures à seuil FROST 2-sur-3.</h1>
+      <p class="lead">
+        <strong>vpn-mesh</strong> (<code>rust-mesh</code>) connecte directement vos serveurs Kubernetes, postes Linux/Windows/macOS et appareils Android en 4G sans exposer aucun port sur Internet. Amorçage instantané par relais WebSocket aveugle (Cloudflare Tunnel), puis bascule automatique en <strong>UDP IPv6 direct (~32 ms en 4G)</strong>.
+      </p>
+      <div class="hero-cta">
+        <a class="btn btn-primary" id="btn-dl-apk" href="https://github.com/cyrillemortier/vpn-mesh/releases/latest/download/rust-mesh-v0.10.4-android.apk">
+          📱 Télécharger l'APK Android (v0.10.4)
+        </a>
+        <a class="btn btn-outline" href="#telechargements">
+          📦 Binaires Linux, Windows &amp; macOS
+        </a>
+        <a class="btn btn-outline" href="https://github.com/cyrillemortier/vpn-mesh/blob/main/rust-mesh/docs/CONTRACTS.md" target="_blank" rel="noopener">
+          📜 Contrats de protocole (v1 → v37)
+        </a>
+      </div>
+
+      <div class="metrics-grid">
+        <div class="metric-card">
+          <div class="metric-value">3,4 Gbit/s <span class="pill pill-green">95 % kernel</span></div>
+          <div class="metric-label">Data plane WireGuard <code>boringtun</code> multi-cœurs (<code>CryptoPool</code> + TSO/GSO/GRO)</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-value">~32 ms <span class="pill pill-blue">Direct IPv6 4G</span></div>
+          <div class="metric-label">Bascule automatique du relais WSS vers l'IPv6 GUA direct en moins de 10 s</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-value">FROST 2/3 <span class="pill pill-purple">Raft RAM</span></div>
+          <div class="metric-label">Autorité répliquée en mémoire sans aucune clé complète stockée sur disque</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-value">0 port ouvert <span class="pill pill-amber">UDP 51820</span></div>
+          <div class="metric-label">Enrôlement QR / lien et relais WSS via Cloudflare Tunnel, pare-feu en refus par défaut</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Téléchargements -->
+    <section id="telechargements">
+      <div class="section-header">
+        <div class="section-tag">Binaires &amp; Paquets</div>
+        <h2>Téléchargements directs — Release <span class="release-ver-text">v0.10.4</span></h2>
+        <p>Compilés et vérifiés automatiquement par GitHub Actions avec sommes de contrôle <code>SHA256SUMS</code>.</p>
+      </div>
+
+      <div class="downloads-grid">
+        <!-- Android -->
+        <div class="dl-card">
+          <div>
+            <div class="dl-card-head">
+              <span class="dl-os">🤖 Android (8.0+ / SDK 35)</span>
+              <span class="pill pill-green">APK signé</span>
+            </div>
+            <p class="dl-desc" style="margin-top:0.5rem">
+              Application native Kotlin + JNI Rust (<code>arm64-v8a</code>, <code>armeabi-v7a</code>, <code>x86_64</code>). Interface façon Tailscale, scan QR, App Links, Bluetooth LE, Exit Node et perçage direct IPv6 en 4G.
+            </p>
+          </div>
+          <div class="dl-links">
+            <a class="btn btn-primary dl-asset" data-asset="rust-mesh-v0.10.4-android.apk" href="https://github.com/cyrillemortier/vpn-mesh/releases/latest/download/rust-mesh-v0.10.4-android.apk">
+              <span>rust-mesh-v0.10.4-android.apk</span> <span>↓</span>
+            </a>
+          </div>
+        </div>
+
+        <!-- Linux -->
+        <div class="dl-card">
+          <div>
+            <div class="dl-card-head">
+              <span class="dl-os">🐧 Linux (x86_64 &amp; ARM64)</span>
+              <span class="pill pill-blue">systemd + CLI</span>
+            </div>
+            <p class="dl-desc" style="margin-top:0.5rem">
+              Binaire unique <code>mesh</code> (démon + CLI + serveur web/relais), service systemd <code>rust-mesh.service</code> et module Waybar/Polybar. Compatible PC, serveurs et Raspberry Pi 4/5.
+            </p>
+          </div>
+          <div class="dl-links">
+            <a class="btn btn-outline dl-asset" data-asset="mesh-linux-amd64" href="https://github.com/cyrillemortier/vpn-mesh/releases/latest/download/mesh-linux-amd64">
+              <span>mesh-linux-amd64 (binaire x86_64)</span> <span>↓</span>
+            </a>
+            <a class="btn btn-outline dl-asset" data-asset="rust-mesh-v0.10.4-linux-x86_64.tar.gz" href="https://github.com/cyrillemortier/vpn-mesh/releases/latest/download/rust-mesh-v0.10.4-linux-x86_64.tar.gz">
+              <span>rust-mesh-linux-x86_64.tar.gz</span> <span>↓</span>
+            </a>
+            <a class="btn btn-outline dl-asset" data-asset="rust-mesh-v0.10.4-linux-arm64.tar.gz" href="https://github.com/cyrillemortier/vpn-mesh/releases/latest/download/rust-mesh-v0.10.4-linux-arm64.tar.gz">
+              <span>rust-mesh-linux-arm64.tar.gz</span> <span>↓</span>
+            </a>
+          </div>
+        </div>
+
+        <!-- Windows -->
+        <div class="dl-card">
+          <div>
+            <div class="dl-card-head">
+              <span class="dl-os">🪟 Windows (x86_64)</span>
+              <span class="pill pill-purple">WinTun + Tray</span>
+            </div>
+            <p class="dl-desc" style="margin-top:0.5rem">
+              Inclut la CLI <code>mesh.exe</code>, le service Windows <code>mesh-service.exe</code>, l'icône de zone de notification <code>mesh-tray.exe</code> et le pilote signé <code>wintun.dll</code>.
+            </p>
+          </div>
+          <div class="dl-links">
+            <a class="btn btn-outline dl-asset" data-asset="mesh-windows-amd64.exe" href="https://github.com/cyrillemortier/vpn-mesh/releases/latest/download/mesh-windows-amd64.exe">
+              <span>mesh-windows-amd64.exe</span> <span>↓</span>
+            </a>
+            <a class="btn btn-outline dl-asset" data-asset="rust-mesh-v0.10.4-windows-x86_64.zip" href="https://github.com/cyrillemortier/vpn-mesh/releases/latest/download/rust-mesh-v0.10.4-windows-x86_64.zip">
+              <span>rust-mesh-windows-x86_64.zip</span> <span>↓</span>
+            </a>
+          </div>
+        </div>
+
+        <!-- macOS -->
+        <div class="dl-card">
+          <div>
+            <div class="dl-card-head">
+              <span class="dl-os">🍎 macOS (Apple Silicon &amp; Intel)</span>
+              <span class="pill pill-amber">Universal2 DMG</span>
+            </div>
+            <p class="dl-desc" style="margin-top:0.5rem">
+              Binaire natif Apple Silicon (<code>arm64</code>) et image disque universelle (<code>x86_64</code> + <code>arm64</code>) avec service <code>launchd</code> (<code>com.rustmesh.agent.plist</code>).
+            </p>
+          </div>
+          <div class="dl-links">
+            <a class="btn btn-outline dl-asset" data-asset="mesh-macos-arm64" href="https://github.com/cyrillemortier/vpn-mesh/releases/latest/download/mesh-macos-arm64">
+              <span>mesh-macos-arm64</span> <span>↓</span>
+            </a>
+            <a class="btn btn-outline dl-asset" data-asset="rust-mesh-v0.10.4-macos-universal.dmg" href="https://github.com/cyrillemortier/vpn-mesh/releases/latest/download/rust-mesh-v0.10.4-macos-universal.dmg">
+              <span>rust-mesh-macos-universal.dmg</span> <span>↓</span>
+            </a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Architecture -->
+    <section id="architecture">
+      <div class="section-header">
+        <div class="section-tag">Conception Technique</div>
+        <h2>Architecture du plan de données et du plan de contrôle</h2>
+        <p>Un seul port UDP (<code>51820</code>) multiplexe les trames WireGuard chiffrées et les messages de contrôle signés Ed25519 (préfixe <code>0xFF 'R' 'M' 0x01</code>) afin de partager le même trou NAT.</p>
+      </div>
+
+      <div class="diagram-box">
+        <pre class="code-block" style="margin:0;background:var(--bg-code)">
+┌───────────────────────────┐            1. Enrôlement / Relais WSS aveugle            ┌────────────────────────────────────────────┐
+│  Appareil Mobile Android  │ ◄═══════ Cloudflare Tunnel (wss://&lt;uuid&gt;/relay) ═══════► │   Cluster k3s — StatefulSet rust-mesh-0/1/2 │
+│  ou PC portable en 4G     │            (aucun port entrant ouvert sur la box)        │   • Quorum Raft en mémoire (3 votants)     │
+│                           │                                                          │   • Signatures à seuil FROST 2-sur-3       │
+│  • VpnService / tun0      │            2. Perçage coordonné UDP 51820 (&lt; 10 s)       │   • hostNetwork: true (GUA IPv6 SLAAC)     │
+│  • protect_fd(socket)     │ ◄═══════ Direct IPv6 [2a01:...]:51820 (~32 ms RTT) ════► │   • Sortie IPv4 + NAT66 IPv6 (FWMARK 0x1274)│
+│  • DNS 10.73.255.254      │            WireGuard boringtun + Hello Ed25519           │   • Routeur LAN 192.168.60.0/24 &amp; DNS      │
+└───────────────────────────┘                                                          └────────────────────────────────────────────┘</pre>
+      </div>
+
+      <div class="arch-grid">
+        <div class="arch-card">
+          <h3>⚡ WireGuard Userspace Multi-Cœurs</h3>
+          <p>Moteur commun aux 4 systèmes d'exploitation basé sur <code>boringtun 0.7</code> et <code>tun-rs 2.8</code>, optimisé sous Linux pour égaler l'implémentation noyau.</p>
+          <ul>
+            <li>Lectures/écritures vectorisées par lots (<code>recvmmsg</code> / <code>sendmmsg</code>) et déchargement matériel <strong>TSO / GSO / GRO</strong>.</li>
+            <li>Chiffrement parallèle multi-cœurs par pair (<code>CryptoPool</code>, <code>RUST_MESH_WORKERS</code>) avec chemin rapide mono-pair zéro-copie.</li>
+            <li>Marquage <code>SO_MARK = 0x1274</code> (bits 14..31 à zéro pour éviter toute collision avec <code>KUBE-MARK-MASQ 0x4000</code> de <code>kube-proxy</code>).</li>
+          </ul>
+        </div>
+
+        <div class="arch-card" id="raft-frost">
+          <h3>🔐 Autorité Raft en RAM &amp; FROST 2-sur-3</h3>
+          <p>Résilience maximale sans secret persistant sur les nœuds Kubernetes (conformément à l'ADR <code>infra-0039</code>).</p>
+          <ul>
+            <li><strong>Quorum Raft en mémoire</strong> (<code>openraft</code>, <code>MESH_RAFT_STORAGE=memory</code>) sur 3 pods <code>rust-mesh-0/1/2</code> admis par <code>TokenReview</code> Kubernetes.</li>
+            <li><strong>Signatures à seuil FROST 2-sur-3</strong> (<code>frost-ed25519</code>) : signature coordonnée <em>avant</em> proposition Raft (<code>AuthCmd::PreSigned</code>) — aucune réplique ne détient jamais la clé privée complète de l'autorité.</li>
+            <li><strong>Récupération après sinistre</strong> : parts de secours réparables RTS (<code>mesh frost backup-share</code>) et reconstruction complète de l'IPAM/CRL depuis le <code>context.toml</code> signé porté par chaque appareil (<code>mesh recover --with-shares</code>).</li>
+          </ul>
+        </div>
+
+        <div class="arch-card">
+          <h3>🛰️ Perçage Direct IPv6 4G &amp; Relais WSS</h3>
+          <p>Connectivité immédiate derrière CGNAT 4G ou pare-feu d'entreprise, suivie d'une bascule automatique en lien direct.</p>
+          <ul>
+            <li>Le relais WebSocket (<code>/relay</code>) est <strong>aveugle</strong> : il vérifie un défi signé par le certificat de membre (et la CRL) avant de commuter des trames WireGuard opaques.</li>
+            <li>Sondes UDP protégées (<code>protect_fd</code>) découvrant la véritable adresse IPv6 globale SLAAC de l'interface physique hors du tunnel <code>tun0</code>.</li>
+            <li>Filtrage strict des préfixes overlay (<code>10.73.0.0/16</code> et ULA <code>fd00::/8</code>) hors des candidats underlay et perçage simultané des pare-feu IPv6 stateful en quelques dizaines de millisecondes.</li>
+          </ul>
+        </div>
+
+        <div class="arch-card" id="federation">
+          <h3>🌐 Fédération Inter-Mesh &amp; Capacités</h3>
+          <p>Interconnexion souveraine entre plusieurs réseaux mesh indépendants sans autorité centrale commune (ADR <code>infra-0040</code>).</p>
+          <ul>
+            <li><strong>Multi-mesh</strong> sur un même appareil (<code>meshes/&lt;uuid&gt;/</code>, interfaces <code>mesh0</code>, <code>mesh1</code>…) et migration automatisée à chaud entre meshes.</li>
+            <li><strong>Accords CBOR co-signés</strong> (<code>FederationAgreement</code>) définissant finement les nœuds, sous-réseaux, étiquettes <code>tag:&lt;nom&gt;</code> et nœuds de sortie (<code>nom@mesh</code>) exportés.</li>
+            <li><strong>Services protégés intégrés</strong> : partage de fichiers pair-à-pair (HTTP 206 reprise <code>.part</code>), accès SSH (<code>mesh ssh</code>) et bureau à distance VNC/RDP (<code>mesh screen</code>) filtrés par <code>ServiceGuard</code>.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- Console & Android façon Tailscale -->
+    <section id="console">
+      <div class="section-header">
+        <div class="section-tag">Expérience Utilisateur</div>
+        <h2>Console d'Administration &amp; Application Android façon Tailscale</h2>
+        <p>La console d'administration web (strictement réservée au réseau local, protégée contre le CSRF et inaccessible depuis le tunnel public) ainsi que l'application Android adoptent l'ergonomie claire et structurée de Tailscale.</p>
+      </div>
+
+      <div class="console-preview">
+        <div class="console-topbar">
+          <div class="console-title">
+            <span class="dot-online"></span>
+            <span>Tailnet : <strong>homelab</strong> (<code>10.73.0.0/16</code> · <code>fd02:404c:5d2f::/48</code>)</span>
+          </div>
+          <div style="display:flex;gap:0.5rem;align-items:center">
+            <span class="pill pill-green">4 machines en ligne</span>
+            <span class="pill pill-blue">FROST 2/3 actif</span>
+          </div>
+        </div>
+        <div class="console-table-wrap">
+          <table class="machines-table">
+            <thead>
+              <tr>
+                <th>Machine</th>
+                <th>Addresses</th>
+                <th>Rôles &amp; Capacités</th>
+                <th>Version &amp; Chemin</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>
+                  <div class="machine-name"><span class="dot-online"></span> rust-mesh-0</div>
+                  <div class="tag-row">
+                    <span class="pill pill-purple">Authority (Leader)</span>
+                    <span class="pill pill-blue">Exit Node (IPv4 + NAT66)</span>
+                    <span class="pill">Subnets 192.168.60.0/24</span>
+                    <span class="pill">DNS *.priv.mortier.live</span>
+                  </div>
+                </td>
+                <td class="mono-addr">
+                  10.73.0.1<br />
+                  <span style="color:var(--text-muted)">fd02:404c:5d2f::a49:1</span>
+                </td>
+                <td>
+                  <span class="pill">tag:k3s</span>
+                  <span class="pill">Expiry disabled</span>
+                </td>
+                <td class="mono-addr">
+                  0.10.4 · <span style="color:var(--green)">Direct IPv6 (1 ms)</span>
+                </td>
+              </tr>
+              <tr>
+                <td>
+                  <div class="machine-name"><span class="dot-online"></span> rust-mesh-1</div>
+                  <div class="tag-row">
+                    <span class="pill pill-purple">Authority (Voter)</span>
+                    <span class="pill pill-blue">Exit Node</span>
+                    <span class="pill">Subnets 192.168.60.0/24</span>
+                  </div>
+                </td>
+                <td class="mono-addr">
+                  10.73.0.2<br />
+                  <span style="color:var(--text-muted)">fd02:404c:5d2f::a49:2</span>
+                </td>
+                <td>
+                  <span class="pill">tag:k3s</span>
+                  <span class="pill">Expiry disabled</span>
+                </td>
+                <td class="mono-addr">
+                  0.10.4 · <span style="color:var(--green)">Direct IPv4 (1 ms)</span>
+                </td>
+              </tr>
+              <tr>
+                <td>
+                  <div class="machine-name"><span class="dot-online"></span> OnePlus-LE2113</div>
+                  <div class="tag-row">
+                    <span class="pill">Android 15 (SDK 35)</span>
+                    <span class="pill">Invite</span>
+                    <span class="pill">WifiLock Low-Latency</span>
+                  </div>
+                </td>
+                <td class="mono-addr">
+                  10.73.0.3<br />
+                  <span style="color:var(--text-muted)">fd02:404c:5d2f::a49:3</span>
+                </td>
+                <td>
+                  <span class="pill">tag:mobile</span>
+                  <span class="pill">DNS partagé actif</span>
+                </td>
+                <td class="mono-addr">
+                  0.10.4 · <span style="color:var(--green)">Direct IPv6 4G (32 ms)</span>
+                </td>
+              </tr>
+              <tr>
+                <td>
+                  <div class="machine-name"><span class="dot-online"></span> latitude7330</div>
+                  <div class="tag-row">
+                    <span class="pill">Linux systemd</span>
+                    <span class="pill">SSH</span>
+                    <span class="pill">Files (HTTP 206)</span>
+                  </div>
+                </td>
+                <td class="mono-addr">
+                  10.73.0.5<br />
+                  <span style="color:var(--text-muted)">fd02:404c:5d2f::a49:5</span>
+                </td>
+                <td>
+                  <span class="pill">tag:workstation</span>
+                </td>
+                <td class="mono-addr">
+                  0.10.4 · <span style="color:var(--green)">Direct LAN (1 ms)</span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Démarrage rapide -->
+    <section id="demarrage">
+      <div class="section-header">
+        <div class="section-tag">Mise en Route</div>
+        <h2>Démarrage rapide en ligne de commande</h2>
+        <p>Une seule commande <code>mesh</code> permet de rejoindre un réseau, d'inspecter les pairs, d'activer un nœud de sortie double pile ou de gérer le quorum FROST.</p>
+      </div>
+
+      <div class="code-grid">
+        <div class="code-card">
+          <h3>1. Installer et rejoindre un mesh (Linux / macOS / Windows)</h3>
+          <pre class="code-block"># Télécharger le binaire Linux x86_64 de la dernière release
+curl -fsSL https://github.com/cyrillemortier/vpn-mesh/releases/latest/download/mesh-linux-amd64 \
+  -o /usr/local/bin/mesh &amp;&amp; chmod +x /usr/local/bin/mesh
+
+# Rejoindre le mesh via un lien d'invitation (LAN, IPv6 ou relais WSS)
+sudo mesh join "https://&lt;uuid&gt;.mortier.live/j/&lt;code&gt;#ak=&lt;pubkey&gt;"
+
+# Vérifier l'état des pairs, le type de NAT et les routes apprises
+mesh status</pre>
+        </div>
+
+        <div class="code-card">
+          <h3>2. Nœuds de sortie, étiquettes, FROST &amp; capacités</h3>
+          <pre class="code-block"># Utiliser un nœud de sortie (fixe, élection auto ou répartition par flux)
+mesh exit use auto
+mesh ipv6 on
+
+# Attribuer une étiquette et partager un dossier ou l'accès SSH
+mesh tag latitude7330 tag:workstation
+mesh share ssh on --allow tag:workstation
+mesh files get latitude7330:/rapport.pdf ./rapport.pdf
+
+# Vérifier le quorum à seuil FROST 2-sur-3
+mesh frost status</pre>
+        </div>
+      </div>
+    </section>
+
+    <footer>
+      <div>
+        <strong>vpn-mesh (rust-mesh)</strong> · Logiciel libre sous licence <a href="https://github.com/cyrillemortier/vpn-mesh/blob/main/LICENSE" target="_blank" rel="noopener">GPL-3.0-or-later</a> · Copyright © 2026 Cyrille Mortier
+      </div>
+      <div style="display:flex;gap:1.25rem">
+        <a href="https://github.com/cyrillemortier/vpn-mesh" target="_blank" rel="noopener">Dépôt GitHub</a>
+        <a href="https://github.com/cyrillemortier/vpn-mesh/releases" target="_blank" rel="noopener">Releases</a>
+        <a href="https://github.com/cyrillemortier/vpn-mesh/blob/main/CHANGELOG.md" target="_blank" rel="noopener">Changelog</a>
+        <a href="https://github.com/cyrillemortier/vpn-mesh/blob/main/SUIVI-AVANCEMENT.md" target="_blank" rel="noopener">Suivi d'avancement</a>
+      </div>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      // Gestion du thème clair / sombre
+      const root = document.documentElement;
+      const saved = localStorage.getItem("vpn-mesh-theme");
+      if (saved === "dark" || (!saved && window.matchMedia("(prefers-color-scheme: dark)").matches)) {
+        root.setAttribute("data-theme", "dark");
+      }
+      document.getElementById("theme-toggle").addEventListener("click", function () {
+        const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+        root.setAttribute("data-theme", next);
+        localStorage.setItem("vpn-mesh-theme", next);
+      });
+
+      // Synchronisation dynamique avec la dernière GitHub Release publiée
+      fetch("https://api.github.com/repos/cyrillemortier/vpn-mesh/releases/latest")
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (rel) {
+          if (!rel || !rel.tag_name) return;
+          const tag = rel.tag_name;
+          document.getElementById("release-badge").textContent = tag;
+          document.querySelectorAll(".release-ver-text").forEach(function (el) {
+            el.textContent = tag;
+          });
+          const apkBtn = document.getElementById("btn-dl-apk");
+          if (apkBtn) {
+            apkBtn.textContent = "📱 Télécharger l'APK Android (" + tag + ")";
+            apkBtn.href = "https://github.com/cyrillemortier/vpn-mesh/releases/download/" + tag + "/rust-mesh-" + tag + "-android.apk";
+          }
+          document.querySelectorAll(".dl-asset").forEach(function (a) {
+            const tpl = (a.getAttribute("data-asset") || "").replace("v0.10.4", tag);
+            a.href = "https://github.com/cyrillemortier/vpn-mesh/releases/download/" + tag + "/" + tpl;
+          });
+        })
+        .catch(function () {});
+    })();
+  </script>
+</body>
+</html>
