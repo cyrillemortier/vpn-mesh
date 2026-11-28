@@ -10,6 +10,14 @@ Versions [semver](https://semver.org/lang/fr/) : un tag `vX.Y.Z` publie la relea
 
 ## Non publié
 
+## 0.10.5 — 2026-11-28
+
+- **Android : correction du crash au démarrage sous Android 16 / OxygenOS (`MainActivity.kt`)** :
+  - L'accès à `window.insetsController` et `window.statusBarColor` dans `MainActivity.onCreate()` était exécuté avant `setContentView(pageRoot)`, provoquant un `NullPointerException` sur `DecorView.getWindowInsetsController()` sur OnePlus 9 (`LE2113`).
+  - Déplacement de la configuration `statusBarColor`, `insetsController?.setSystemBarsAppearance` et `decorView` juste après `setContentView(pageRoot)`.
+- **CI GitHub Actions, Release & site GitHub Pages (`.github/workflows/`, `docs/site/`)** :
+  - Correction de la référence `taiki-e/install-action@v2` (`tool: cargo-ndk`) dans `ci.yml` et `release.yml`, et activation de la publication `workflow_dispatch` sur `release.yml`.
+
 ## 0.10.4 — 2026-11-28
 
 - **Android : bandeau supérieur réservé à la barre d'état (`MainActivity.kt`, `FilesActivity.kt`)** :
