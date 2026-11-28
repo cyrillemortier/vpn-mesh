@@ -207,7 +207,9 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
-      - uses: taiki-e/install-action@cargo-ndk
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: "rust-mesh -> target"
@@ -273,7 +275,6 @@ jobs:
 
   publish:
     name: Publication GitHub Release
-    if: startsWith(github.ref, 'refs/tags/')
     needs: [version, linux-amd64, linux-arm64, windows, macos, android]
     runs-on: ubuntu-latest
     steps:
@@ -289,6 +290,7 @@ jobs:
       - name: Publication de la Release GitHub
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.version.outputs.tag }}
           name: "rust-mesh ${{ needs.version.outputs.tag }}"
           generate_release_notes: true
           files: artifacts/*
