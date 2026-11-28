@@ -319,6 +319,7 @@ impl State {
         let authority_cert = cfg.authority_cert;
         let signer = cfg.authority_signer.clone().unwrap_or_else(|| cfg.identity.clone());
         let ip6 = cfg.ipv6.then(|| mesh_core::ipv6::mesh_prefix(&cfg.mesh.mesh_id));
+        let local_eps = Self::filter_underlay_eps(local_eps, &cfg.mesh.address_space, ip6);
         let mut st = Self {
             mesh: cfg.mesh,
             node_id: cfg.node_id,
@@ -701,6 +702,7 @@ impl State {
     }
 
     pub fn set_local_endpoints(&mut self, a: Vec<SocketAddr>) {
+        let a = Self::filter_underlay_eps(a, &self.mesh.address_space, self.ip6);
         let inside = is_inside(&a, &self.internal_cidrs);
         if inside != self.inside {
             info!(inside, "réseau interne : {}", if inside { "endpoint public non publié, entrée par le relais" } else { "hors réseau interne : endpoint public publié" });
@@ -1527,11 +1529,30 @@ impl State {
     }
 
     fn note_observed(&mut self, a: SocketAddr) {
-        if !valid_endpoint(&a) || self.observed.contains(&a) {
+        if !self.is_underlay_endpoint(&a) || self.observed.contains(&a) {
             return;
         }
         self.observed.insert(0, a);
         self.observed.truncate(4);
+    }
+
+    /// Écarte toute adresse appartenant au tunnel overlay du mesh (IPv4 du mesh ou préfixe IPv6 ULA).
+    fn filter_underlay_eps(eps: Vec<SocketAddr>, space: &Ipv4Net, ip6: Option<ipnet::Ipv6Net>) -> Vec<SocketAddr> {
+        eps.into_iter()
+            .filter(|a| match a.ip() {
+                IpAddr::V4(v4) => !space.contains(&v4),
+                IpAddr::V6(v6) => !ip6.is_some_and(|p| p.contains(&v6)),
+            })
+            .collect()
+    }
+
+    /// Vrai si `a` est un endpoint UDP sous-jacent valide hors du tunnel overlay du mesh.
+    fn is_underlay_endpoint(&self, a: &SocketAddr) -> bool {
+        valid_endpoint(a)
+            && match a.ip() {
+                IpAddr::V4(v4) => !self.mesh.address_space.contains(&v4),
+                IpAddr::V6(v6) => !self.ip6.is_some_and(|p| p.contains(&v6)),
+            }
     }
 
     fn new_tunn(&self, wg_key: &[u8; 32], index: u32) -> Tunn {
@@ -1681,15 +1702,26 @@ impl State {
         }
 
         // Endpoints
+        let overlay_v4 = self.mesh.address_space;
+        let overlay_v6 = self.ip6;
+        let is_underlay = |a: &SocketAddr| {
+            valid_endpoint(a)
+                && match a.ip() {
+                    IpAddr::V4(v4) => !overlay_v4.contains(&v4),
+                    IpAddr::V6(v6) => !overlay_v6.is_some_and(|p| p.contains(&v6)),
+                }
+        };
         {
             let Some(peer) = self.peers.get_mut(&sender) else { return };
             let active = peer.endpoint_active(now);
-            if !via_relay {
+            if !via_relay && is_underlay(&src) {
                 peer.add_candidate(src);
             }
             peer.nat = crate::nat::NatKind::from_u8(hello.nat);
             for e in hello.local_endpoints.iter().take(MAX_ENDPOINTS) {
-                peer.add_candidate(*e);
+                if is_underlay(e) && !self.local_eps.contains(e) {
+                    peer.add_candidate(*e);
+                }
             }
             peer.relay_clients = hello.relay_clients.iter().take(64).copied().collect();
             // Perçage coordonné : un Hello reçu par le relais révèle les endpoints publics du pair ; on les
@@ -1699,7 +1731,7 @@ impl State {
             let mut punch_now: Vec<SocketAddr> = Vec::new();
             if via_relay && peer.probe.window(now) {
                 for e in hello.local_endpoints.iter().take(MAX_ENDPOINTS) {
-                    if valid_endpoint(e) && !self.local_eps.contains(e) {
+                    if is_underlay(e) && !self.local_eps.contains(e) {
                         self.punch.add(*e, now);
                         if !hello.reply && !punch_now.contains(e) {
                             punch_now.push(*e);
@@ -1758,12 +1790,14 @@ impl State {
         for (id, eps) in plan.known {
             if let Some(p) = self.peers.get_mut(&id) {
                 for e in eps {
-                    p.add_candidate(e);
+                    if is_underlay(&e) && !self.local_eps.contains(&e) {
+                        p.add_candidate(e);
+                    }
                 }
             }
         }
         for a in plan.unknown {
-            if !self.local_eps.contains(&a) {
+            if is_underlay(&a) && !self.local_eps.contains(&a) {
                 self.punch.add(a, now);
             }
         }

@@ -10,6 +10,16 @@ Versions [semver](https://semver.org/lang/fr/) : un tag `vX.Y.Z` publie la relea
 
 ## Non publié
 
+## 0.10.2 — 2026-11-28
+
+- **Refonte complète de l'application Android selon l'ergonomie Tailscale (`MainActivity.kt`)** :
+  - Palette claire explicite Tailscale (`#F9F9F8` fond, `#FFFFFF` cartes/table, `#1F1E1D` texte, `#6F6D6A` secondaire, `#3B5CCC` bleu primaire, `#15B077` en ligne, `#C6C4C2` hors ligne) indépendante du thème sombre système.
+  - Barre supérieure avec logo Tailscale à 9 points, nom du tailnet (`homelab`), pastille d'état (`Connecté` / `Déconnecté`), bouton de bascule VPN et bouton `⚙` (Paramètres).
+  - Barre d'onglets (`Machines` par défaut | `Trafic & Carte` | `Fichiers` | `Ce réseau`) plaçant immédiatement la liste des machines en haut de l'écran.
+  - En-tête `Machines` avec bouton bleu `Add device ▾` (regroupant `Inviter un appareil`, `Scanner un QR code`, `Rejoindre par lien/code`, `Rejoindre par Bluetooth`, `Créer un réseau`), bandeau compact `Cet appareil` + sélecteur rapide `Exit Node ▾`, barre de recherche + bouton `▽ Filters ▾`, compteur `X machines` et table structurée `MACHINE / ADDRESSES ⓘ / VERSION / •••` avec pastilles `tag:<nom>` et badges Tailscale (`Expiry disabled`, `Subnets`, `Exit Node`, `SSH`, `Files`, `DNS`).
+- **Filtrage strict des adresses overlay hors des candidats underlay (`State::filter_underlay_eps`, `State::is_underlay_endpoint`)** :
+  - `State::new`, `State::set_local_endpoints`, `State::note_observed` et `State::handle_hello` (`local_endpoints` et `hints`) écartent désormais toute adresse IPv4 appartenant à `mesh.address_space` (`10.73.0.0/16`) ou IPv6 appartenant au préfixe ULA du mesh (`self.ip6`), empêchant qu'une adresse de tunnel `tun0`/`mesh0` soit sondée comme endpoint UDP sous-jacent.
+
 ## 0.10.1 — 2026-11-27
 
 - **Perçage direct IPv6 en 4G (bascule relais WSS → IPv6 direct)** (`Contrats v22 / v37`) :

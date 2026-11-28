@@ -423,7 +423,7 @@ for(const n of o.nodes){
   const vm=document.createElement('div');vm.className='ver-main';
   const isV6=n.endpoint&&n.endpoint.startsWith('[');
   const pathTxt=n.is_self?'Cette réplique (locale)':isV6?'Direct IPv6':n.path=='lan'?'Direct LAN':n.path=='internet'?'Direct IPv4':n.path=='relay'?'Relais WSS':(n.online?'Connecté':'Hors ligne');
-  vm.textContent='0.10.1 · '+pathTxt+(n.rtt_ms!=null?' ('+n.rtt_ms+' ms)':'');
+  vm.textContent='0.10.2 · '+pathTxt+(n.rtt_ms!=null?' ('+n.rtt_ms+' ms)':'');
   tdV.appendChild(vm);
   const vs=document.createElement('div');vs.className='ver-sub';
   const parts=[];
