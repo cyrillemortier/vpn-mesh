@@ -159,7 +159,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(Color.parseColor(COL_SURFACE))
-            setPadding(dp(16), dp(10), dp(16), dp(12))
+            setPadding(dp(16), dp(8), dp(16), dp(10))
         }
         topBar.addView(TailscaleDotsView(), LinearLayout.LayoutParams(dp(18), dp(18)).apply { rightMargin = dp(10) })
 
@@ -227,21 +227,23 @@ class MainActivity : Activity() {
             val box = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_HORIZONTAL
-                setPadding(dp(4), dp(10), dp(4), 0)
+                setPadding(dp(4), dp(8), dp(4), 0)
                 setOnClickListener { onClick() }
             }
             val tv = TextView(this).apply {
                 text = label
                 textSize = 13.5f
+                setSingleLine()
                 setTypeface(typeface, Typeface.BOLD)
                 setTextColor(Color.parseColor(COL_MUTED))
-                setPadding(dp(6), 0, dp(6), dp(8))
+                setPadding(dp(6), 0, dp(6), dp(7))
             }
+            tv.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
             val bar = View(this).apply {
                 setBackgroundColor(Color.TRANSPARENT)
             }
-            box.addView(tv)
-            box.addView(bar, LinearLayout.LayoutParams(-1, dp(2)))
+            box.addView(tv, LinearLayout.LayoutParams(-2, -2))
+            box.addView(bar, LinearLayout.LayoutParams(tv.measuredWidth, dp(2)))
             return Triple(box, tv, bar)
         }
 
@@ -265,13 +267,18 @@ class MainActivity : Activity() {
         tabNetworkBox.visibility = View.GONE
         tabBar.addView(tabNetworkBox, LinearLayout.LayoutParams(-2, -2))
 
-        pageRoot.addView(tabBar, LinearLayout.LayoutParams(-1, -2))
+        val tabScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            setBackgroundColor(Color.parseColor(COL_SURFACE))
+            addView(tabBar, LinearLayout.LayoutParams(-2, -2))
+        }
+        pageRoot.addView(tabScroll, LinearLayout.LayoutParams(-1, -2))
         pageRoot.addView(dividerView())
 
         // Contenu défilant
         val contentRoot = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(18), dp(16), dp(28))
+            setPadding(dp(16), dp(12), dp(16), dp(28))
         }
 
         // ================================================================== ONGLET 1 : MACHINES (style Tailscale Admin Console)
@@ -531,7 +538,7 @@ class MainActivity : Activity() {
                 lp.height = desiredTop
                 statusBarSpacer.layoutParams = lp
             }
-            contentRoot.setPadding(dp(16), dp(18), dp(16), maxOf(bottomInset, dp(16)) + dp(20))
+            contentRoot.setPadding(dp(16), dp(12), dp(16), maxOf(bottomInset, dp(16)) + dp(20))
             insets
         }
 
@@ -997,6 +1004,7 @@ class MainActivity : Activity() {
                 joining = false
                 if (res.optBoolean("ok")) {
                     toast("Réseau rejoint : ${res.optString("meshName")} (${res.optString("meshIp")})")
+                    connect()
                 } else {
                     toast("Échec : ${res.optString("error", "erreur inconnue")}" +
                         if (backup != null) " (ancienne configuration restaurée)" else "")
@@ -1127,7 +1135,8 @@ class MainActivity : Activity() {
             runOnUiThread {
                 joining = false
                 if (res.optBoolean("ok")) {
-                    toast("Réseau créé : ${res.optString("meshName")} (${res.optString("cidr")}). Connectez le VPN puis invitez vos appareils.")
+                    toast("Réseau créé : ${res.optString("meshName")} (${res.optString("cidr")}) — connexion au VPN…")
+                    connect()
                 } else {
                     toast("Échec : ${res.optString("error", "erreur inconnue")}" + if (backup != null) " (ancienne configuration restaurée)" else "")
                 }

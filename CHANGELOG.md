@@ -10,6 +10,12 @@ Versions [semver](https://semver.org/lang/fr/) : un tag `vX.Y.Z` publie la relea
 
 ## Non publié
 
+## 0.10.6 — 2026-11-28
+
+- **Android : suppression de l'espace vide sous la barre supérieure et connexion automatique après enrôlement (`MainActivity.kt`)** :
+  - Correction de la barre d'onglets (`Machines | Trafic & Carte | Fichiers | Ce réseau`) : le curseur souligné utilisait `LayoutParams(-1, dp(2))` (`MATCH_PARENT`) dans une boîte `WRAP_CONTENT`, ce qui étirait le premier onglet sur toute la largeur et faisait passer les suivants sur ~14 lignes en hauteur (`~577 px` d'espace blanc entre la barre de connexion et le corps). Remplacement par la largeur exacte mesurée du texte (`singleLine = true`), un `HorizontalScrollView` compact et des marges resserrées.
+  - Connexion VPN automatique dès l'enrôlement réussi (`join()` et `createMesh()` appellent désormais `connect()` immédiatement, sans obliger à cliquer ensuite sur `Connecter`).
+
 ## 0.10.5 — 2026-11-28
 
 - **Android : correction du crash au démarrage sous Android 16 / OxygenOS (`MainActivity.kt`)** :

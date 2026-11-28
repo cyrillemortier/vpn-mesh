@@ -40,7 +40,7 @@
 | [v33](#contrats-v33-confiance-croisée-et-sorties-partagées-090) | confiance croisée et sorties partagées (F3, F4) : un appareil accepte les nœuds exportés d'un mesh voisin sous accord actif (certificat vérifié avec la clé d'autorité de l'accord, liste de révocation du voisin, plage, export), filtrage des paquets des deux côtés, points d'entrée signés dans l'accord, sorties du voisin listées `nom@mesh` | 0.9.0 |
 | [v34](#contrats-v34-flux-par-accord-et-mode-keycloak-090) | flux par accord et mode Keycloak optionnel (F5, F6) : octets et paquets par pair étranger et par accord (statut, `mesh federation ls`, console), connexion OIDC d'un administrateur pour offrir, accepter et contresigner si `MESH_FEDERATION_REQUIRE_LOGIN`, identité dans `signed_by_a/b`, invitations « connexion requise » avec `owner_sub` | 0.9.0 |
 | [v35](#contrats-v35-migration-et-relais-entre-meshes-090) | migration d'un mesh vers un mesh fédéré (F7) : campagne d'accueil, ordre signé dans le contexte, rapports d'état des nœuds, `allow_migration` ; relais entre meshes (`MeshRef.relay_url`, `ClientHello` avec accord, admission par la vue de fédération, repli seulement) | 0.9.0 |
-| v36–v37 | sortie IPv6 NAT66, FROST 2/3, étiquettes `tag:<nom>`, multi-cœurs Linux, UI/UX Tailscale, `FWMARK 0x1274`, routage multi-répliques et correctifs Android (inchangé protocolairement en 0.10.5) | 0.10.0–0.10.5 |
+| v36–v37 | sortie IPv6 NAT66, FROST 2/3, étiquettes `tag:<nom>`, multi-cœurs Linux, UI/UX Tailscale, `FWMARK 0x1274`, routage multi-répliques et correctifs Android (inchangé protocolairement en 0.10.5–0.10.6) | 0.10.0–0.10.6 |
 
 
 Ce document fige les API publiques entre crates pour permettre un développement
