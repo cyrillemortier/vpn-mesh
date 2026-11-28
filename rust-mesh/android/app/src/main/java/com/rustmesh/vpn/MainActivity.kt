@@ -1907,7 +1907,7 @@ class MainActivity : Activity() {
         const val FILTER_AUTH = "auth"
         const val FILTER_SERVICES = "services"
 
-        const val APP_VERSION = "0.10.2"
+        const val APP_VERSION = "0.10.3"
 
         // Palette officielle Tailscale Light
         const val COL_BG = "#F9F9F8"

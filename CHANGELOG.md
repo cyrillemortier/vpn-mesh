@@ -10,6 +10,17 @@ Versions [semver](https://semver.org/lang/fr/) : un tag `vX.Y.Z` publie la relea
 
 ## Non publié
 
+## 0.10.3 — 2026-11-28
+
+- **Correction de la collision `SO_MARK` (`0x5274` → `0x1274`) avec `KUBE-MARK-MASQ` (`0x4000`) dans Kubernetes** :
+  - Sous Linux (`mesh_platform::linux::FWMARK`), la marque `0x5274` avait le bit 14 (`0x4000`) à 1, qui correspond dans `kube-proxy` à `KUBE-MARK-MASQ` (`KUBE-POSTROUTING : MASQUERADE --random-fully`). Sur les pods `rust-mesh-0/1/2` en `hostNetwork: true`, chaque paquet UDP émis depuis `[::]:51820` voyait son port source 51820 réécrit aléatoirement par `KUBE-POSTROUTING`, empêchant le perçage des pare-feu IPv6 stateful (RB5009 et 4G Orange).
+  - Passage de `FWMARK` à `0x1274` (bits 14..31 à 0, remplacement automatique de toute ancienne règle `ip rule` de priorité `5274`) : les paquets UDP IPv4 et IPv6 conservent leur port source `51820` sans masquerade parasite, et la bascule du relais WSS vers l'IPv6 direct (`[2a01:...]:51820`) en 4G s'effectue automatiquement en moins de 10 s (RTT ~32 ms).
+- **Perçage IPv6 global continu tant qu'un pair est sur le relais et activation DNS partagé sous Android** :
+  - `State::handle_hello` et `State::on_hello_tick` sondent systématiquement les candidats IPv6 globaux (`is_global_ip`) d'un pair tant qu'il est sur le relais (`on_relay`), évitant tout déphasage entre les fenêtres `ProbeSchedule` des deux extrémités.
+  - Sous Android (`MeshVpnService.kt`), le résolveur DNS du moteur (`10.73.255.254`) est activé dès que `dnsEnabled` **ou** `dnsSharedEnabled` (`*.priv.mortier.live`) est coché.
+- **Mises à jour de dépendances Renovate** :
+  - `chacha20poly1305` `0.10` → `0.11`, `sha2` `0.10` → `0.11`, `qrcode` `0.14` → `0.15`, `tokio-tungstenite` `0.29` → `0.30`, `clap` `4.6.10`, utilisation directe de `frost_ed25519::rand_core::OsRng` (retrait de la dépendance directe `rand_core 0.6` dans `mesh-crypto`), épinglage SHA-256 des images Docker de base (`pin-dependencies`) et ajout de `renovate.json`.
+
 ## 0.10.2 — 2026-11-28
 
 - **Refonte complète de l'application Android selon l'ergonomie Tailscale (`MainActivity.kt`)** :

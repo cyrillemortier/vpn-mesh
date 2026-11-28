@@ -5,7 +5,7 @@
 //! Le nonce est tiré au hasard pour chaque écriture (XChaCha : 192 bits, aucun risque de collision).
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 
 const MAGIC: &[u8; 4] = b"MRS1";
 
@@ -68,8 +68,8 @@ impl StateKey {
     /// Chiffre `plain` ; `aad` (par ex. le nom du fichier) est authentifié mais non stocké.
     pub fn seal(&self, aad: &[u8], plain: &[u8]) -> Vec<u8> {
         let nonce = mesh_core::random_bytes::<24>().unwrap_or([0; 24]);
-        let c = XChaCha20Poly1305::new(Key::from_slice(&self.0));
-        let ct = c.encrypt(XNonce::from_slice(&nonce), Payload { msg: plain, aad }).expect("chiffrement XChaCha20-Poly1305");
+        let c = XChaCha20Poly1305::new((&self.0).into());
+        let ct = c.encrypt((&nonce).into(), Payload { msg: plain, aad }).expect("chiffrement XChaCha20-Poly1305");
         let mut out = Vec::with_capacity(4 + 24 + ct.len());
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&nonce);
@@ -81,8 +81,9 @@ impl StateKey {
         if !is_sealed(data) {
             return Err(AtRestError::NotEncrypted);
         }
-        let c = XChaCha20Poly1305::new(Key::from_slice(&self.0));
-        c.decrypt(XNonce::from_slice(&data[4..28]), Payload { msg: &data[28..], aad }).map_err(|_| AtRestError::Decrypt)
+        let c = XChaCha20Poly1305::new((&self.0).into());
+        let nonce = XNonce::try_from(&data[4..28]).map_err(|_| AtRestError::Decrypt)?;
+        c.decrypt(&nonce, Payload { msg: &data[28..], aad }).map_err(|_| AtRestError::Decrypt)
     }
 }
 

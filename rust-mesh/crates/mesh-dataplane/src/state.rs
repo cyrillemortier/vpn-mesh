@@ -1726,21 +1726,26 @@ impl State {
             peer.relay_clients = hello.relay_clients.iter().take(64).copied().collect();
             // Perçage coordonné : un Hello reçu par le relais révèle les endpoints publics du pair ; on les
             // sonde tout de suite (le pair fait de même en recevant le nôtre : envoi quasi simultané).
-            // Seulement pendant une fenêtre de sondage du pair (recul exponentiel, `nat::ProbeSchedule`) : un lien qui
-            // reste sur le relais (CGNAT) ne coûte plus un perçage permanent.
+            // Seulement pendant une fenêtre de sondage du pair (recul exponentiel, `nat::ProbeSchedule`), ou toujours
+            // pour une adresse IPv6 globale tant que le lien est sur le relais : un lien IPv4 qui reste sur le relais
+            // (CGNAT) ne coûte plus un perçage permanent, tandis qu'une paire IPv6 globale perce toujours en phase.
+            let on_relay = peer.shared.relay_ep().is_some() && peer.endpoint() == peer.shared.relay_ep();
             let mut punch_now: Vec<SocketAddr> = Vec::new();
-            if via_relay && peer.probe.window(now) {
+            let probe_open = via_relay && peer.probe.window(now);
+            if via_relay {
                 for e in hello.local_endpoints.iter().take(MAX_ENDPOINTS) {
                     if is_underlay(e) && !self.local_eps.contains(e) {
-                        self.punch.add(*e, now);
-                        if !hello.reply && !punch_now.contains(e) {
-                            punch_now.push(*e);
+                        let global_v6 = e.is_ipv6() && crate::nat::is_global_ip(e.ip());
+                        if probe_open || (on_relay && global_v6) {
+                            self.punch.add(*e, now);
+                            if !hello.reply && !punch_now.contains(e) {
+                                punch_now.push(*e);
+                            }
                         }
                     }
                 }
             }
             // Un Hello DIRECT alors que le trafic passe par le relais : on tente le handshake direct.
-            let on_relay = peer.shared.relay_ep().is_some() && peer.endpoint() == peer.shared.relay_ep();
             if !via_relay
                 && on_relay
                 && peer.last_upgrade.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(3))
@@ -2594,6 +2599,12 @@ impl State {
                     if on_relay {
                         let cands: Vec<SocketAddr> = p.candidates.clone();
                         spray.extend(crate::nat::spray_targets(own_nat, p.nat, &cands));
+                    }
+                } else if on_relay {
+                    for c in &p.candidates {
+                        if c.is_ipv6() && crate::nat::is_global_ip(c.ip()) {
+                            push(*c, &mut targets);
+                        }
                     }
                 }
             } else {

@@ -1927,7 +1927,7 @@ pub async fn join_with_invite_hooks(
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
-        let mark: libc::c_int = 0x5274;
+        let mark: libc::c_int = 0x1274;
         // SAFETY: socket valide le temps de l'appel ; échec ignoré (sans CAP_NET_ADMIN).
         unsafe {
             libc::setsockopt(sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_MARK, (&mark as *const libc::c_int).cast(), std::mem::size_of::<libc::c_int>() as libc::socklen_t);

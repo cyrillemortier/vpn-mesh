@@ -19,7 +19,7 @@ use frost_ed25519::round1::{SigningCommitments, SigningNonces};
 use frost_ed25519::round2::SignatureShare;
 use frost_ed25519::{Identifier, SigningPackage};
 use mesh_core::{Key32, Sig64};
-use rand_core::OsRng;
+use frost_ed25519::rand_core::OsRng;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ThresholdError {

@@ -102,7 +102,8 @@ class MeshVpnService : VpnService() {
         // relaie le reste (DNS du réseau sous-jacent, relevés AVANT que le VPN ne devienne le réseau actif).
         val meshDns = cfg.optJSONObject("meshDns")
         val dnsIp = meshDns?.optString("ip").orEmpty().takeIf { it.isNotEmpty() && it != "null" }
-        val dnsOn = dnsIp != null && meshDns!!.optBoolean("enabled") && Settings.dnsEnabled(this)
+        val dnsSharedOn = Settings.dnsSharedEnabled(this)
+        val dnsOn = dnsIp != null && meshDns!!.optBoolean("enabled") && (Settings.dnsEnabled(this) || dnsSharedOn)
         val upstream = if (dnsOn) underlyingDns() else ""
         if (exit != null && exitOn) addExitRoutes(builder, exit, addDns = !dnsOn)
         if (dnsOn) {
@@ -126,7 +127,7 @@ class MeshVpnService : VpnService() {
         exitPending = 0
         routePending = 0
         // detachFd : Rust devient propriétaire du fd TUN.
-        if (!MeshBridge.nativeStart(dir, pfd.detachFd(), udpFd, exitOn, dnsOn, Settings.dnsSharedEnabled(this), upstream)) {
+        if (!MeshBridge.nativeStart(dir, pfd.detachFd(), udpFd, exitOn, dnsOn, dnsSharedOn, upstream)) {
             lastError = "démarrage du moteur échoué"
             tun = null
             return false

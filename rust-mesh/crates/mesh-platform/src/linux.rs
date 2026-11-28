@@ -28,7 +28,11 @@ pub fn is_privileged() -> bool {
 /// Ici les routes vont dans ROUTE_TABLE, consultée seulement par le trafic NON marqué ; le socket
 /// du mesh est marqué et suit donc la table principale. La règle `suppress_prefixlength 0` laisse
 /// gagner les routes spécifiques de la table principale (hôte déjà sur le sous-réseau : accès direct).
-pub const FWMARK: u32 = 0x5274;
+///
+/// Important (Kubernetes / kube-proxy) : le bit `0x4000` est réservé à `KUBE-MARK-MASQ` (`MASQUERADE --random-fully`
+/// dans `KUBE-POSTROUTING`, qui réécrirait le port source UDP 51820 des pods en `hostNetwork`) et `0x8000` à
+/// `KUBE-MARK-DROP`. `0x1274` garde les bits 14..31 à zéro pour ne jamais entrer en collision avec k3s/kube-router.
+pub const FWMARK: u32 = 0x1274;
 pub const ROUTE_TABLE: u32 = 5274;
 const RULE_PRIO_MAIN: u32 = 5273;
 const RULE_PRIO_MESH: u32 = 5274;
@@ -45,8 +49,13 @@ fn ensure_rules_family(fam: &str) {
     if !rules.lines().any(|l| l.starts_with(&format!("{RULE_PRIO_MAIN}:"))) {
         run_cmd("ip", &[fam, "rule", "add", "priority", &RULE_PRIO_MAIN.to_string(), "table", "main", "suppress_prefixlength", "0"]);
     }
-    if !rules.lines().any(|l| l.starts_with(&format!("{RULE_PRIO_MESH}:"))) {
-        run_cmd("ip", &[fam, "rule", "add", "priority", &RULE_PRIO_MESH.to_string(), "not", "fwmark", &format!("{FWMARK:#x}"), "table", &table]);
+    let mark_hex = format!("{FWMARK:#x}");
+    let prio_prefix = format!("{RULE_PRIO_MESH}:");
+    if rules.lines().any(|l| l.starts_with(&prio_prefix) && !l.contains(&mark_hex)) {
+        run_cmd("ip", &[fam, "rule", "del", "priority", &RULE_PRIO_MESH.to_string()]);
+    }
+    if !rules.lines().any(|l| l.starts_with(&prio_prefix) && l.contains(&mark_hex)) {
+        run_cmd("ip", &[fam, "rule", "add", "priority", &RULE_PRIO_MESH.to_string(), "not", "fwmark", &mark_hex, "table", &table]);
     }
 }
 

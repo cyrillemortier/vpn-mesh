@@ -13,4 +13,4 @@ hex.workspace = true
 getrandom.workspace = true
 ipnet.workspace = true
 thiserror.workspace = true
-sha2 = "0.10"
+sha2 = "0.11"

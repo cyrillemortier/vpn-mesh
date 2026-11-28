@@ -760,7 +760,7 @@ fn invite_qr(ep: &str, ttl_secs: u64, uses: u32, note: String, can_invite: bool,
             url.push_str(&format!("&sp={}", st.listen_port));
         }
     }
-    let qr = qrcode::QrCode::new(url.as_bytes()).context("génération du QR")?;
+    let qr = qrcode::QrCode::new(url.as_bytes()).map_err(|e| anyhow::anyhow!("génération du QR : {e}"))?;
     let art = qr.render::<qrcode::render::unicode::Dense1x2>().quiet_zone(true).build();
     eprintln!("Lien valable {} s, {uses} utilisation(s). Sur l'autre appareil : scanner le QR, ou `mesh join <lien>`", ttl_secs);
     eprintln!("{art}");
