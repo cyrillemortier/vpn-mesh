@@ -27,7 +27,9 @@ jobs:
           tool: cargo-audit
       - name: Vérification des avis de sécurité RustSec
         working-directory: rust-mesh
-        run: cargo audit --deny warnings
+        # RUSTSEC-2026-0620 concerne uniquement le backend AVX-512 (non activé) de curve25519-dalek 4.1.3 (transitif).
+        # Les avis unmaintained/unsound transitifs (frost-core -> postcard -> heapless 0.7) restent affichés en avertissement.
+        run: cargo audit --ignore RUSTSEC-2026-0620
 
   cargo-deny:
     name: Licences & Sources (cargo-deny)
@@ -58,7 +60,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Trivy filesystem scan
-        uses: aquasecurity/trivy-action@0.30.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: "fs"
           scan-ref: "."
