@@ -8,9 +8,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag à construire (ex: v0.10.4)"
+        description: "Tag à construire (ex: v1.0.0 ; vide = version de rust-mesh/Cargo.toml)"
         required: false
-        default: "v0.10.4"
+        default: ""
 
 permissions:
   contents: write
@@ -29,12 +29,16 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
     steps:
+      - uses: actions/checkout@v4
       - id: meta
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             TAG="${GITHUB_REF_NAME}"
+          elif [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
           else
-            TAG="${{ inputs.tag || 'v0.10.4' }}"
+            CARGO_VER=$(sed -n 's/^version = "\([^"]*\)"/\1/p' rust-mesh/Cargo.toml | head -1)
+            TAG="v${CARGO_VER}"
           fi
           VER="${TAG#v}"
           echo "$VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "Tag non semver : $TAG"; exit 1; }
@@ -278,10 +282,19 @@ jobs:
     needs: [version, linux-amd64, linux-arm64, windows, macos, android]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
+      - name: Génération du SBOM CycloneDX (Cargo.lock)
+        uses: anchore/sbom-action@v0
+        with:
+          path: rust-mesh
+          format: cyclonedx-json
+          output-file: artifacts/rust-mesh-${{ needs.version.outputs.tag }}-sbom.cdx.json
+          upload-artifact: false
+          upload-release-assets: false
       - name: Génération de SHA256SUMS
         run: |
           cd artifacts

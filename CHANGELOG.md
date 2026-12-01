@@ -10,6 +10,25 @@ Versions [semver](https://semver.org/lang/fr/) : un tag `vX.Y.Z` publie la relea
 
 ## Non publié
 
+## 1.0.0 — 2026-12-01
+
+Version stable **1.0.0** : finalisation du durcissement, de la chaîne CI/CD de sécurité, des tests de robustesse et de l'ensemble de la documentation. Aucune rupture de compatibilité protocolaire par rapport aux contrats v36–v37 (`0.10.x`).
+
+- **Sécurité, conformité et chaîne d'approvisionnement CI/CD (`.github/workflows/`, `rust-mesh/deny.toml`)** :
+  - Ajout du workflow `.github/workflows/security.yml` (push, PR, hebdomadaire et manuel) : `cargo-audit` (avis RustSec), `cargo-deny` (licences compatibles GPL-3.0-or-later, sources, avis), `gitleaks` (détection de secrets) et `Trivy` (scan FS vulnérabilités et configurations).
+  - Ajout de `rust-mesh/deny.toml` vérifiant la compatibilité de l'ensemble des dépendances avec la licence `GPL-3.0-or-later`.
+  - Génération automatique d'un **SBOM CycloneDX** (`rust-mesh-vX.Y.Z-sbom.cdx.json`) attaché aux GitHub Releases aux côtés de `SHA256SUMS` (`.github/workflows/release.yml`), avec détection automatique de la version depuis `rust-mesh/Cargo.toml` en `workflow_dispatch`.
+  - Correction de `.github/workflows/pages.yml` : retrait du déclencheur `tags: ['v*.*.*']` qui échouait systématiquement face aux règles de protection d'environnement `github-pages` lors de la publication d'un tag.
+- **Durcissement des tests (`mesh-proto`, `mesh-raft`)** :
+  - Suite de fuzzing déterministe et de mutation d'octets (`crates/mesh-proto/tests/fuzz_protocol.rs`) exerçant tous les parseurs du protocole (`open`, `open_with`, `open_join_*`, `open_revocations*`, `open_renew_*`, `open_relay_frame`, `open_context_chunk`, `relay::decode_hello`, `ContextAssembler`) sur des milliers d'entrées aléatoires, tronquées et altérées bit par bit : zéro panique, rejet strict de toute altération.
+  - Test d'intégration de **partition réseau Raft** (`crates/mesh-raft/tests/cluster.rs::partition_reseau_minorite_isolee_puis_reunion_sans_divergence`) isolant le leader (1 vs 2) via un proxy TCP coupable à la volée, vérifiant l'élection et les admissions dans la majorité, l'absence de split-brain puis la convergence exacte de l'IPAM et du contexte signé à la reconnexion.
+- **CLI multi-plateforme (`mesh-agent`)** :
+  - Activation automatique du codepage UTF-8 (`SetConsoleOutputCP(65001)`) au démarrage sous Windows pour un affichage propre des accents.
+  - Désactivation automatique des codes couleur ANSI dans les journaux (`with_ansi(stderr().is_terminal())`) lorsque la sortie d'erreur est redirigée vers un fichier.
+- **Manifeste Kubernetes et documentation complète** :
+  - Migration des annotations MetalLB dépréciées (`metallb.universe.tf/*` → `metallb.io/*`) et mise à jour de l'image `1.0.0` dans `rust-mesh/docker/k8s/rust-mesh.yaml`.
+  - Mise à jour synchronisée de l'ensemble des documents (`README.md`, `SUIVI-AVANCEMENT.md`, `AGENTS.md`, `CONTEXTE-SESSION.md`, `actions-a-poursuivre.md`, `rust-mesh/PROGRESS.md`, `rust-mesh/docs/README.md`, `rust-mesh/docs/CONTRACTS.md`, `rust-mesh/android/README.md`, `rust-mesh/packaging/README.md`, `rust-mesh/docker/README.md`, `rust-mesh/docs/test-windows.md`, `rust-mesh/docs/benchmark-debit.md`) et du site vitrine GitHub Pages (`docs/site/index.html`).
+
 ## 0.10.6 — 2026-11-28
 
 - **Android : suppression de l'espace vide sous la barre supérieure et connexion automatique après enrôlement (`MainActivity.kt`)** :

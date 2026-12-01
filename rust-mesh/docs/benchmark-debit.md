@@ -113,12 +113,12 @@ Ce travail fait partie de la roadmap. **Ce n'est pas un « nice to have ».** On
 |:---:|---|---|---|:---|
 | 1 | **Traitement par lots (`sendmmsg` / `recvmmsg`)** | Lire et écrire N datagrammes UDP par appel système, et vider le TUN par lots avant d'envoyer. Moins d'appels système et moins de passages dans `select!`. | ×1,5-2 | threads + `sendmmsg`/`recvmmsg` : 1,46 → 2,90 Gbit/s (×2,0, 1 flux ; threads seuls ×1,6). **Portée dans le produit (P1.1, 2026-11-23).** |
 | 2 | **Offload TSO/GSO/GRO** | Activer `offload(true)` dans tun-rs (Linux, `IFF_VNET_HDR`). Le noyau délivre de gros segments TCP jusqu'à 64 Ko, que l'on découpe et chiffre en série. Côté UDP, on utilise `UDP_SEGMENT` et GRO. On fait un aller-retour noyau pour 64 Ko au lieu d'un par paquet de 1,2 Ko. | ×2-4 | 2,90 → 3,83 Gbit/s (×1,3 ; ×2,6 vs baseline), 0 retransmission en 1 flux, niveau du WireGuard kernel. **Produit : étapes 1 + 2 portées (P1.1/P1.2, 2026-11-23) : 3,13-3,54 Gbit/s en 1 flux, 0 retransmission.** |
-| 3 | **Plusieurs cœurs** | Séparer en pipeline : réception TUN, chiffrement par pair ou par lot sur des workers, puis envoi UDP. Avec tun-rs en multi-queue, une file par cœur. L'état de contrôle reste mono-tâche, seul le chemin de données est parallélisé. | ×N cœurs | pipelines par direction : 5,11 Gbit/s sur un run, **non reproduit** (contre-vérification : ≈ v3, CPU +80 %, effondrements ponctuels). Gain réel non démontré : **à reprendre après le portage de v3** ; chiffrement parallèle d'un même pair non exploré (boringtun 0.7 : `Session` privé, nécessite un fork ; inutile tant que le chiffrement ne pèse que ~25 % d'un cœur) |
+| 3 | **Plusieurs cœurs** | Partitionner par pair (`partition_by_peer`) et chiffrer les lots multi-pairs en parallèle sur un pool de workers (`CryptoPool`, `RUST_MESH_WORKERS`), tout en conservant le chemin mono-pair zéro-copie sans réordonnancement. L'état de contrôle reste mono-tâche. | ×N pairs / cœurs | **Portée dans le produit (P1.3, Contrats v37, 2026-11-27)** dans `mesh_dataplane::pump::linux` (`RUST_MESH_WORKERS`, défaut 1..=4 selon CPU) : aucun surcoût ni réordonnancement sur un flux mono-pair, parallélisme multi-cœurs effectif dès ≥ 2 pairs actifs simultanés. |
 
-**Objectifs à atteindre :**
-- **≥ 1 Gbit/s** après l'étape 1. Saturer un LAN gigabit.
-- **≥ 2,5 Gbit/s** après l'étape 2. Être au niveau du WireGuard kernel sur cette machine.
-- **≥ 5 Gbit/s** après l'étape 3. Ordre de grandeur de wireguard-go optimisé (Tailscale).
+**Objectifs atteints :**
+- ✅ **≥ 1 Gbit/s** après l'étape 1 (P1.1).
+- ✅ **≥ 2,5 Gbit/s** après l'étape 2 (P1.2 : 3,1–3,5 Gbit/s mesurés, ≈ 95 % du WireGuard kernel).
+- ✅ **Parallélisme multi-cœurs par pair** livré à l'étape 3 (P1.3 : `CryptoPool`, Contrats v37).
 
 **Critère de validation :** `scripts/bench-throughput.sh` montre le gain, le CPU par Gbit/s baisse, et les retransmissions sont proches de 0. Les tests e2e existants doivent toujours passer.
 

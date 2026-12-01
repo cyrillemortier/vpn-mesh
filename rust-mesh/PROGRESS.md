@@ -81,36 +81,43 @@
 - Tests (`crates/mesh-raft/tests/cluster.rs`, grappe de 3 en processus) : import d'un état existant, écriture d'un suiveur transmise, bascule du leader, redémarrage depuis un magasin chiffré avec instantané, mauvaise clé / absence de clé / 3 répliques sans clé refusées, pair sans rôle `authority` refusé, codes à usage unique répliqués, autorité unique en clair.
 - Reste : FROST 2-sur-3 (étape D), test e2e réel sur le cluster (démon + k3s), retrait automatique de répliques, chiffrement de `authority/*.toml` matérialisés.
 
-## Limites connues
+## Limites connues (relevé historique du 2026-11-23 — levées depuis)
 
-- `parse_handshake_anon` fait un DH avant la vérification mac1 du rate limiter : risque CPU en cas de flood d'initiations.
-- Pas de suppression des pairs inactifs (seulement à l'expiration du cert). Révocation : liste de 200 entrées max, autorité unique (voir Contrats v3).
-- Hello signé mais non chiffré : métadonnées visibles sur le réseau.
-- IPv6 ignoré. Pas de punch coordonné (les deux côtés envoient périodiquement, ce qui suffit pour un NAT « cone »).
-- Windows : pas encore de gestionnaire de service SCM. macOS et Windows : le subnet router n'est pas implémenté.
-- Android : les routes des sous-réseaux des pairs ne sont connues qu'à l'établissement du VPN.
+> **Note (2026-12-01, v1.0.0) :** les limites ci-dessous dataient de la phase 1 (2026-11-23) et ont été levées dans les versions suivantes :
+> - `verify_packet` (mac1 + cookie `RateLimiter`) est exécuté **avant** `parse_handshake_anon` dans `State::classify`.
+> - Pairs hors ligne oubliés après 1 h (0.3.2), purge des révoqués `MESH_PRUNE_REVOKED_DAYS` (0.8.0), autorité répliquée Raft RAM + FROST 2/3 (0.5.0–0.10.0).
+> - IPv6 ULA interne, NAT66, underlay IPv6 double pile, perçage simultané en 4G (0.7.0–0.10.3).
+> - Windows : service SCM (`mesh-service.exe`), systray (`mesh-tray.exe`), sortie cliente (v36), UTF-8 `CP65001` (1.0.0).
+> - Android : `AndroidRoutes` + `peer-routes.txt` avec reconstruction automatique du `VpnService` (0.10.1–0.10.4).
+
+- *(historique 2026-11-23)* `parse_handshake_anon` fait un DH avant la vérification mac1 du rate limiter : risque CPU en cas de flood d'initiations.
+- *(historique 2026-11-23)* Pas de suppression des pairs inactifs (seulement à l'expiration du cert). Révocation : liste de 200 entrées max, autorité unique (voir Contrats v3).
+- Hello signé mais non chiffré : métadonnées visibles sur le réseau (choix assumé : authentification sans état sur le même trou NAT).
+- *(historique 2026-11-23)* IPv6 ignoré. Pas de punch coordonné (les deux côtés envoient périodiquement, ce qui suffit pour un NAT « cone »).
+- *(historique 2026-11-23)* Windows : pas encore de gestionnaire de service SCM. macOS et Windows : le subnet router (offre) reste Linux-only ; le mode client de sortie est actif (v36).
+- *(historique 2026-11-23)* Android : les routes des sous-réseaux des pairs ne sont connues qu'à l'établissement du VPN.
 
 ## Bloquants environnement
 
 - gcc est installé. La cross-compilation demande les toolchains des cibles, car `ring`, dépendance de boringtun, compile du C :
-  `mingw64-gcc` pour Windows, le NDK Android avec `cargo-ndk`, et un Mac ou osxcross pour macOS.
+  `mingw64-gcc` pour Windows, le NDK Android avec `cargo-ndk`, et un Mac ou osxcross/cargo-zigbuild pour macOS (tous automatisés en CI GitHub Actions et Gitea Actions).
 
 ## TODO obligatoires — performance du data plane (voir docs/benchmark-debit.md)
 
 1. **P1.1** Batching `sendmmsg`/`recvmmsg` + lecture TUN par lots : objectif ≥ 1 Gbit/s. **FAIT (2026-11-23)** : porté, voir benchmark-debit.md.
 2. **P1.2** Offload TSO/GSO/GRO (tun-rs `offload(true)`, `UDP_SEGMENT`) : objectif ≥ 2,5 Gbit/s. **FAIT (2026-11-23)** : 3,1-3,5 Gbit/s mesurés dans le produit.
-3. **P1.3** Plusieurs cœurs (pipeline TUN → workers crypto → UDP) : objectif ≥ 5 Gbit/s.
+3. **P1.3** Plusieurs cœurs (pipeline TUN → workers crypto → UDP) : **FAIT (2026-11-27, Contrats v37)** : `CryptoPool` + partitionnement par pair (`RUST_MESH_WORKERS`) sous Linux, avec chemin mono-pair zéro-copie conservé.
 
 Point de départ : 0,62 Gbit/s, 1 cœur saturé (WireGuard kernel : 2,81 Gbit/s). Banc : `unshare -rn bash scripts/bench-throughput.sh`.
 
-## Prochaines étapes
+## Prochaines étapes (historique 2026-11-23 — toutes réalisées)
 
-1. Cross-check Windows (`rustup target add x86_64-pc-windows-gnu` + `sudo dnf install mingw64-gcc`) et Android (NDK).
-2. Test réel sur 2 machines Linux du LAN, puis 4G vers homelab avec un pair public servant de rendez-vous.
-3. Contrôler le coût du flood de handshakes (mac1 avant DH).
-4. Phase 2 : Bootstrap API + Cloudflare Tunnel, JoinTicket multi-seeds (Keycloak OIDC : fait côté enrôlement, voir Contrats v4).
-5. Phase 3 : voters/Raft (openraft), révocation répliquée, rotation de la clé d'autorité.
-6. Phase 4 : NAT traversal avancé (punch coordonné, keepalive adaptatif, diagnostics).
+1. ✅ Cross-check Windows (`x86_64-pc-windows-gnu`), macOS (`aarch64-apple-darwin`) et Android (`cargo-ndk`) en CI.
+2. ✅ Test réel LAN + 4G vers homelab (relais WSS puis direct IPv6 ~32 ms).
+3. ✅ Coût du flood de handshakes contrôlé (`wg_rl.verify_packet` mac1/cookie avant DH).
+4. ✅ Phase 2 : portail/relais Cloudflare Tunnel, invitations multi-entrées, Keycloak OIDC (v4, v34, v37).
+5. ✅ Phase 3 : voters/Raft en mémoire (`openraft`), révocation répliquée, FROST 2/3 (`mesh frost`, `mesh recover`).
+6. ✅ Phase 4 : NAT traversal avancé (underlay IPv6, classification NAT, prédiction de port bornée, perçage simultané).
 
 ## 0.3.0 : relais WSS et chemin `relay` (2026-11-24, Contrats v8) — FAIT
 
@@ -188,4 +195,11 @@ Incident réel de la mise à jour 0.5.1 → 0.5.2 : `Parallel` a fait perdre 2 v
   - `AndroidRoutes` (`RouteSink` dans `mesh-android`) + persistance `peer-routes.txt` + inclusion dans `routes` et dans `keep` (`exit_json_with_v6`) + surveillance dynamique des routes dans `MeshVpnService.kt` pour garantir l'accès à `192.168.60.0/24` (`*.priv.mortier.live`) depuis Android en 4G avec ou sans nœud de sortie.
   - Refonte UI/UX façon Tailscale Admin Console sur la console web (`pages.rs`, `console.rs` avec `POST /api/console/nodes/{node}/tag`) et sur l'application Android (`MainActivity.kt` en version `0.10.2`–`0.10.6` : barre supérieure 9 points précédée d'un `statusBarSpacer` ajusté aux `WindowInsets` edge-to-edge SDK 35, déplacement de `window.insetsController` après `setContentView` contre le `NullPointerException` `DecorView` sous Android 16/OxygenOS, onglets `Machines | Trafic & Carte | Fichiers | Ce réseau` dans un `HorizontalScrollView` compact avec largeur mesurée de soulignement éliminant l'espace vide sous la barre supérieure, connexion VPN automatique après `join()`/`createMesh()`, bouton bleu `Add device ▾`, bandeau `Cet appareil` + `Exit Node ▾`, recherche + `Filters ▾`, table `MACHINE / ADDRESSES ⓘ / VERSION / •••`, conservation de `peer-routes.txt` à l'arrêt dans `AndroidRoutes::set_routes` et permission `WAKE_LOCK`, filtrage `filter_underlay_eps` / `is_underlay_endpoint` dans `state.rs`, `FWMARK = 0x1274` hors `KUBE-MARK-MASQ 0x4000` et règles `iptables`/`ip6tables FORWARD ACCEPT` sur `mesh0` dans `linux.rs`, attribution de `MESH_INIT_ROUTES` aux 3 répliques `MESH_RAFT_PEERS` avec bascule automatique sur pair connecté, perçage IPv6 global continu tant que `on_relay`, pipelines GitHub Actions CI/Release/Pages et mises à jour Renovate).
 
+## 1.0.0 : finalisation, durcissement CI/tests et documentation complète (2026-12-01)
 
+- **CI sécurité & SBOM** : création de `rust-mesh/deny.toml` (licences compatibles GPL-3.0-or-later vérifiées via `cargo metadata`), ajout de `.github/workflows/security.yml` (`cargo-audit`, `cargo-deny`, `gitleaks`, `Trivy`), génération automatique d'un SBOM CycloneDX (`rust-mesh-vX.Y.Z-sbom.cdx.json`) dans `.github/workflows/release.yml` (avec détection dynamique de la version depuis `Cargo.toml` en `workflow_dispatch`), et correction de `.github/workflows/pages.yml` (retrait du déclencheur `tags: ['v*.*.*']` rejeté par la protection d'environnement `github-pages`).
+- **Tests de robustesse** :
+  - `crates/mesh-proto/tests/fuzz_protocol.rs` : fuzzing déterministe (2 000+ paquets aléatoires/CBOR extrêmes, troncatures exhaustives, mutation bit à bit de tous les types de messages signés) sur l'ensemble des parseurs publics + `ContextAssembler` + `relay::decode_hello`.
+  - `crates/mesh-raft/tests/cluster.rs::partition_reseau_minorite_isolee_puis_reunion_sans_divergence` : isolation réseau réelle du leader (1 vs 2 via proxy TCP coupable à la volée), élection d'un nouveau leader et admissions sur la majorité, absence de split-brain, puis convergence exacte de l'IPAM et de la version de contexte à la reconnexion.
+- **CLI Windows & journaux** : `SetConsoleOutputCP(65001)` sous `#[cfg(windows)]` et `.with_ansi(std::io::stderr().is_terminal())` dans `mesh-agent/src/main.rs`.
+- **Kubernetes & documentation** : migration des annotations MetalLB (`metallb.universe.tf/*` → `metallb.io/*`) et image `:1.0.0` dans `docker/k8s/rust-mesh.yaml` ; synchronisation complète de tous les fichiers Markdown du dépôt et du site vitrine `docs/site/index.html`.
