@@ -35,6 +35,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0fca89247609239eeb6915e6991111866b92d7b31025e69302bbf430cc4d2c38"
 dependencies = [
  "cfg-if",
+ "getrandom 0.3.4",
  "getrandom 0.4.3",
  "once_cell",
  "serde",
@@ -720,9 +721,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -851,7 +852,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek 5.1.0",
  "ed25519",
  "sha2 0.11.1",
  "subtle",
@@ -1600,7 +1601,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-agent"
-version = "0.10.6"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1623,7 +1624,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-android"
-version = "0.10.6"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "ipnet",
@@ -1644,7 +1645,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-core"
-version = "0.10.6"
+version = "1.0.0"
 dependencies = [
  "base64 0.23.1",
  "ciborium",
@@ -1658,7 +1659,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-crypto"
-version = "0.10.6"
+version = "1.0.0"
 dependencies = [
  "boringtun",
  "chacha20poly1305 0.11.0",
@@ -1671,7 +1672,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-daemon"
-version = "0.10.6"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "ipnet",
@@ -1693,7 +1694,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-dataplane"
-version = "0.10.6"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1717,7 +1718,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-ipc"
-version = "0.10.6"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "ipnet",
@@ -1731,7 +1732,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-node"
-version = "0.10.6"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1753,7 +1754,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-oidc"
-version = "0.10.6"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1765,7 +1766,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-platform"
-version = "0.10.6"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "ipnet",
@@ -1779,7 +1780,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-proto"
-version = "0.10.6"
+version = "1.0.0"
 dependencies = [
  "base64 0.23.1",
  "mesh-core",
@@ -1791,7 +1792,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-raft"
-version = "0.10.6"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "mesh-core",
@@ -1811,7 +1812,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-tray"
-version = "0.10.6"
+version = "1.0.0"
 dependencies = [
  "mesh-ipc",
  "tray-icon",
@@ -1820,7 +1821,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-web"
-version = "0.10.6"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1846,7 +1847,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-winsvc"
-version = "0.10.6"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "mesh-daemon",
@@ -2836,7 +2837,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

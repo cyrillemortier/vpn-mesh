@@ -483,3 +483,182 @@ async fn mise_a_jour_progressive_une_replique_a_la_fois_garde_le_meme_mesh() {
         }
     }
 }
+
+/// Proxy TCP local coupable à la volée dans les DEUX sens (entrant et sortant) pour simuler une
+/// partition réseau réelle (1 vs 2) sans modifier le code de production.
+async fn spawn_partition_proxy(
+    target_port: u16,
+    target_idx: usize,
+    cert_sigs: Arc<Vec<Vec<u8>>>,
+    isolated_idx: Arc<std::sync::atomic::AtomicUsize>,
+    cut_rx: tokio::sync::watch::Receiver<usize>,
+) -> u16 {
+    use std::sync::atomic::Ordering;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut inbound, _)) = listener.accept().await {
+            if isolated_idx.load(Ordering::SeqCst) == target_idx {
+                drop(inbound);
+                continue;
+            }
+            let sigs = cert_sigs.clone();
+            let iso = isolated_idx.clone();
+            let mut cut = cut_rx.clone();
+            tokio::spawn(async move {
+                let Ok(mut outbound) = tokio::net::TcpStream::connect(format!("127.0.0.1:{target_port}")).await else {
+                    return;
+                };
+                // 1. Relai du défi serveur (16 octets).
+                let mut nonce = [0u8; 16];
+                if outbound.read_exact(&mut nonce).await.is_err() || inbound.write_all(&nonce).await.is_err() {
+                    return;
+                }
+                // 2. Lecture de la trame HelloMsg du client pour identifier la réplique appelante.
+                let mut len_buf = [0u8; 4];
+                if inbound.read_exact(&mut len_buf).await.is_err() {
+                    return;
+                }
+                let frame_len = u32::from_be_bytes(len_buf) as usize;
+                if frame_len > 64 * 1024 {
+                    return;
+                }
+                let mut body = vec![0u8; frame_len];
+                if inbound.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+                let src_idx = sigs.iter().position(|sig| body.windows(sig.len()).any(|w| w == sig.as_slice()));
+                let is_cut = |cur: usize| cur == target_idx || src_idx.is_some_and(|s| cur == s);
+                if is_cut(iso.load(Ordering::SeqCst)) {
+                    return;
+                }
+                if outbound.write_all(&len_buf).await.is_err() || outbound.write_all(&body).await.is_err() {
+                    return;
+                }
+                // 3. Relai bidirectionnel tant qu'aucune des deux extrémités n'est isolée.
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                    _ = async {
+                        while !is_cut(iso.load(Ordering::SeqCst)) {
+                            if cut.changed().await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                    } => {}
+                }
+            });
+        }
+    });
+    proxy_port
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn partition_reseau_minorite_isolee_puis_reunion_sans_divergence() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    env_key();
+    let a = tmp();
+    mesh_node::init_mesh(
+        &a,
+        &InitOptions {
+            mesh_name: "part-mesh".into(),
+            cidr: "10.73.0.0/16".parse().unwrap(),
+            node_name: "r0".into(),
+            listen_port: 51820,
+            routes: vec![],
+        },
+    )
+    .unwrap();
+    let (b, c) = (tmp(), tmp());
+    enroll(&a, &b, "r1", &["member", "authority"]);
+    enroll(&a, &c, "r2", &["member", "authority"]);
+
+    let dirs = [a, b, c];
+    let real_ports: Vec<u16> = (0..3).map(|_| free_port()).collect();
+    let mut reps = Vec::new();
+    let mut cert_sigs = Vec::new();
+    for (i, d) in dirs.into_iter().enumerate() {
+        let loaded = mesh_node::load(&d).unwrap();
+        cert_sigs.push(mesh_core::b64_encode(&loaded.cert.signature.0).into_bytes());
+        reps.push(Replica {
+            node_id: loaded.config.node_id,
+            dir: d,
+            port: real_ports[i],
+            raft: None,
+        });
+    }
+    let cert_sigs = Arc::new(cert_sigs);
+    let isolated_idx = Arc::new(AtomicUsize::new(usize::MAX));
+    let (cut_tx, cut_rx) = tokio::sync::watch::channel(usize::MAX);
+    let mut proxy_ports = Vec::new();
+    for (i, &port) in real_ports.iter().enumerate() {
+        let pp = spawn_partition_proxy(port, i, cert_sigs.clone(), isolated_idx.clone(), cut_rx.clone()).await;
+        proxy_ports.push(pp);
+    }
+
+    let peers = Arc::new(Mutex::new(
+        (0..3)
+            .map(|i| PeerAddr { node_id: reps[i].node_id, addr: format!("127.0.0.1:{}", proxy_ports[i]) })
+            .collect::<Vec<_>>(),
+    ));
+
+    for i in 0..3 {
+        let mut st = settings_in(
+            mesh_raft::Storage::Memory,
+            &reps[i].dir,
+            real_ports[i],
+            None,
+            3,
+            i == 0,
+            peers.clone(),
+        );
+        st.advertise = format!("127.0.0.1:{}", proxy_ports[i]);
+        reps[i].raft = Some(RaftAuthority::start(st).await.unwrap());
+    }
+
+    let rafts: Vec<_> = reps.iter().map(|r| r.raft.clone().unwrap()).collect();
+    wait("3 votants avant partition", 30, || rafts.iter().all(|r| r.voters().len() == 3)).await;
+    wait("leader initial", 15, || rafts.iter().any(|r| r.is_leader())).await;
+
+    let initial_leader = rafts.iter().position(|r| r.is_leader()).unwrap();
+    let d_init = reps[initial_leader].dir.clone();
+    tokio::task::spawn_blocking(move || portal_enroll(&d_init, "avant-partition")).await.unwrap().unwrap();
+    wait("réplication initiale", 20, || reps.iter().all(|r| ipam_has(&r.dir, "avant-partition"))).await;
+
+    // Partition réseau 1 vs 2 : on isole l'ancien leader dans les deux sens (entrant + sortant).
+    isolated_idx.store(initial_leader, Ordering::SeqCst);
+    let _ = cut_tx.send(initial_leader);
+    let majority: Vec<usize> = (0..3).filter(|i| *i != initial_leader).collect();
+
+    // La majorité (2 sur 3) élit un nouveau leader et continue d'accepter les admissions.
+    wait("nouveau leader dans la majorité", 30, || majority.iter().any(|&m| rafts[m].is_leader())).await;
+    let new_leader = majority.iter().copied().find(|&m| rafts[m].is_leader()).unwrap();
+    let d_maj = reps[new_leader].dir.clone();
+    tokio::task::spawn_blocking(move || portal_enroll(&d_maj, "pendant-partition")).await.unwrap().unwrap();
+    wait("réplication sur la majorité", 20, || majority.iter().all(|&m| ipam_has(&reps[m].dir, "pendant-partition"))).await;
+    // La minorité isolée n'a pas reçu l'écriture pendant la partition.
+    assert!(!ipam_has(&reps[initial_leader].dir, "pendant-partition"));
+
+    // Fin de la partition : les liens réseau sont rétablis.
+    isolated_idx.store(usize::MAX, Ordering::SeqCst);
+    let _ = cut_tx.send(usize::MAX);
+
+    // Convergence complète sans split-brain : l'ancien leader rattrape toutes les entrées et le même contexte signé.
+    wait("convergence post-partition", 30, || {
+        if !reps.iter().all(|r| ipam_has(&r.dir, "avant-partition") && ipam_has(&r.dir, "pendant-partition")) {
+            return false;
+        }
+        let Some(v0) = mesh_node::load_context(&reps[0].dir).map(|(c, _)| c.version) else {
+            return false;
+        };
+        reps.iter().all(|r| mesh_node::load_context(&r.dir).is_some_and(|(c, _)| c.version == v0))
+    })
+    .await;
+
+    for r in reps.iter_mut() {
+        if let Some(x) = r.raft.take() {
+            x.shutdown().await;
+        }
+    }
+}

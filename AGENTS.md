@@ -1,4 +1,4 @@
-# Règles du dépôt `homelab-vpn` (`rust-mesh`)
+# Règles du dépôt `vpn-mesh` (`rust-mesh`, anciennement `homelab-vpn`)
 
 Ce fichier s'applique aux deux outils (Antigravity lit `AGENTS.md`, Claude Code lit `CLAUDE.md` qui pointe vers ce fichier).
 

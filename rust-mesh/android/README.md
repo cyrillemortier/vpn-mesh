@@ -1,93 +1,81 @@
 # Client Android rust-mesh
 
-Application Kotlin (vues classiques, sans Compose) + bibliothèque Rust `mesh-android`
-(JNI, `libmesh_android.so`) qui embarque le moteur WireGuard userspace.
-L'APK se compile, mais n'a pas été testé sur un appareil.
+Application native Kotlin (vues classiques sans Compose, ergonomie façon Tailscale Admin Console) + bibliothèque Rust `mesh-android` (JNI, `libmesh_android.so`) embarquant le moteur WireGuard userspace (`boringtun`).
 
-## Versions
+**Validée en conditions réelles** (tablette Core-T4 et OnePlus 9 `LE2113` sous Android 16 / OxygenOS en 4G seule) : bascule automatique relais WSS → **UDP IPv6 direct (~32–61 ms)**, routage LAN (`192.168.60.0/24`), DNS interne et partagés (`*.priv.mortier.live`, `*.nuc.mortier.live`, `*.lab.mortier.live`) et nœud de sortie double pile IPv4/IPv6.
 
-- Android Gradle Plugin 8.7.3, Kotlin 2.0.21, Gradle 8.9+ (wrapper à générer : `gradle wrapper`)
-- JDK 17, compileSdk/targetSdk 35, minSdk 26
-- `androidx.core:core-ktx:1.15.0`
-- `com.google.android.gms:play-services-code-scanner:16.1.0` (scanner de QR code de Google Play Services, sans permission caméra ; seule autre dépendance)
+## Versions et prérequis
+
+- Android Gradle Plugin `8.7.3`, Kotlin `2.0.21`, Gradle `8.10.2`
+- JDK 17, `compileSdk = 35`, `targetSdk = 35` (edge-to-edge géré via `WindowInsets`), `minSdk = 26` (Android 8.0+)
+- ABI embarquées : `arm64-v8a`, `armeabi-v7a`, `x86_64`
+- Dépendances :
+  - `androidx.core:core-ktx:1.15.0`
+  - `com.google.android.gms:play-services-code-scanner:16.1.0` (scanner QR Google Play Services avec installation à la demande `ModuleInstall`, sans permission caméra)
 
 ## Compilation
 
-Tout est fait dans Docker (image `docker/android-build.Dockerfile` : Rust, NDK r27, SDK 35, Gradle 8.10) :
+### Via Docker (recommandé)
 
-```
+L'image `docker/android-build.Dockerfile` embarque Rust, NDK r27, SDK 35 et Gradle :
+
+```sh
 scripts/build-android.sh
 ```
 
-Le script construit l'image (en cache), compile `libmesh_android.so` pour arm64-v8a, armeabi-v7a et
-x86_64 (`cargo ndk`), puis `gradle assembleDebug`. Résultat : `dist/android/rust-mesh-debug.apk`
-(signé avec la clé debug). Caches dans `.cache/android-build/`.
+Le script compile `libmesh_android.so` pour les 3 ABI (`cargo ndk`), puis exécute `gradle assembleDebug`. Résultat : `dist/android/rust-mesh-debug.apk` (caches dans `.cache/android-build/`).
 
-Installation sur un téléphone (débogage USB activé) :
+Installation par USB :
 
-```
+```sh
 adb install -r dist/android/rust-mesh-debug.apk
 ```
 
-Sans Docker : `cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build --release -p mesh-android`
-puis `cd android && gradle assembleDebug` (NDK et SDK requis).
+### Sans Docker
 
-## Utilisation
-
-1. Sur une machine du mesh, créer une invitation (`rminv1.…`).
-2. Sur le téléphone, ouvrir l'application puis « Rejoindre un réseau » :
-   - coller l'invitation, ou
-   - la partager vers « Rust Mesh » (partage de texte Android), ou
-   - ouvrir un lien `rustmesh://join?invite=rminv1.…`.
-   - ouvrir un lien d'enrôlement du portail `https://mesh.mortier.live/j/<code>#ak=<empreinte>` (App Link) ou
-     scanner son QR code avec « Scanner un QR code » (scanner Google Play Services ; sans GMS, scanner avec
-     l'appareil photo : le lien ouvre l'application). Un lien `http(s)://` passe par `nativeJoinUrl`,
-     une invitation `rminv1.` par `nativeJoinInvite`.
-   Le nom de l'appareil est pré-rempli avec le modèle du téléphone. Si l'appareil est déjà membre d'un mesh,
-   l'application demande confirmation (« Quitter … et rejoindre ? ») : le VPN est arrêté, `cert.toml`,
-   `mesh.toml` et `node.toml` sont sauvegardés dans `backup-<horodatage>/` puis retirés (`identity.key` et
-   `wireguard.key` sont conservées) ; en cas d'échec de l'adhésion, l'ancienne configuration est restaurée.
-3. « Connecter » (autorisation VPN système au premier lancement). L'écran principal affiche l'état,
-   le nom du réseau, l'IP du mesh, le nombre de pairs et la liste des pairs (rafraîchie toutes les 2 s).
-4. « Déconnecter » dans l'application ou depuis la notification.
-
-Les données (clés, certificat) sont dans `filesDir/rust-mesh`.
-L'ancien flux manuel demande/admission (`nativeRequest`/`nativeJoin`) n'est plus dans l'interface
-mais reste disponible côté JNI.
-
-## App Links : empreinte du certificat de signature
-
-Pour que `https://mesh.mortier.live/j/…` et `https://mesh.priv.mortier.live/j/…` ouvrent l'application sans
-sélecteur (`android:autoVerify`), le portail sert `/.well-known/assetlinks.json` avec l'empreinte SHA-256 du
-certificat de signature (variable `MESH_ANDROID_CERT_SHA256` côté portail). L'APK debug est signé avec la
-clé de `.cache/android-build/home/.android/debug.keystore` (créée au premier build par `scripts/build-android.sh`) :
-
+```sh
+cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o android/app/src/main/jniLibs build --release -p mesh-android
+cd android && gradle assembleDebug
 ```
+
+Les releases GitHub et Gitea publient l'APK précompilé et signé (`rust-mesh-vX.Y.Z-android.apk`).
+
+## Fonctionnalités
+
+- **Interface façon Tailscale (`MainActivity.kt`)** : palette claire explicite indépendante du thème sombre système, bandeau de barre d'état edge-to-edge (`statusBarSpacer` + `WindowInsets`), barre supérieure 9 points, onglets compacts `Machines | Trafic & Carte | Fichiers | Ce réseau`, bouton `Add device ▾`, bandeau `Cet appareil` + sélecteur rapide `Exit Node ▾`, recherche instantanée + `Filters ▾`, table `MACHINE / ADDRESSES / VERSION / •••` avec pastilles `tag:<nom>` et badges (`Expiry disabled`, `Subnets`, `Exit Node`, `Authority`, `DNS`, `SSH`, `Files`).
+- **Enrôlement multi-modes** :
+  - Scan QR code (Google Play Services, avec dialogue d'aide si GMS absent).
+  - Lien d'invitation `https://<uuid>.mortier.live/j/<code>#ak=<empreinte>` (App Link ou bouton `intent://` schéma `rustmesh://join?url=…`), invitation `rminv1.…` collée ou partagée.
+  - **Bluetooth LE** (`BlePairing.kt`, Contrats v19) : partage et réception d'un lien d'invitation avec code de vérification à 4 chiffres.
+  - **Device flow OIDC / Keycloak** (`nativeJoinPrompt` / `nativeJoinCancel`, Contrats v37) : fenêtre « Connexion Keycloak requise » pour les invitations `require_login`.
+  - **Connexion VPN automatique** dès la fin d'un `join()` ou `createMesh()`.
+- **Créer un réseau local depuis le téléphone (`Ce réseau`, Contrats v27)** : autorité locale à un votant, plage `/16` aléatoire dans `10.64.0.0/10`, invitations sur Wi-Fi local (QR / lien / BLE) sans URL publique, gestion des rôles (`invite`, `exit`) et révocation.
+- **Connectivité et routage** :
+  - Double pile UDP (`[::]`, `IPV6_V6ONLY=0`) avec `VpnService.protect()` sur le socket WireGuard, les sondes `local_endpoints` (`probe4`/`probe6`) et le client relais WSS.
+  - Bascule automatique relais WSS → **UDP IPv6 direct** en 4G (perçage simultané des pare-feu stateful) et affichage du diagnostic NAT (`nat_type`, `public_endpoints`).
+  - **Routes de sous-réseaux dynamiques (`AndroidRoutes` + `peer-routes.txt`)** : les sous-réseaux annoncés par les pairs (`192.168.60.0/24`) sont automatiquement routés dans `tun0` (et protégés de `allow_lan = true`) sans perte à la reconstruction du `VpnService`.
+  - **Nœud de sortie** : fixe, élection automatique (`auto`) ou répartition par flux, IPv4 + IPv6 (Android 13+ `excludeRoute` scindant `fc00::/7` autour du `/48` ULA).
+  - **DNS du mesh et DNS partagés** : résolution `<nom>.<mesh>.mesh` et domaines internes annoncés (`*.priv.mortier.live`) via `10.73.255.254` dès que l'une des deux options est active.
+  - **Veille et redémarrage** : `WifiLock` `WIFI_MODE_FULL_LOW_LATENCY` (permission `WAKE_LOCK`, configurable dans les Paramètres) et relance automatique du VPN après redémarrage ou mise à jour de l'APK (`StartReceiver.kt`).
+- **Capacités pair-à-pair** : explorateur et transfert de fichiers (`FilesActivity.kt`, partage de dossier optionnel), copie de commande `mesh ssh` et ouverture d'écran distant (`vnc://` / `rdp://`).
+- **Journaux** : journalisation Rust intégrée vers `logcat` (`adb logcat -s rust-mesh`).
+
+## App Links et empreinte du certificat
+
+Pour ouvrir directement les liens d'invitation dans l'application, le portail sert `/.well-known/assetlinks.json` avec `MESH_ANDROID_CERT_SHA256` et un bouton de repli `intent://` (`rustmesh://`). L'empreinte fixe utilisée par la CI et le build local est :
+
+`22:FD:18:ED:FF:A9:1E:5E:8D:81:B1:B2:D9:F5:E8:FD:BB:C9:E9:20:23:86:79:4F:71:54:2F:1A:2C:BC:20:48`
+
+Pour inspecter un keystore local :
+
+```sh
 docker run --rm --user "$(id -u):$(id -g)" \
   -v "$PWD/.cache/android-build/home/.android:/ks:z" rust-mesh-android-build \
   keytool -list -v -keystore /ks/debug.keystore -storepass android | grep SHA256
 ```
 
-Empreinte actuelle (clé debug de ce poste de build) :
-`22:FD:18:ED:FF:A9:1E:5E:8D:81:B1:B2:D9:F5:E8:FD:BB:C9:E9:20:23:86:79:4F:71:54:2F:1A:2C:BC:20:48`.
-Cette clé est propre au poste qui build ; un autre poste (ou la CI) en génère une autre : lister toutes les
-empreintes utiles, séparées par des virgules. Android ne vérifie les App Links qu'à l'installation (ou via
-`adb shell pm verify-app-links --re-verify com.rustmesh.vpn`).
+## Limites connues
 
-## Carte du mesh
-
-Les nœuds 0.1.0 n'annoncent pas leurs liens : tant que les autres nœuds ne sont pas mis à jour, la carte ne
-montre que les liens de ce nœud. Toucher un nœud met en évidence ses liens et liste les machines auxquelles il
-est relié (nom, IP mesh, chemin, RTT, débit pour un lien local) ; ce nœud est sélectionné par défaut.
-
-## Limitations
-
-- Pas de traversée de NAT au-delà de la phase 1 (Hello, hints, perforation simple).
-- Les routes de sous-réseaux annoncées par des pairs ne sont pas appliquées dynamiquement
-  (`NoRoutes`) : seule la plage d'adresses du mesh est routée à l'établissement ;
-  pour de nouvelles routes de pairs il faut ré-établir le VPN (Déconnecter/Connecter).
-- Batterie : keepalive WireGuard à 25 s et Hello périodiques ; le service reste au premier plan.
-- Pas de reconnexion automatique au changement de réseau (le socket UDP est lié à 0.0.0.0, le roaming
-  des pairs est géré par le moteur).
-- IPv6 ignoré. Pas de journaux dans logcat (pas d'`android_logger`).
-- `nativeRequest` renvoie `ERROR: …` en cas d'échec.
+- **Mono-mesh** : l'application Android gère un réseau à la fois (`VpnService` unique) ; le multi-mesh simultané et la migration automatique entre meshes restent spécifiques au démon desktop/serveur (Contrats v31/v35).
+- **Partage d'écran** : Android peut ouvrir l'écran d'un pair (`vnc://` / `rdp://`), mais n'expose pas son propre écran (`MediaProjection` hors périmètre).
+- **App Links sur domaine joker** : Android vérifie le domaine parent pour `*.mortier.live` ; le bouton « Ouvrir dans l'app » de `/j/<code>` contourne cette limite via `intent://`.

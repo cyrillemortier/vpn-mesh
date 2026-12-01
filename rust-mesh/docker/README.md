@@ -11,24 +11,31 @@ Image publiée par la CI Gitea (`.gitea/workflows/`) sur Harbor :
 
 | Variable | Rôle |
 |---|---|
-| `MESH_INVITE` | invitation `rminv1.…` ; utilisée uniquement tant que le nœud n'a pas de mesh |
+| `MESH_INVITE` | invitation `rminv1.…` ou lien `https://…/j/…#ak=…` ; utilisée uniquement tant que le nœud n'a pas de mesh |
 | `MESH_NODE_NAME` | nom du nœud (défaut : nom d'hôte) |
-| `MESH_LISTEN_PORT` | port UDP (défaut 51820) |
+| `MESH_LISTEN_PORT` | port UDP (défaut `51820`) |
 | `MESH_SEEDS` | seeds supplémentaires `hôte:port`, séparés par des virgules |
 | `MESH_AUTO_UP` | `true` : démarre le mesh au lancement (défaut : après un join/init réussi, ou état précédent) |
 | `MESH_INIT_MESH_NAME`, `MESH_INIT_CIDR` | crée un nouveau mesh (ce nœud devient l'autorité) |
-| `MESH_INIT_ROUTES` | avec `MESH_INIT_*` : sous-réseaux routés par le nœud fondateur, séparés par des virgules (ex. `192.168.60.0/24`) |
-| `MESH_DNS_SHARE` | DNS partagés annoncés aux autres nœuds (Contrats v25) : `domaine=serveur[,serveur];domaine=serveur…` (ex. `priv.mortier.live=192.168.60.200`) ; l'emporte sur `dns_share` de `node.toml`. Exige le rôle `dns` et des serveurs joignables par le mesh à travers ce nœud |
-| `MESH_PRUNE_REVOKED_DAYS` | Purge des identités révoquées (Contrats v26) : nombre de jours après lesquels une identité révoquée est retirée de l'IPAM (défaut `7` ; `0` = immédiat ; `off` = jamais). Appliquée par le leader Raft ; l'entrée de la liste de révocation reste sauf certificat expiré. |
-| `MESH_STATE_DIR` | état persistant (défaut de l'image : `/var/lib/rust-mesh`, à monter en volume) |
+| `MESH_INIT_ROUTES` | sous-réseaux routés par les répliques (ex. `192.168.60.0/24`), attribués au fondateur et à toutes les répliques `MESH_RAFT_PEERS` (0.10.4+) |
+| `MESH_DEFAULT_ROLES` | rôles par défaut des appareils enrôlés par code (`member`, `invite` ; ex. `member,invite`, Contrats v16) |
+| `MESH_DNS`, `MESH_DNS_SUFFIX` | DNS du mesh (`on`/`off`, défaut `on` ; suffixe défaut `<nom>.mesh`, Contrats v20) |
+| `MESH_DNS_SHARE` | DNS partagés annoncés aux autres nœuds (Contrats v25) : `domaine=serveur[,serveur];…` (ex. `priv.mortier.live=192.168.60.201;lab.mortier.live=192.168.60.201;nuc.mortier.live=192.168.60.201`). Exige le rôle `dns` et une route couvrant le serveur |
+| `MESH_EXIT_NODE`, `MESH_EXIT_DNS`, `MESH_EXIT_IPV6` | offre de sortie Internet (`on`/`off`), résolveur DNS annoncé aux clients et NAT66 IPv6 (`on` par défaut si IPv6 actif, Contrats v12/v36) |
+| `MESH_PRUNE_REVOKED_DAYS` | purge des identités révoquées dans l'IPAM après N jours (défaut `7` ; `0` = immédiat ; `off` = jamais, Contrats v26) |
+| `MESH_CONSOLE_ADDR` | autorité : console locale Tailscale-like (`$(POD_IP):8084`, jamais `0.0.0.0`, Contrats v17) |
+| `MESH_FEDERATION_SEEDS`, `MESH_FEDERATION_RELAY_URL` | points d'entrée UDP et relais WSS signés dans les accords de fédération (Contrats v33/v35) |
+| `MESH_FEDERATION_REQUIRE_LOGIN`, `MESH_OIDC_ADMIN_GROUP` | exige une connexion OIDC administrateur pour offrir/accepter un accord de fédération (Contrats v34) |
+| `MESH_ALLOW_MIGRATION` | `on`/`off` : autorise ou refuse une migration automatique vers un mesh fédéré (Contrats v35) |
+| `MESH_STATE_DIR` | état persistant ou tmpfs RAM (défaut de l'image : `/var/lib/rust-mesh`) |
 | `MESH_SOCKET` | socket IPC (défaut `/run/rust-mesh/meshd.sock`) |
-| `MESH_WEB` | `off` : désactive la page de statut (sinon servie sur `<IP mesh>:MESH_WEB_PORT`, réservée aux clients du mesh) |
-| `MESH_WEB_PORT` | port de la page de statut (défaut 8080) |
-| `MESH_PORTAL_ADDR` | autorité : adresse d'écoute du portail d'enrôlement (ex. `0.0.0.0:8081`) ; absent = désactivé |
-| `MESH_PUBLIC_URL`, `MESH_PRIVATE_URL` | URLs publique / privée du portail (ex. `https://mesh.mortier.live`, `https://mesh.priv.mortier.live`) : contenu des QR et liens, `/api/info` |
-| `MESH_ANDROID_CERT_SHA256` | empreinte(s) SHA-256 du certificat de signature de l'app Android (`/.well-known/assetlinks.json`) |
+| `MESH_WEB`, `MESH_WEB_PORT` | page de statut sur `<IP mesh>:8080` (`off` pour désactiver) |
+| `MESH_PORTAL_ADDR` | autorité : adresse d'écoute du portail d'enrôlement (ex. `0.0.0.0:8081`) |
+| `MESH_PUBLIC_URL`, `MESH_PRIVATE_URL` | URLs publique / privée du portail (`https://<uuid>.mortier.live`, `https://<uuid>.priv.mortier.live`) |
+| `MESH_ANDROID_CERT_SHA256` | empreinte(s) SHA-256 du signataire APK (`/.well-known/assetlinks.json`) |
 | `MESH_PORTAL_ADMIN_GROUP` | groupe voyant/révoquant tous les liens (défaut `admins`) |
-| `MESH_RELAY_ADDR` | tout nœud : relais d'enrôlement (ex. `0.0.0.0:8081`), routes publiques relayées à l'autorité par le mesh (Contrats v7) |
+| `MESH_RELAY_ADDR`, `MESH_RELAY_WS` | relais d'enrôlement HTTP et relais WebSocket `/relay` (`on`, Contrats v7/v8) |
+| `RUST_MESH_WORKERS` | nombre de threads de chiffrement multi-pairs sous Linux (`1..=16`, défaut auto `1..=4`, Contrats v37) |
 | `RUST_LOG` | niveau de journalisation |
 
 ## Déployer un mesh : nom public propre à chaque mesh
@@ -190,20 +197,14 @@ docker build -f docker/Dockerfile -t rust-mesh .     # depuis la racine de rust-
 docker exec rust-mesh mesh status
 ```
 
-## Déploiement k3s
+## Déploiement k3s (v1.0.0)
 
-Manifestes : `homelab-k8s/k8s/rust-mesh/` (Application ArgoCD `rust-mesh`). Nœud fondateur du mesh `homelab`, routeur de `192.168.60.0/24`, seed sur la VIP MetalLB `192.168.60.207:51820` (UDP). Réseau du pod, `NET_ADMIN` et `/dev/net/tun` ; `ip_forward` hérité du nœud (le démon ne l'écrit pas s'il vaut déjà 1, `/proc/sys` étant en lecture seule dans un pod). État et clé d'autorité sur un volume Longhorn.
+Manifeste de référence : [`k8s/rust-mesh.yaml`](k8s/rust-mesh.yaml) (synchronisé dans `homelab-k8s/k8s/rust-mesh/`, Application ArgoCD `rust-mesh`). StatefulSet de 3 répliques `rust-mesh-0/1/2` en **`hostNetwork: true`** (`dnsPolicy: ClusterFirstWithHostNet`, anti-affinité stricte 1 pod par nœud), quorum Raft **en mémoire** (`emptyDir Memory`, sans PVC ni Secret), admission `TokenReview`, ancre `ConfigMap`, VIP MetalLB `metallb.io/*` (`192.168.60.207–209` / `fd13:8e97:ae60:60::207–209`), routeur `192.168.60.0/24` sur les 3 répliques et perçage direct IPv6 GUA SLAAC (`FWMARK 0x1274` hors `KUBE-MARK-MASQ`). Pour la résilience contre une perte simultanée des 3 nœuds, activer **FROST 2-sur-3** (`mesh frost dkg`, `mesh frost backup-share`, `mesh recover --with-shares`, Contrats v37).
 
-## Nœud de sortie Internet (pod ou conteneur)
+## Console, DNS et nœud de sortie Internet
 
-**Console d'administration** (Contrats v17, 0.6.0) : `MESH_CONSOLE_ADDR=$(POD_IP):8084` sur les répliques d'autorité (jamais `0.0.0.0`), Service `rust-mesh-console` et route Traefik sur le nom interne seulement (`https://mesh.priv.mortier.live/`) : carte, nœuds, rôles `invite`/`exit`/`dns`, DNS partagés, révocation, invitations par QR. Réservée au réseau local.
-
-**DNS du mesh** (Contrats v20, 0.7.0) : `MESH_DNS=on|off` (défaut `on`) et `MESH_DNS_SUFFIX` (défaut `<nom-du-mesh>.mesh`, ex. `homelab.mesh`) sur les répliques d'autorité, mêmes valeurs sur toutes (reprises dans le contexte signé, propagées aux appareils à la prochaine reconstruction du contexte). Les appareils résolvent `<nom-du-nœud>.<suffixe>` par un résolveur intégré au moteur (dernière adresse de l'espace du mesh, `10.73.255.254` : jamais attribuée) ; un pod garde le DNS du cluster (pas de systemd-resolved : avertissement sans effet).
-
-**DNS partagés** (Contrats v25, 0.7.1) : un appareil hors du réseau (téléphone en 4G) ouvre `https://<uuid>.priv.mortier.live/` ou tout `*.priv.mortier.live` parce qu'un nœud du mesh annonce son DNS interne. Dans le manifeste, `MESH_DNS_SHARE=priv.mortier.live=192.168.60.200` (AdGuard) est annoncé par `rust-mesh-0`, qui porte la route `192.168.60.0/24` : (1) `mesh grant rust-mesh-0 dns` sur l'autorité, puis `mesh renew` sur le pod (le rôle `dns` est hérité au remplacement du pod, comme `exit`), (2) `mesh dns status` sur n'importe quel appareil liste le domaine reçu (`priv.mortier.live -> rust-mesh-0 (192.168.60.200) : utilisé`), la console l'affiche dans « DNS partagés ». Le serveur doit être l'IP mesh du nœud ou dans une route qu'il annonce, sinon l'annonce est ignorée (journal du pod : `DNS partagé … ignoré`). Les pods 1 et 2 reçoivent la même variable mais, sans rôle `dns` ni route, n'annoncent rien. Côté appareil : utilisation activée par défaut (`dns_use_shared` dans `node.toml`, `mesh dns shared on|off`, interrupteur Android « Utiliser les DNS partagés du mesh ») ; sur Linux/Windows/macOS, `~priv.mortier.live` / règle NRPT / `/etc/resolver/priv.mortier.live` sont posés (et mis à jour à chaud sous Linux, Windows et macOS quand un nœud annonce ou retire un domaine) ; sur Android tout passe déjà par le moteur. Un pod ne pose rien (pas de systemd-resolved). Ne pas confondre avec le DNS annoncé par une sortie (`MESH_EXIT_DNS`, résolveur générique).
-
-**Rôles par défaut du réseau** (Contrats v16) : `MESH_DEFAULT_ROLES=member,invite` sur les répliques d'autorité donne le droit d'inviter à tout appareil enrôlé par code (seuls `member` et `invite` sont permis).
-
-Un nœud peut offrir une sortie Internet (Contrats v12) : rôle `exit` accordé par l'autorité (`mesh grant <nœud> exit`, puis `mesh renew` sur le nœud, ou `mesh invite --role exit` à l'enrôlement) et opt-in `MESH_EXIT_NODE=on` (optionnel : `MESH_EXIT_DNS=<ip>`, résolveur annoncé aux clients).
-Prérequis du conteneur : `NET_ADMIN` et `/dev/net/tun` (comme pour le subnet router), `ip_forward` actif (hérité du nœud k8s, le démon ne l'écrit pas s'il vaut déjà 1), outils `nft` et `ip` (présents dans l'image : `nftables`, `iproute2`). Le démon crée la table nft `inet rust_mesh` (forward + masquerade du CIDR du mesh vers tout ce qui n'est pas `mesh0`) et la retire à l'arrêt.
-Un pod exit ne doit pas lui-même choisir une sortie. Docker positionne la policy FORWARD à DROP : ajouter une règle `DOCKER-USER` si les paquets ne sortent pas.
+- **Console d'administration** (Contrats v17, ergonomie Tailscale) : `MESH_CONSOLE_ADDR=$(POD_IP):8084` sur les répliques d'autorité (jamais `0.0.0.0`), Service `rust-mesh-console` et route Traefik sur le nom interne seulement (`https://<uuid>.priv.mortier.live/`) : machines, étiquettes `tag:<nom>`, rôles `invite`/`exit`/`dns`, topologie & DNS partagés, fédérations, révocation, invitations QR.
+- **DNS du mesh** (Contrats v20) : `MESH_DNS=on|off` (défaut `on`) et `MESH_DNS_SUFFIX` (défaut `<nom>.mesh`) propagés par le contexte signé ; résolveur intégré au moteur (`10.73.255.254` / `<ula>::53`).
+- **DNS partagés** (Contrats v25) : `MESH_DNS_SHARE="priv.mortier.live=192.168.60.201;lab.mortier.live=192.168.60.201;nuc.mortier.live=192.168.60.201"` annoncé par tout pod ayant le rôle `dns` (`mesh grant <pod> dns`) et une route couvrant le serveur (`192.168.60.0/24`).
+- **Rôles par défaut du réseau** (Contrats v16) : `MESH_DEFAULT_ROLES=member,invite` accorde le droit d'inviter à tout appareil enrôlé par code.
+- **Nœud de sortie double pile IPv4 + NAT66 IPv6** (Contrats v12/v26/v36) : rôle `exit` (`mesh grant <nœud> exit`) + `MESH_EXIT_NODE=on` (optionnel : `MESH_EXIT_DNS=192.168.60.201`, `MESH_EXIT_IPV6=on|off`). Prérequis : `NET_ADMIN`, `/dev/net/tun`, `nftables`, `iproute2`, `iptables`. Le démon crée la table `table inet rust_mesh` (NAT44 + NAT66) et insère `iptables`/`ip6tables -I FORWARD 1 -i/-o <ifname> -j ACCEPT` (retirés à l'arrêt) afin que le trafic traverse automatiquement les hôtes où Docker place `FORWARD` en `DROP`. Un pod exit ne doit pas lui-même choisir une sortie.

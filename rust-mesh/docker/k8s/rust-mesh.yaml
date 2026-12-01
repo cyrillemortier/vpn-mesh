@@ -1,8 +1,8 @@
-# rust-mesh 0.5.3 : mesh « homelab », quorum Raft de 3 pods identiques, état en mémoire, admission par jeton Kubernetes.
-# Exemple versionné (Contrats v14, v15) : à copier dans le dépôt GitOps (homelab-k8s/k8s/rust-mesh/rust-mesh.yaml).
+# rust-mesh 1.0.0 : mesh « homelab », quorum Raft de 3 pods identiques, état en mémoire, FROST 2/3, admission par jeton Kubernetes.
+# Exemple versionné (Contrats v14–v37) : à copier dans le dépôt GitOps (homelab-k8s/k8s/rust-mesh/rust-mesh.yaml).
 #
-# Aucun volume persistant, AUCUN Secret, aucune invitation stockée : l'état de l'autorité (IPAM, révocations, clé, journal
-# Raft) vit en RAM (emptyDir Memory) ; la durabilité est celle du quorum (2 pods sur 3).
+# Aucun volume persistant, AUCUN Secret, aucune invitation stockée : l'état de l'autorité (IPAM, révocations, journal
+# Raft) vit en RAM (emptyDir Memory) ; la durabilité est celle du quorum (2 pods sur 3) et des parts de secours FROST.
 #
 # Démarrage (aucune étape humaine) :
 #   1. Appliquer ce fichier. Le pod 0 (MESH_INIT_NODE) fonde le mesh si aucune autre réplique n'en porte un.
@@ -225,7 +225,7 @@ spec:
                   app: rust-mesh
       containers:
         - name: rust-mesh
-          image: harbor.nuc.mortier.live/homelab/rust-mesh:0.10.4
+          image: harbor.nuc.mortier.live/homelab/rust-mesh:1.0.0
           imagePullPolicy: IfNotPresent
           env:
             - name: MESH_NODE_NAME
@@ -391,8 +391,8 @@ metadata:
   name: rust-mesh-0
   namespace: rust-mesh
   annotations:
-    metallb.universe.tf/address-pool: homelab-pool
-    metallb.universe.tf/loadBalancerIPs: 192.168.60.207
+    metallb.io/address-pool: homelab-pool
+    metallb.io/loadBalancerIPs: 192.168.60.207
 spec:
   type: LoadBalancer
   externalTrafficPolicy: Cluster
@@ -410,8 +410,8 @@ metadata:
   name: rust-mesh-1
   namespace: rust-mesh
   annotations:
-    metallb.universe.tf/address-pool: homelab-pool
-    metallb.universe.tf/loadBalancerIPs: 192.168.60.208
+    metallb.io/address-pool: homelab-pool
+    metallb.io/loadBalancerIPs: 192.168.60.208
 spec:
   type: LoadBalancer
   externalTrafficPolicy: Cluster
@@ -429,8 +429,8 @@ metadata:
   name: rust-mesh-2
   namespace: rust-mesh
   annotations:
-    metallb.universe.tf/address-pool: homelab-pool
-    metallb.universe.tf/loadBalancerIPs: 192.168.60.209
+    metallb.io/address-pool: homelab-pool
+    metallb.io/loadBalancerIPs: 192.168.60.209
 spec:
   type: LoadBalancer
   externalTrafficPolicy: Cluster

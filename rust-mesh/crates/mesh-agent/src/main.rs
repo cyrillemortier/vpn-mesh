@@ -455,7 +455,21 @@ enum OidcCmd {
     Clear,
 }
 
+#[cfg(windows)]
+fn init_console_utf8() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleOutputCP(w_code_page_id: u32) -> i32;
+    }
+    // Force UTF-8 (CP65001) sur la console Windows afin d'afficher correctement les accents.
+    unsafe {
+        let _ = SetConsoleOutputCP(65001);
+    }
+}
+
 fn main() {
+    #[cfg(windows)]
+    init_console_utf8();
     let cli = Cli::parse();
     init_logging(cli.verbose);
     if let Err(e) = run(cli) {
@@ -465,6 +479,7 @@ fn main() {
 }
 
 fn init_logging(verbose: u8) {
+    use std::io::IsTerminal;
     use tracing_subscriber::EnvFilter;
     let level = match verbose {
         0 => "info",
@@ -476,7 +491,11 @@ fn init_logging(verbose: u8) {
     } else {
         EnvFilter::new(level)
     };
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).try_init();
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(std::io::stderr().is_terminal())
+        .with_writer(std::io::stderr)
+        .try_init();
 }
 
 fn run(cli: Cli) -> Result<()> {

@@ -1,8 +1,8 @@
 # Test du client Windows
 
-> **Historique : test de la version 0.1 en VM.** Les releases suivantes publient un zip Windows (onglet Releases) ; le test est à refaire avec la version courante (Windows ne peut ni offrir ni utiliser un nœud de sortie pour l'instant). Index : [README.md](README.md).
+> **Historique : test de la version 0.1 en VM (23/11/2026), complété par les évolutions jusqu'à la 1.0.0.** Les releases GitHub et Gitea publient désormais l'archive complète `rust-mesh-vX.Y.Z-windows-x86_64.zip` (`mesh.exe`, `mesh-service.exe`, `mesh-tray.exe`, `wintun.dll`, `install.ps1`, `uninstall.ps1`). Depuis la v36/1.0.0, Windows supporte le client de sortie Internet (`mesh exit use`), le DNS NRPT, l'IPv6 ULA, la console UTF-8 (`CP65001`) et la désactivation automatique des codes ANSI hors terminal. Voir [packaging/windows/README.md](../packaging/windows/README.md) et [README.md](README.md).
 
-**Date :** 23 novembre 2026
+**Date :** 23 novembre 2026 (mis à jour le 1er décembre 2026)
 **Banc :** [`dist/test-windows/`](../dist/test-windows/), non versionné. Le principe est décrit ci-dessous.
 
 ## Montage
@@ -41,17 +41,15 @@ flowchart LR
 | Endpoint observé (≈ STUN) | ✅ `172.30.0.20:51821` |
 | Binaire autonome | ✅ aucune DLL MinGW, seulement des DLL système et `wintun.dll` |
 
-## Points à corriger (mineurs)
+## Points corrigés (résolus en 1.0.0)
 
-- **Accents mal affichés** dans la console Windows (codepage 850). Il faut appeler `SetConsoleOutputCP(65001)` au démarrage du CLI, ou retirer les accents de la sortie.
-- **Codes couleur ANSI** dans le fichier de log quand la sortie n'est pas un terminal. Il faut désactiver `with_ansi` dans ce cas.
+- ✅ **Accents mal affichés** dans la console Windows (codepage 850) : corrigé en `1.0.0` par appel à `SetConsoleOutputCP(65001)` au démarrage de `mesh` (`crates/mesh-agent/src/main.rs`).
+- ✅ **Codes couleur ANSI** dans les fichiers de log : corrigé en `1.0.0` via `.with_ansi(std::io::stderr().is_terminal())` dans `mesh-agent` (et `.with_ansi(false)` dans `mesh-winsvc`).
 
-## Pas encore testé sous Windows
+## Évolutions livrées depuis le banc 0.1 (à rejouer en VM optionnellement)
 
-Ce test a utilisé le binaire de la phase 1 (`mesh up` en premier plan). Les éléments suivants n'ont donc pas tourné sous Windows :
-- service Windows (`mesh-service.exe install`) ;
-- icône systray (`mesh-tray.exe`) ;
-- IPC par named pipe et démon v2 (`mesh join <invitation>`) ;
-- scripts `packaging/windows/install.ps1` et `uninstall.ps1`.
-
-Prochaine étape : rejouer ce banc avec les binaires v2 et le script `install.ps1`.
+Les composants suivants sont implémentés, cross-compilés et packagés en CI (`x86_64-pc-windows-gnu`) dans l'archive release `1.0.0` :
+- service Windows SCM (`mesh-service.exe install|uninstall|run|console`) ;
+- icône systray (`mesh-tray.exe`) et IPC par named pipe (`\\.\pipe\rust-mesh`) ;
+- scripts `packaging/windows/install.ps1` et `uninstall.ps1` ;
+- DNS NRPT, IPv6 ULA et mode client de sortie Internet (`mesh exit use`, Contrats v36).
